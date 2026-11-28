@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { createDynamicsHistoryClock } from '../../app/ui/js/audio-dynamics.ts';
 import {
   compressionRatioAt, compressorOutput, dynamicsLevelFloor, gateOutput, levelX, levelY, plotBounds, xLevel, yLevel,
 } from '../../app/ui/js/audio-treatment-plot.ts';
@@ -29,4 +30,31 @@ test('quiet-gap attenuation stays within its depth and the full control range is
   assert.ok(levelX(-72, bounds, floor) > bounds.left);
   assert.ok(Math.abs(xLevel(levelX(-72, bounds, floor), bounds, floor) + 72) < 1e-9);
   assert.ok(Math.abs(yLevel(levelY(-72, bounds, floor), bounds, floor) + 72) < 1e-9);
+});
+
+test('history moves at a steady display rate through irregular meter delivery', () => {
+  const clock = createDynamicsHistoryClock();
+  const cadence = [29, 37, 78, 17, 6];
+  let nextReading = 0;
+  let seq = 0;
+  let target = 0;
+  let previous = 0;
+  for (let displayFrame = 0; displayFrame < 360; displayFrame++) {
+    const now = displayFrame * 1000 / 60;
+    while (now >= nextReading) {
+      target = seq / 30;
+      nextReading += cadence[seq++ % cadence.length];
+    }
+    const { end, rolling } = clock.advance(target, now, true);
+    assert.ok(end <= target);
+    if (now >= 250) {
+      assert.ok(rolling);
+      const step = end - previous;
+      assert.ok(step >= 0.015 && step <= 0.0185, `one frame moved ${step} seconds`);
+    }
+    previous = end;
+  }
+  assert.deepEqual(clock.advance(target, 6100, false), { end: target, rolling: false });
+  clock.reset();
+  assert.deepEqual(clock.advance(0.04, 6200, true), { end: 0.04, rolling: false });
 });

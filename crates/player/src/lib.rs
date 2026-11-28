@@ -261,7 +261,7 @@ impl Player {
         &self,
         owner: &str,
         frame: u64,
-        settings: tagrex_audio_workbench::AudioTreatment,
+        settings: Option<&tagrex_audio_workbench::AudioTreatment>,
     ) -> (bool, Option<tagrex_audio_workbench::PlaybackProbeWindow>) {
         self.studio_status.playback_window(owner, frame, settings)
     }

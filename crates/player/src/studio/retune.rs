@@ -1,4 +1,4 @@
-//! EQ and Dynamics parameter edits can reuse the decoder and its dry history. Each edit is
+//! EQ and Dynamics parameter edits can reuse the decoder and its input history. Each edit is
 //! applied by the producer before the next packet reaches the speaker.
 use std::{collections::VecDeque, sync::Mutex};
 use tagrex_audio_workbench::{
@@ -51,7 +51,7 @@ pub(super) struct LiveProcessor {
     active: TreatmentProcessor,
     prepared: PreparedTreatment,
     previous: Option<TreatmentProcessor>,
-    dry: VecDeque<i32>,
+    input_history: VecDeque<i32>,
     scratch: Vec<i32>,
     fade_left: usize,
     input_channels: usize,
@@ -77,7 +77,7 @@ impl LiveProcessor {
             active,
             prepared,
             previous: None,
-            dry: VecDeque::with_capacity(history_limit),
+            input_history: VecDeque::with_capacity(history_limit),
             scratch: Vec::new(),
             fade_left: 0,
             input_channels,
@@ -108,7 +108,7 @@ impl LiveProcessor {
             return;
         };
         let history_start =
-            next_frame.saturating_sub((self.dry.len() / self.input_channels) as u64);
+            next_frame.saturating_sub((self.input_history.len() / self.input_channels) as u64);
         let Ok(mut processor) = next.processor_at(source, history_start) else {
             return;
         };
@@ -116,7 +116,7 @@ impl LiveProcessor {
             self.prepared = next;
             return;
         }
-        processor.process(self.dry.make_contiguous(), &mut self.scratch);
+        processor.process(self.input_history.make_contiguous(), &mut self.scratch);
         processor.carry_eq_state(&self.active);
         self.previous = Some(std::mem::replace(&mut self.active, processor));
         self.prepared = next;
@@ -129,36 +129,21 @@ impl LiveProcessor {
         output: &mut Vec<i32>,
         meter: bool,
     ) -> Option<PlaybackReadings> {
-        let Some(repaired) = block.repaired else {
-            return self.process(block.dry, output, meter);
-        };
-        if meter {
+        let input = block.samples();
+        let readings = if meter {
             Some(
                 self.active
-                    .process_repaired_for_playback(block.dry, repaired, output),
+                    .process_repaired_for_playback(block.dry, input, output),
             )
         } else {
-            self.active.process_aligned(block.dry, repaired, output);
-            None
-        }
-    }
-
-    fn process(
-        &mut self,
-        input: &[i32],
-        output: &mut Vec<i32>,
-        meter: bool,
-    ) -> Option<PlaybackReadings> {
-        let readings = if meter {
-            Some(self.active.process_for_playback(input, output))
-        } else {
-            self.active.process(input, output);
+            self.active.process_aligned(block.dry, input, output);
             None
         };
         if let Some(previous) = &mut self.previous {
             let channels = usize::from(self.active.output_info().channels);
             let frames = self.fade_left.min(output.len() / channels);
-            previous.process(&input[..frames * self.input_channels], &mut self.scratch);
+            let samples = frames * self.input_channels;
+            previous.process_aligned(&block.dry[..samples], &input[..samples], &mut self.scratch);
             let (elapsed, length) = (self.fade_frames - self.fade_left, self.fade_frames);
             for (offset, (wet, old)) in output
                 .chunks_exact_mut(channels)
@@ -177,11 +162,29 @@ impl LiveProcessor {
         }
         if self.history_limit != 0 {
             let retained = &input[input.len().saturating_sub(self.history_limit)..];
-            let discard = (self.dry.len() + retained.len()).saturating_sub(self.history_limit);
-            self.dry.drain(..discard);
-            self.dry.extend(retained);
+            let discard =
+                (self.input_history.len() + retained.len()).saturating_sub(self.history_limit);
+            self.input_history.drain(..discard);
+            self.input_history.extend(retained);
         }
         readings
+    }
+
+    #[cfg(test)]
+    fn process(
+        &mut self,
+        dry: &[i32],
+        output: &mut Vec<i32>,
+        meter: bool,
+    ) -> Option<PlaybackReadings> {
+        self.process_source(
+            RepairBlock {
+                dry,
+                repaired: None,
+            },
+            output,
+            meter,
+        )
     }
 }
 
@@ -189,7 +192,8 @@ impl LiveProcessor {
 mod tests {
     use super::*;
     use tagrex_audio_workbench::{
-        AudioTreatment, DynamicEq, EqBand, EqBandKind, EqChannel, MAX_EQ_BANDS,
+        AudioTreatment, DynamicEq, EqBand, EqBandKind, EqChannel, SpectralRepair, MAX_EQ_BANDS,
+        MAX_SPECTRAL_REPAIRS,
     };
 
     #[test]
@@ -283,6 +287,85 @@ mod tests {
         live.retune(&slot, source, 4096, false);
         let stronger = live.process(&input, &mut output, true).unwrap();
         assert!(stronger.reduction < readings.reduction - 8.0);
+    }
+
+    #[test]
+    fn compressor_edits_keep_the_active_stream_and_preroll_on_repaired_pcm() {
+        let source = SourceInfo {
+            sample_rate: 48_000,
+            channels: 1,
+            frames: 96_000,
+            bits_per_sample: Some(24),
+        };
+        let mut spectral_repairs = [const { None }; MAX_SPECTRAL_REPAIRS];
+        spectral_repairs[0] = Some(SpectralRepair {
+            start_frame: 128,
+            end_frame: 130,
+            low_hz: 20,
+            high_hz: 20_000,
+            amount_db: 12,
+            interpolate: true,
+            ..SpectralRepair::default()
+        });
+        let settings = AudioTreatment {
+            spectral_repairs: Some(spectral_repairs),
+            ..AudioTreatment::default()
+        };
+        let before = PreparedTreatment::preview(settings.clone(), source).unwrap();
+        let at_threshold = |compressor_db| {
+            PreparedTreatment::preview(
+                AudioTreatment {
+                    compressor_db,
+                    compressor_ratio: 4.0,
+                    ..settings.clone()
+                },
+                source,
+            )
+            .unwrap()
+        };
+        let first = at_threshold(-24);
+        let second = at_threshold(-36);
+        assert!(before.can_stream_retune());
+        assert!(before.can_retune_dynamics(&first));
+        assert!(first.can_retune_dynamics(&second));
+        assert!(!before.can_stream_eq());
+        let mut changed = settings;
+        changed.spectral_repairs.as_mut().unwrap()[0]
+            .as_mut()
+            .unwrap()
+            .bypassed = true;
+        let changed = PreparedTreatment::preview(changed, source).unwrap();
+        assert!(!before.can_retune_dynamics(&changed));
+
+        let slot = RetuneSlot::default();
+        slot.enable();
+        let mut live = LiveProcessor::new(before.processor(source).unwrap(), before, source, true);
+        let dry = vec![1_200_000_000; 2048];
+        let repaired = vec![500_000_000; 2048];
+        let block = RepairBlock {
+            dry: &dry,
+            repaired: Some(&repaired),
+        };
+        let mut output = Vec::new();
+        live.process_source(block, &mut output, false);
+        assert_eq!(output, repaired);
+
+        assert!(slot.submit(first.clone()));
+        live.retune(&slot, source, 2048, false);
+        let reading = live.process_source(block, &mut output, true).unwrap();
+        assert!(output[0] > 495_000_000);
+        let mut reference = first.processor(source).unwrap();
+        let mut expected = Vec::new();
+        reference.process(&repaired, &mut expected);
+        reference.process(&repaired, &mut expected);
+        assert_eq!(&output[576..], &expected[576..]);
+        assert!(reading.reduction < -7.0);
+
+        assert!(slot.submit(second));
+        live.retune(&slot, source, 4096, false);
+        let stronger = live.process_source(block, &mut output, true).unwrap();
+        assert!(stronger.reduction < reading.reduction - 8.0);
+        assert!(live.previous.is_none());
     }
 
     #[test]

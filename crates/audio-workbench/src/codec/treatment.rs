@@ -967,7 +967,9 @@ impl PreparedTreatment {
     }
 
     pub fn can_stream_eq(&self) -> bool {
-        self.can_stream_retune() && !self.settings.has_dynamics()
+        self.can_stream_retune()
+            && !self.settings.has_dynamics()
+            && self.settings.active_repairs().next().is_none()
     }
 
     /// Treat the same decoded PCM with new control settings in the live worker.
@@ -975,7 +977,9 @@ impl PreparedTreatment {
         self.monitor == PreviewMonitor::Normal
             && self.preview_selection.is_none()
             && !self.settings.normalize
-            && self.settings.active_repairs().next().is_none()
+            // Source-stage repairs stay on the current decoder. Legacy band
+            // repairs live in the processor and may need longer preroll.
+            && self.settings.band_repairs().next().is_none()
     }
 
     pub fn can_retune_dynamics(&self, next: &Self) -> bool {

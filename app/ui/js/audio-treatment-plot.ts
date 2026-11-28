@@ -2,7 +2,7 @@ import { bellQuality, eqFrequencyLimit, eqGainLimit, eqSpectralShape } from './a
 import { defaultAnalyzerSettings, type AnalyzerSettings } from './audio-eq-analyzer.ts';
 import { eqNoteHz, eqNoteName, eqPitch } from './audio-eq-notes.ts';
 import { compressorActive, type AudioTreatment, type EqBand, type EqChannel } from './audio-treatment.ts';
-import { dynamicsHistorySeconds, dynamicsTraceOpacity, type DynamicsMode, type DynamicsPlotOptions } from './audio-dynamics.ts';
+import { dynamicsHistoryOverscan, dynamicsHistorySeconds, dynamicsTraceOpacity, type DynamicsHistoryPoint, type DynamicsMode, type DynamicsPlotOptions } from './audio-dynamics.ts';
 
 export type TreatmentPlotMode = 'eq' | 'dynamics' | 'repair';
 export type EqView = { start: number; end: number; gainRange: 3 | 6 | 12 | 24; notes?: boolean };
@@ -1065,97 +1065,239 @@ function drawDynamicsLevels(ctx: CanvasRenderingContext2D, bounds: PlotBounds, s
   drawMeterLabel(ctx, left, right, start + 2 * gap, 'Output headroom', meterText(outputPeak === undefined ? undefined : Math.max(0, -outputPeak), 'dB', 1), palette);
 }
 
-function drawDynamicsHistory(ctx: CanvasRenderingContext2D, bounds: PlotBounds, probe: TreatmentProbe | null | undefined, palette: CanvasPalette, options: DynamicsPlotOptions) {
-  const chart = { ...bounds, top: bounds.top + 17, right: bounds.right - 86, bottom: bounds.bottom - 9 };
-  const left = chart.left;
-  const right = chart.right;
-  if (right <= left) return;
-  const height = heightOf(chart);
-  const history = options.history ?? [];
-  const latest = history.at(-1)?.time ?? 0;
-  const start = latest - dynamicsHistorySeconds;
-  const x = (time: number) => left + (time - start) / dynamicsHistorySeconds * (right - left);
-  const y = (db: number, floor: number) => chart.top + height * (1 - dbFraction(db, floor, 0));
-
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = palette.muted;
-  ctx.textAlign = 'right';
-  ctx.fillText('dBFS', left - 5, chart.top - 13);
-  for (let step = 0; step <= 5; step++) {
-    const line = chart.top + height * step / 5;
-    ctx.strokeStyle = palette.grid;
-    stroke(ctx, left, line, right, line);
-    ctx.fillText(String(-step * 12), left - 5, line);
-  }
-
-  ctx.textAlign = 'center';
-  for (let second = dynamicsHistorySeconds; second >= 0; second -= 2) {
-    const position = x(latest - second);
-    ctx.strokeStyle = palette.grid;
-    stroke(ctx, position, chart.top, position, chart.bottom);
-    ctx.fillText(second ? '−' + second + ' s' : 'Now', position, chart.bottom + 13);
-  }
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(left, chart.top, right - left, height);
-  ctx.clip();
+function buildDynamicsHistoryPaths(history: readonly DynamicsHistoryPoint[], origin: number, pixelsPerSecond: number, top: number, bottom: number) {
+  const x = (time: number) => (time - origin) * pixelsPerSecond;
+  const height = Math.max(1, bottom - top);
+  const y = (db: number) => top + height * (1 - dbFraction(db, -60, 0));
+  const retainedY = (point: DynamicsHistoryPoint) => y(point.input + Math.min(0, point.reduction));
   const signal = new Path2D();
   const retained = new Path2D();
+  const ceiling = new Path2D();
+  const removed = new Path2D();
   const reductionLine = new Path2D();
-  const reduced = new Path2D();
-  const retainedY = (point: (typeof history)[number]) => y(point.input + Math.min(0, point.reduction), -60);
+  let hasRemovedSignal = false;
   let hasReduction = false;
 
   for (let first = 0; first < history.length;) {
     let end = first + 1;
     while (end < history.length && !history[end].discontinuity) end++;
     if (end - first > 1) {
-      const startX = x(history[first].time);
-      const startY = y(history[first].input, -60);
-      signal.moveTo(startX, startY);
-      reduced.moveTo(startX, startY);
-      retained.moveTo(startX, chart.bottom);
-      let previousX = startX;
-      let previousY = startY;
-      let previouslyReduced = false;
+      const startPoint = history[first];
+      let previousX = x(startPoint.time);
+      let previousInputY = y(startPoint.input);
+      let previousWetY = retainedY(startPoint);
+      let previousReduction = Math.min(0, startPoint.reduction);
+      signal.moveTo(previousX, previousWetY);
+      retained.moveTo(previousX, bottom);
+      retained.lineTo(previousX, previousWetY);
+      let removedStart = -1;
       let drawingReduction = false;
-      for (let index = first; index < end; index++) {
+      for (let index = first + 1; index < end; index++) {
         const point = history[index];
         const px = x(point.time);
-        const inputY = y(point.input, -60);
+        const inputY = y(point.input);
         const wetY = retainedY(point);
-        signal.lineTo(px, inputY);
-        reduced.lineTo(px, inputY);
+        const reduction = Math.min(0, point.reduction);
+        signal.lineTo(px, wetY);
         retained.lineTo(px, wetY);
-        const isReduced = wetY > inputY;
-        if (index > first && (isReduced || previouslyReduced)) {
-          if (!drawingReduction) reductionLine.moveTo(previousX, previousY);
-          reductionLine.lineTo(px, wetY);
+
+        if (reduction < 0 || previousReduction < 0) {
+          if (!drawingReduction) reductionLine.moveTo(previousX, y(previousReduction));
+          reductionLine.lineTo(px, y(reduction));
           drawingReduction = true;
           hasReduction = true;
         } else drawingReduction = false;
+
+        if (wetY > inputY || previousWetY > previousInputY) {
+          if (removedStart < 0) {
+            removedStart = index - 1;
+            ceiling.moveTo(previousX, previousInputY);
+            removed.moveTo(previousX, previousInputY);
+          }
+          ceiling.lineTo(px, inputY);
+          removed.lineTo(px, inputY);
+          hasRemovedSignal = true;
+          if (wetY === inputY || index === end - 1) {
+            for (let reverse = index; reverse >= removedStart; reverse--) {
+              const previous = history[reverse];
+              removed.lineTo(x(previous.time), retainedY(previous));
+            }
+            removed.closePath();
+            removedStart = -1;
+          }
+        }
         previousX = px;
-        previousY = wetY;
-        previouslyReduced = isReduced;
+        previousInputY = inputY;
+        previousWetY = wetY;
+        previousReduction = reduction;
       }
-      retained.lineTo(x(history[end - 1].time), chart.bottom);
+      retained.lineTo(previousX, bottom);
       retained.closePath();
-      for (let index = end - 1; index >= first; index--) {
-        const point = history[index];
-        reduced.lineTo(x(point.time), retainedY(point));
-      }
-      reduced.closePath();
     }
     first = end;
   }
+
+  return { signal, retained, ceiling, removed, reductionLine, hasRemovedSignal, hasReduction };
+}
+
+type DynamicsHistoryGeometry = {
+  history: readonly DynamicsHistoryPoint[];
+  length: number;
+  first: DynamicsHistoryPoint | undefined;
+  last: DynamicsHistoryPoint | undefined;
+  pixelsPerSecond: number;
+  top: number;
+  bottom: number;
+  paths: ReturnType<typeof buildDynamicsHistoryPaths>;
+};
+const dynamicsHistoryGeometry = new WeakMap<CanvasRenderingContext2D, DynamicsHistoryGeometry>();
+const emptyDynamicsHistory: readonly DynamicsHistoryPoint[] = [];
+
+function fillDynamicsHistory(ctx: CanvasRenderingContext2D, paths: DynamicsHistoryGeometry['paths'], palette: CanvasPalette) {
   ctx.fillStyle = palette.ink;
-  ctx.globalAlpha = 0.12;
-  ctx.fill(retained);
-  if (hasReduction) {
-    ctx.fillStyle = palette.destructive;
-    ctx.globalAlpha = 0.19;
-    ctx.fill(reduced);
+  ctx.globalAlpha = 0.18;
+  ctx.fill(paths.retained);
+  if (paths.hasRemovedSignal) {
+    ctx.globalAlpha = 0.07;
+    ctx.fill(paths.removed);
+  }
+}
+
+function strokeDynamicsHistory(ctx: CanvasRenderingContext2D, paths: DynamicsHistoryGeometry['paths'], palette: CanvasPalette) {
+  ctx.strokeStyle = palette.ink;
+  if (paths.hasRemovedSignal) {
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 1;
+    ctx.stroke(paths.ceiling);
+  }
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 2;
+  ctx.stroke(paths.signal);
+  if (paths.hasReduction) {
+    ctx.strokeStyle = palette.destructive;
+    ctx.globalAlpha = dynamicsTraceOpacity.reduction;
+    ctx.lineWidth = 2.2;
+    ctx.stroke(paths.reductionLine);
+  }
+}
+
+type DynamicsSurface = {
+  geometry: DynamicsHistoryGeometry;
+  palette: CanvasPalette;
+  end: number;
+  scale: number;
+  x?: number;
+};
+const dynamicsSurfaces = new WeakMap<HTMLCanvasElement, DynamicsSurface>();
+
+export function moveDynamicsHistory(surface: HTMLCanvasElement, end: number) {
+  const state = dynamicsSurfaces.get(surface);
+  if (!state) return;
+  const x = (state.end - end) * state.geometry.pixelsPerSecond;
+  if (state.x === x) return;
+  state.x = x;
+  surface.style.transform = `translate3d(${x}px, 0, 0)`;
+}
+
+function paintDynamicsHistorySurface(surface: HTMLCanvasElement, geometry: DynamicsHistoryGeometry, palette: CanvasPalette,
+  left: number, right: number, scale: number, end: number) {
+  const last = dynamicsSurfaces.get(surface);
+  if (!last || last.geometry !== geometry || last.palette !== palette || last.scale !== scale) {
+    const ctx = surface.getContext('2d');
+    if (!ctx || !surface.parentElement) return;
+    const { pixelsPerSecond, top, bottom } = geometry;
+    const width = right - left;
+    const height = bottom - top;
+    const padding = Math.ceil(pixelsPerSecond * dynamicsHistoryOverscan) + 2;
+    const css = (pixels: number) => pixels + 'px';
+    const viewport = surface.parentElement.style;
+    viewport.left = css(left);
+    viewport.top = css(top);
+    viewport.width = css(width);
+    viewport.height = css(height);
+    surface.style.left = css(-padding);
+    surface.style.width = css(width + padding);
+    surface.style.height = css(height);
+    const deviceWidth = Math.round((width + padding) * scale);
+    const deviceHeight = Math.round(height * scale);
+    if (surface.width !== deviceWidth) surface.width = deviceWidth;
+    if (surface.height !== deviceHeight) surface.height = deviceHeight;
+    const anchor = geometry.last?.time ?? 0;
+    const origin = geometry.first?.time ?? 0;
+    const offset = (origin - anchor + dynamicsHistorySeconds) * pixelsPerSecond + padding;
+    ctx.resetTransform();
+    ctx.clearRect(0, 0, deviceWidth, deviceHeight);
+    ctx.setTransform(scale, 0, 0, scale, offset * scale, -top * scale);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    fillDynamicsHistory(ctx, geometry.paths, palette);
+    strokeDynamicsHistory(ctx, geometry.paths, palette);
+    dynamicsSurfaces.set(surface, { geometry, palette, scale, end: anchor });
+  }
+  moveDynamicsHistory(surface, end);
+}
+
+function drawDynamicsHistory(ctx: CanvasRenderingContext2D, bounds: PlotBounds, probe: TreatmentProbe | null | undefined, palette: CanvasPalette, options: DynamicsPlotOptions) {
+  const left = bounds.left;
+  const railInset = 15;
+  const laneOffset = 8;
+  const meterSpacing = 37;
+  const plotToMeter = 26;
+  const right = bounds.right + left - railInset - laneOffset - meterSpacing - plotToMeter;
+  if (right <= left) return;
+  const top = bounds.top + 17;
+  const bottom = bounds.bottom - 9;
+  const height = Math.max(1, bottom - top);
+  const y = (db: number, floor: number) => top + height * (1 - dbFraction(db, floor, 0));
+  const history = options.history ?? emptyDynamicsHistory;
+  const first = history[0];
+  const last = history.at(-1);
+  const origin = first?.time ?? 0;
+  const latest = options.historyEnd ?? last?.time ?? 0;
+  const start = latest - dynamicsHistorySeconds;
+  const pixelsPerSecond = (right - left) / dynamicsHistorySeconds;
+  // The panel appends immutable readings and trims the oldest ones. Paint animation
+  // translates the same sample geometry through a fixed clip until new readings arrive.
+  let geometry = dynamicsHistoryGeometry.get(ctx);
+  if (!geometry || geometry.history !== history || geometry.length !== history.length || geometry.first !== first
+    || geometry.last !== last || geometry.pixelsPerSecond !== pixelsPerSecond || geometry.top !== top || geometry.bottom !== bottom) {
+    geometry = {
+      history, length: history.length, first, last, pixelsPerSecond, top, bottom,
+      paths: buildDynamicsHistoryPaths(history, origin, pixelsPerSecond, top, bottom),
+    };
+    dynamicsHistoryGeometry.set(ctx, geometry);
+  }
+  const offset = left + (origin - start) * pixelsPerSecond;
+
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = palette.muted;
+  ctx.textAlign = 'right';
+  ctx.fillText('dBFS', left - 5, top - 13);
+  ctx.strokeStyle = palette.grid;
+  for (let step = 0; step <= 5; step++) {
+    const line = top + height * step / 5;
+    stroke(ctx, left, line, right, line);
+    ctx.fillText(String(-step * 12), left - 5, line);
+  }
+
+  ctx.textAlign = 'center';
+  for (let second = dynamicsHistorySeconds; second >= 0; second -= 2) {
+    const position = right - second * pixelsPerSecond;
+    stroke(ctx, position, top, position, bottom);
+    ctx.fillText(second ? '−' + second + ' s' : 'Now', position, bottom + 13);
+  }
+
+  if (options.historySurface) {
+    paintDynamicsHistorySurface(options.historySurface, geometry, palette, left, right, ctx.getTransform().a, latest);
+  } else {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, right - left, height);
+    ctx.clip();
+    ctx.save();
+    ctx.translate(offset, 0);
+    fillDynamicsHistory(ctx, geometry.paths, palette);
+    ctx.restore();
   }
   if (options.historyThreshold !== undefined) {
     const guide = y(options.historyThreshold, -60);
@@ -1169,19 +1311,13 @@ function drawDynamicsHistory(ctx: CanvasRenderingContext2D, bounds: PlotBounds, 
     ctx.fillStyle = palette.muted;
     ctx.globalAlpha = 1;
     ctx.fillText('Threshold ' + String(options.historyThreshold).replace('-', '−') + ' dBFS',
-      right - 7, guide < chart.top + 18 ? guide + 11 : guide - 9);
+      right - 7, guide < top + 18 ? guide + 11 : guide - 9);
   }
-  if (hasReduction) {
-    ctx.strokeStyle = palette.destructive;
-    ctx.globalAlpha = dynamicsTraceOpacity.reduction;
-    ctx.lineWidth = 2.2;
-    ctx.stroke(reductionLine);
+  if (!options.historySurface) {
+    ctx.translate(offset, 0);
+    strokeDynamicsHistory(ctx, geometry.paths, palette);
+    ctx.restore();
   }
-  ctx.strokeStyle = palette.ink;
-  ctx.globalAlpha = 1;
-  ctx.lineWidth = 2;
-  ctx.stroke(signal);
-  ctx.restore();
   const colors = { output: palette.ink, reduction: palette.destructive };
   const output = probe?.outputChannelPeaks;
   // The detector links both channels, so the same applied reduction is shown on L and R.
@@ -1195,22 +1331,22 @@ function drawDynamicsHistory(ctx: CanvasRenderingContext2D, bounds: PlotBounds, 
         : [{ value: probe?.outputPeak ?? probe?.output, peak: options.outputPeakHold }] },
   ] as const;
   for (const [index, group] of meterGroups.entries()) {
-    const middle = right + 43 + index * 37;
+    const middle = right + plotToMeter + index * meterSpacing;
     const { trace, floor, lanes } = group;
     ctx.textAlign = 'center';
     ctx.fillStyle = palette.muted;
-    ctx.fillText(group.label, middle, chart.top - 20);
+    ctx.fillText(group.label, middle, top - 20);
     for (const [lane, reading] of lanes.entries()) {
-      const center = middle + (lanes.length === 1 ? 0 : lane === 0 ? -8 : 8);
+      const center = middle + (lanes.length === 1 ? 0 : lane === 0 ? -laneOffset : laneOffset);
       const value = reading.value;
       ctx.lineWidth = 7;
       ctx.strokeStyle = palette.grid;
-      stroke(ctx, center, chart.top, center, chart.bottom);
+      stroke(ctx, center, top, center, bottom);
       ctx.globalAlpha = dynamicsTraceOpacity[trace];
       ctx.strokeStyle = colors[trace];
       if (value !== undefined && Number.isFinite(value)) {
         const level = y(value, floor);
-        stroke(ctx, center, trace === 'reduction' ? chart.top : chart.bottom, center, level);
+        stroke(ctx, center, trace === 'reduction' ? top : bottom, center, level);
       }
       if (reading.peak !== undefined) {
         ctx.lineWidth = 1.5;
@@ -1218,8 +1354,8 @@ function drawDynamicsHistory(ctx: CanvasRenderingContext2D, bounds: PlotBounds, 
         stroke(ctx, center - 5, level, center + 5, level);
       }
       ctx.globalAlpha = 1;
-      if (lanes.length === 2) ctx.fillText(lane === 0 ? 'L' : 'R', center, chart.top - 8);
-      ctx.fillText(value === undefined ? '—' : String(Math.round(value)), center, chart.bottom + 13);
+      if (lanes.length === 2) ctx.fillText(lane === 0 ? 'L' : 'R', center, top - 8);
+      ctx.fillText(value === undefined ? '—' : String(Math.round(value)), center, bottom + 13);
     }
   }
   ctx.lineWidth = 1;

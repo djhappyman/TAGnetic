@@ -97,6 +97,7 @@ test.beforeEach(async ({ page }) => {
               if (window.studioFixture.holdTreatment) await new Promise(resolve => { (window.studioFixture.treatmentWaiters ||= []).push(resolve); });
               return { gainDb: args.treatment.normalize ? 4.2 : 0, loudnessLufs: -22.2, outputChannels: args.treatment.mono === 'off' ? 2 : 1 };
             case 'audio_split_compare_levels': {
+              if (window.studioFixture.holdComparison) await new Promise(resolve => { window.studioFixture.releaseComparison = resolve; });
               const measure = treatment => ({ input: -30, output: -30, ...window.studioFixture.treatmentProbe?.({ ...args, treatment }) });
               return { ...measure(args.treatment), alternateOutput: measure(args.alternate).output };
             }
@@ -1770,6 +1771,42 @@ test('the live analyzer keeps receiving audible spectra during EQ edits', async 
   const shown = () => page.evaluate(() => window.studioFixture.toolProbes?.['audio-tool-eq']?.probe);
   await expect.poll(shown).toMatchObject({ outputPeak: -11, original: [-30, -22], treated: [-32, -27] });
   expect((await shown()).dynamicEqMix).toBeUndefined();
+});
+
+test('Dynamics keeps receiving compact audible readings during background level matching', async ({ page }) => {
+  await page.evaluate(() => {
+    window.studioFixture.holdComparison = true;
+    window.studioFixture.treatmentProbe = ({ frame, playback, spectrum }) => ({
+      fromPlayback: playback, playbackFrame: frame, frequencies: spectrum ? [100, 500] : [],
+      original: spectrum ? [-32, -29] : [], treated: spectrum ? [-38, -34] : [],
+      input: -20, output: -26, reduction: [-6], dynamicEqMix: [0.4],
+    });
+  });
+  await page.getByRole('button', { name: 'Split recording', exact: true }).click();
+  const studio = page.getByRole('dialog', { name: 'Split recording' });
+  await studio.getByRole('button', { name: 'Dynamics', exact: true }).click();
+  const request = (action, patch) => page.evaluate(({ action, patch }) => window.__TAURI__.event.emitTo('main',
+    'tagnetic:audio-tools-command', { kind: 'dynamics', action, sourceId: 'recording', patch }), { action, patch });
+  await request('edit', { compressorDb: -30 });
+  await request('play');
+  await expect.poll(async () => (await calls(page, 'probe')).at(-1)?.args).toMatchObject({
+    dynamicsOnly: true, playback: true, spectrum: false, treatment: { gateDb: 0, compressorDb: -30, compressorEnabled: null },
+  });
+  await studio.getByRole('button', { name: 'EQ', exact: true }).click();
+  await expect.poll(async () => (await calls(page, 'probe')).at(-1)?.args).toMatchObject({ playback: true, spectrum: true });
+  expect((await calls(page, 'probe')).at(-1)?.args.dynamicsOnly).toBe(false);
+  await request('level-match');
+  await page.waitForFunction(() => typeof window.studioFixture.releaseComparison === 'function');
+  const currentProbe = label => page.evaluate(name => window.studioFixture.toolProbes?.['audio-tool-' + name]?.probe, label);
+  const first = (await currentProbe('dynamics'))?.playbackFrame ?? 0;
+  try {
+    await expect.poll(async () => (await currentProbe('dynamics'))?.playbackFrame ?? 0).toBeGreaterThan(first);
+    await expect.poll(() => currentProbe('dynamics')).toMatchObject({ frequencies: [], original: [], treated: [], reduction: [-6] });
+    await expect.poll(() => currentProbe('eq')).toMatchObject({ frequencies: [100, 500], treated: [-38, -34] });
+    expect((await currentProbe('dynamics')).dynamicEqMix).toBeUndefined();
+  } finally {
+    await page.evaluate(() => window.studioFixture.releaseComparison());
+  }
 });
 
 test('EQ threshold learning follows the active loop and is undoable', async ({ page }) => {

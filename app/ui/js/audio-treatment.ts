@@ -251,7 +251,15 @@ function readBands(value: AudioTreatment['eqBands']) {
   return bands.length ? bands : null;
 }
 
+export function patchTreatment(settings: AudioTreatment, patch: Partial<AudioTreatment>): AudioTreatment {
+  return normalizeTreatment({ ...settings, ...patch }, settings);
+}
+
 export function readTreatment(value?: Partial<AudioTreatment> | null): AudioTreatment {
+  return normalizeTreatment(value);
+}
+
+function normalizeTreatment(value?: Partial<AudioTreatment> | null, previous?: AudioTreatment): AudioTreatment {
   if (!value) return noTreatment;
   const settings: AudioTreatment = {
     ...noTreatment,
@@ -262,8 +270,9 @@ export function readTreatment(value?: Partial<AudioTreatment> | null): AudioTrea
     hum: value.hum === 'hz50' || value.hum === 'hz60' ? value.hum : 'off',
     swapChannels: value.swapChannels === true,
     polarity: value.polarity === 'left' || value.polarity === 'right' ? value.polarity : 'off',
-    spectralRepairs: readRepairs(value.spectralRepairs ?? null),
-    eqBands: readBands(value.eqBands ?? null),
+    spectralRepairs: previous?.spectralRepairs === value.spectralRepairs
+      ? previous?.spectralRepairs ?? null : readRepairs(value.spectralRepairs ?? null),
+    eqBands: previous?.eqBands === value.eqBands ? previous?.eqBands ?? null : readBands(value.eqBands ?? null),
     eqBypassed: Number.isInteger(value.eqBypassed) ? (value.eqBypassed ?? 0) & 63 : 0,
   };
   for (const key of numberKeys) {

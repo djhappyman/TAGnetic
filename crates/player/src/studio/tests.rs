@@ -402,6 +402,9 @@ fn retune_handoff_accounts_for_a_frame_rendered_after_the_control_snapshot() {
         ..geometry.clone()
     };
     let prepare = |position| {
+        // Studio opens the source anew for each retune. A clone of the dry
+        // reader's file would share its seek position across both workers.
+        let file = File::open(&recording.0).unwrap();
         let pending = Voice::prepare(
             &router,
             1.0,

@@ -3,7 +3,7 @@
   import { Button } from '@ui-sdk/svelte/button';
   import { NumberInput, NumberInputControl } from '@ui-sdk/svelte/number-input';
 
-  let { label, value, min, max, step, unit, color, disabled = false, logarithmic = false,
+  let { label, value, min, max, step, unit, color, zeroLabel, disabled = false, logarithmic = false,
     variant = 'regular', activity = 0, detector, detected = false, resetValue, ondragchange, onvalue }: {
     label: string;
     value: number;
@@ -12,9 +12,10 @@
     step: number;
     unit: string;
     color: string;
+    zeroLabel?: string;
     disabled?: boolean;
     logarithmic?: boolean;
-    variant?: 'regular' | 'gain' | 'range';
+    variant?: 'regular' | 'gain' | 'range' | 'compressor' | 'compressor-trim';
     activity?: number;
     detector?: number;
     detected?: boolean;
@@ -50,7 +51,9 @@
   const detectorAngle = $derived(detector === undefined ? 0 : clamp((detector - min) / (max - min)) * 270);
   const rangeAngle = $derived(variant === 'range' ? clamp(Math.abs(value) / Math.max(Math.abs(min), Math.abs(max))) * Math.sign(value) * 135 : 0);
   const decimals = $derived(String(step).split('.')[1]?.length ?? 0);
-  const display = $derived(value.toLocaleString(undefined, { maximumFractionDigits: decimals }));
+  const namedZero = $derived(value === 0 ? zeroLabel : undefined);
+  const display = $derived(namedZero ?? value.toLocaleString(undefined, { maximumFractionDigits: decimals }));
+  const displayUnit = $derived(namedZero ? '' : unit);
 
   function start(event: PointerEvent) {
     if (disabled || editing || event.button !== 0 || drag || max <= min) return;
@@ -146,14 +149,15 @@
 
 <svelte:window onkeydowncapture={keys} onblur={() => finish()}/>
 
-<div class="eq-dial" class:editing class:gain={variant === 'gain'} class:range={variant === 'range'}
+<div class={['eq-dial', variant, { editing }]}
   data-eq-dial={label} bind:this={element} style:--dial-color={color} style:--dial-value={angle + 'deg'}
+  style:--dial-progress={variant === 'compressor-trim' ? fraction * 100 + '%' : undefined}
   style:--range-start={135 + Math.min(0, rangeAngle) + 'deg'}
   style:--range-end={135 + Math.max(0, rangeAngle) + 'deg'}
   style:--live-start={135 + Math.min(0, rangeAngle) * clamp(activity) + 'deg'}
   style:--live-end={135 + Math.max(0, rangeAngle) * clamp(activity) + 'deg'} onkeydowncapture={editKeys}>
   <Button type="button" class="dial-ring" disabled={disabled || max <= min}
-    data-dragging={dragging} aria-label={label + ', ' + display + (unit ? ' ' + unit : '')}
+    data-dragging={dragging} aria-label={label + ', ' + display + (displayUnit ? ' ' + displayUnit : '')}
     aria-description={resetValue === undefined ? 'Drag to adjust. Double-click or press Enter to type a value.'
       : 'Drag to adjust. Double-click to reset. Press Enter to type a value.'}
     title={resetValue !== undefined ? 'Drag to adjust · Double-click to reset · Enter to type'
@@ -165,6 +169,10 @@
     ondblclick={doubleClick}>
     {#if variant === 'range'}
       <span class="range-face" aria-hidden="true"></span>
+    {:else if variant === 'compressor-trim'}
+      <span class="trim-track" aria-hidden="true"></span>
+      <span class="label">{label}</span>
+      <span class="readout">{display}{#if displayUnit}<small>{displayUnit}</small>{/if}</span>
     {:else}
       <span class="label">{label}</span>
       <span class="dial-face" aria-hidden="true">
@@ -173,12 +181,12 @@
           <span class="detector-mark" class:detected style:--detector-angle={detectorAngle + 'deg'}></span>
         {/if}
       </span>
-      <span class="readout">{display}{#if unit}<small>{unit}</small>{/if}</span>
+      <span class="readout">{display}{#if displayUnit}<small>{displayUnit}</small>{/if}</span>
     {/if}
   </Button>
   {#if editing}
     <NumberInput class="dial-value" {value} {min} {max} {step} largeStep={step * 5}
-      disabled={disabled || max <= min} onValueCommit={next => { if (!cancelEdit && next !== null) onvalue(next); }}>
+      disabled={disabled || max <= min} onValueCommit={next => { if (!disabled && !cancelEdit && next !== null) onvalue(next); }}>
       <NumberInputControl class="dial-input" aria-label={unit ? label + ' in ' + unit : label}
         onfocusout={() => closeEdit()}/>
     </NumberInput>
@@ -219,6 +227,7 @@
   .eq-dial :global(.dial-ring:hover .dial-face) { filter:brightness(1.13); }
   .eq-dial :global(.dial-ring[data-dragging=true]) { cursor:grabbing; }
   .eq-dial :global(.dial-ring:disabled) { opacity:.55; cursor:default; }
+  .compressor :global(.dial-ring:disabled), .compressor-trim :global(.dial-ring:disabled) { opacity:1; }
   .eq-dial :global(.dial-ring:focus-visible) { outline:none; }
   .eq-dial :global(.dial-ring:focus-visible .label) { color:var(--dial-color); }
   .eq-dial :global(.dial-ring:focus-visible .readout) { background:var(--sel-tint); }
@@ -229,6 +238,25 @@
   }
   .readout small { margin-inline-start:2px; color:var(--muted); font-size:9px; }
   .editing .readout { visibility:hidden; }
+  .compressor :global(.dial-ring) { gap:var(--sp-1); }
+  .compressor .dial-face { grid-row:1; }
+  .compressor .label { color:var(--text); font-size:var(--compressor-dial-label-size, var(--text-xs)); }
+  .compressor .dial-face::before {
+    inset:4px;
+    border:1px solid var(--border);
+    background:radial-gradient(ellipse at 40% 24%, var(--row-hover), var(--panel) 75%);
+    box-shadow:0 2px 3px rgb(0 0 0 / 25%);
+  }
+  .compressor .dial-needle { inset:7px; }
+  .compressor .dial-needle::before { inline-size:4px; block-size:4px; inset-block-start:0; }
+  .compressor :global(.dial-ring:focus-visible .dial-face) { outline:2px solid var(--accent); outline-offset:2px; }
+  .compressor-trim :global(.dial-ring) { gap:1px; padding-block-start:var(--sp-1); }
+  .trim-track {
+    inline-size:70%; block-size:7px; border-radius:0 0 65% 65%;
+    background:linear-gradient(to right,var(--dial-color) var(--dial-progress),var(--border) var(--dial-progress));
+    mask-image:radial-gradient(ellipse 82% 160% at 50% -80%, transparent 95%, #000 100%);
+  }
+  .compressor-trim :global(.dial-ring:focus-visible) { outline:2px solid var(--accent); outline-offset:1px; }
   .eq-dial :global(.dial-value) { position:absolute; inset:auto 1px 0; }
   .eq-dial :global(.dial-input) {
     width:100%; border:0; outline:none; box-shadow:none; background:var(--sel-tint);

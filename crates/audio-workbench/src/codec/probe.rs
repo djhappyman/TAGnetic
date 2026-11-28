@@ -915,18 +915,35 @@ pub(super) fn amplitude_db(amplitude: f64) -> f32 {
     (20.0 * amplitude.log10()).max(f64::from(FLOOR_DB)) as f32
 }
 
-fn level_db(samples: &[i32]) -> (f32, f32) {
-    let mut power = 0.0;
-    let mut peak = 0;
-    for &sample in samples {
-        power += (f64::from(sample) / f64::from(PCM_SCALE)).powi(2);
-        peak = peak.max(sample.unsigned_abs());
+#[derive(Default)]
+struct SampleLevels {
+    count: usize,
+    power: f64,
+    peak: u32,
+}
+
+impl SampleLevels {
+    fn extend(&mut self, samples: &[i32]) {
+        self.count += samples.len();
+        for &sample in samples {
+            self.power += (f64::from(sample) / f64::from(PCM_SCALE)).powi(2);
+            self.peak = self.peak.max(sample.unsigned_abs());
+        }
     }
-    let peak_power = (peak as f32 / PCM_SCALE).powi(2);
-    (
-        power_db((power / samples.len().max(1) as f64) as f32),
-        power_db(peak_power),
-    )
+
+    fn db(&self) -> (f32, f32) {
+        let peak_power = (self.peak as f32 / PCM_SCALE).powi(2);
+        (
+            power_db((self.power / self.count.max(1) as f64) as f32),
+            power_db(peak_power),
+        )
+    }
+}
+
+fn level_db(samples: &[i32]) -> (f32, f32) {
+    let mut levels = SampleLevels::default();
+    levels.extend(samples);
+    levels.db()
 }
 
 fn waveform_samples(

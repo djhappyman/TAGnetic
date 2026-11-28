@@ -1,11 +1,12 @@
 //! Analysis uses decoded playback packets on the worker, never on the device callback.
 use super::{
-    centered, interleaved, level_db, overlap, probe_fft_size, spectrum_views, with_spectrum,
-    MediaError, SourceInfo, SpectralEqResponse, TreatmentProbe, TreatmentProbeOptions,
+    centered, interleaved, overlap, probe_fft_size, spectrum_views, with_spectrum, MediaError,
+    SampleLevels, SourceInfo, SpectralEqResponse, TreatmentProbe, TreatmentProbeOptions,
     REDUCTION_POINTS,
 };
-use crate::AudioTreatment;
+use crate::{AudioTreatment, FrameRange};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_HISTORY_SAMPLES: usize = 2_097_152;
@@ -39,7 +40,7 @@ pub struct PlaybackHistory {
     revision: u64,
     producing: bool,
     cached_loop: Option<crate::FrameRange>,
-    packets: VecDeque<Packet>,
+    packets: VecDeque<Arc<Packet>>,
     sample_count: usize,
     last_read: Option<u64>,
 }
@@ -49,11 +50,10 @@ pub struct PlaybackProbeWindow {
     rate: u32,
     dry_channels: usize,
     wet_channels: usize,
-    dry: Vec<i32>,
-    wet: Vec<i32>,
+    span: FrameRange,
+    meter_range: FrameRange,
+    packets: Vec<Arc<Packet>>,
     readings: PlaybackReadings,
-    output_peak: f32,
-    output_channel_peaks: Option<[f32; 2]>,
     reduction: Vec<f32>,
     gate: Option<Vec<f32>>,
 }
@@ -136,7 +136,7 @@ impl PlaybackHistory {
             revision: self.revision,
         };
         self.sample_count += Self::footprint(&packet);
-        self.packets.push_back(packet);
+        self.packets.push_back(Arc::new(packet));
         let oldest = self.cached_loop.map_or_else(
             || end.saturating_sub(u64::from(layout.0.sample_rate) * 2),
             |range| range.start,
@@ -154,7 +154,11 @@ impl PlaybackHistory {
         }
     }
 
-    pub fn take(&mut self, frame: u64, treatment: AudioTreatment) -> Option<PlaybackProbeWindow> {
+    pub fn take(
+        &mut self,
+        frame: u64,
+        treatment: Option<&AudioTreatment>,
+    ) -> Option<PlaybackProbeWindow> {
         self.requested = Some(Instant::now());
         let (input, output) = self.layout?;
         if frame >= input.frames {
@@ -168,14 +172,22 @@ impl PlaybackHistory {
             .packets
             .iter()
             .find(|packet| (packet.start..packet.end).contains(&frame))?;
-        let mut readings = audible.readings.clone();
-        if self.treatment != treatment || audible.revision != self.revision {
-            // PCM and peaks describe the sound at the playhead during a retune.
-            // Per-band readings belong only to the matching recipe.
-            readings.mix.clear();
-            readings.eq_detectors.clear();
-            readings.spectral_response.clear();
-        }
+        // Dynamics-only callers omit the recipe and rely on the stream's
+        // measurements. EQ readings also need the caller's matching recipe.
+        let same_eq_recipe = treatment.is_some_and(|settings| self.treatment == *settings)
+            && audible.revision == self.revision;
+        let treatment = treatment.unwrap_or(&self.treatment);
+        let mut readings = if same_eq_recipe {
+            audible.readings.clone()
+        } else {
+            // Scalar readings still describe the audible packet during a
+            // retune. Per-band readings belong only to the matching recipe.
+            PlaybackReadings {
+                detector: audible.readings.detector,
+                overload: audible.readings.overload,
+                ..PlaybackReadings::default()
+            }
+        };
         // A playback worker can be slightly behind the right side of a centred
         // FFT window. Use the available adjacent frames rather than seeking.
         let span = overlap(first, last, desired)?;
@@ -185,20 +197,21 @@ impl PlaybackHistory {
         if span.end - span.start < width.min(available) / 2 {
             return None;
         }
-        let dry_channels = usize::from(input.channels);
-        let wet_channels = usize::from(output.channels);
-        let frames = (span.end - span.start) as usize;
-        let mut dry = Vec::with_capacity(frames * dry_channels);
-        let mut wet = Vec::with_capacity(frames * wet_channels);
+        let compressor = treatment.compressor_active() || audible.readings.reduction != 0.0;
+        let gate_enabled = treatment.gate_db != 0 || audible.readings.gate_reduction != 0.0;
         let history = frame.saturating_sub(u64::from(input.sample_rate) * 3 / 4);
         let step = (frame + 1 - history).div_ceil(REDUCTION_POINTS as u64);
-        let mut reduction = Vec::with_capacity(REDUCTION_POINTS);
-        let mut gate = (treatment.gate_db != 0).then(|| Vec::with_capacity(REDUCTION_POINTS));
+        let mut reduction = if compressor {
+            Vec::with_capacity(REDUCTION_POINTS)
+        } else {
+            Vec::new()
+        };
+        let mut gate = gate_enabled.then(|| Vec::with_capacity(REDUCTION_POINTS));
         let mut at = history.max(first);
         let meter_start = frame
             .saturating_sub(u64::from(input.sample_rate) / 30)
             .max(span.start);
-        let meter_range = crate::FrameRange {
+        let meter_range = FrameRange {
             start: meter_start,
             end: frame + 1,
         };
@@ -209,58 +222,56 @@ impl PlaybackHistory {
         self.last_read = Some(frame);
         let mut overload = false;
         let mut eq_input_peak = None::<f32>;
-        let mut output_peak = 0_u32;
-        let mut stereo_peaks = [0_u32; 2];
+        let mut packets = Vec::new();
         for packet in &self.packets {
-            if let Some(part) = overlap(packet.start, packet.end, span) {
-                dry.extend_from_slice(&packet.dry[interleaved(part, packet.start, dry_channels)]);
-                wet.extend_from_slice(&packet.wet[interleaved(part, packet.start, wet_channels)]);
+            if packet.start >= span.end {
+                break;
             }
-            if let Some(part) = overlap(packet.start, packet.end, meter_range) {
-                if packet.revision == audible.revision {
-                    if let Some(peak) = packet.readings.eq_input_peak {
-                        eq_input_peak =
-                            Some(eq_input_peak.map_or(peak, |previous| previous.max(peak)));
-                    }
-                }
-                let samples = &packet.wet[interleaved(part, packet.start, wet_channels)];
-                if wet_channels == 2 {
-                    for &[left, right] in samples.as_chunks::<2>().0 {
-                        stereo_peaks[0] = stereo_peaks[0].max(left.unsigned_abs());
-                        stereo_peaks[1] = stereo_peaks[1].max(right.unsigned_abs());
-                    }
-                } else {
-                    for sample in samples {
-                        output_peak = output_peak.max(sample.unsigned_abs());
-                    }
+            if packet.end > span.start {
+                packets.push(Arc::clone(packet));
+            }
+            if packet.end > meter_start
+                && packet.start <= frame
+                && packet.revision == audible.revision
+            {
+                if let Some(peak) = packet.readings.eq_input_peak {
+                    eq_input_peak = Some(eq_input_peak.map_or(peak, |previous| previous.max(peak)));
                 }
             }
             if packet.end > since && packet.start <= frame {
                 overload |= packet.readings.overload;
             }
-            while at.min(frame) >= packet.start && at < packet.end && at <= frame {
-                if treatment.compressor_active() {
-                    reduction.push(packet.readings.reduction);
+            if compressor || gate_enabled {
+                while at >= packet.start && at < packet.end && at <= frame {
+                    if compressor {
+                        reduction.push(packet.readings.reduction);
+                    }
+                    if let Some(gate) = &mut gate {
+                        gate.push(packet.readings.gate_reduction);
+                    }
+                    at += step;
                 }
-                if let Some(gate) = &mut gate {
-                    gate.push(packet.readings.gate_reduction);
-                }
-                at += step;
             }
+        }
+        // The history stride can end before the packet at the playhead.
+        // Match its latest point to the same audible frame as the detector.
+        if let Some(last) = reduction.last_mut() {
+            *last = audible.readings.reduction;
+        }
+        if let Some(last) = gate.as_mut().and_then(|trace| trace.last_mut()) {
+            *last = audible.readings.gate_reduction;
         }
         readings.overload |= overload;
         readings.eq_input_peak = eq_input_peak;
-        let peak_db = |sample| super::amplitude_db(f64::from(sample) / f64::from(super::PCM_SCALE));
         Some(PlaybackProbeWindow {
             frame,
             rate: input.sample_rate,
-            dry_channels,
-            wet_channels,
-            dry,
-            wet,
+            dry_channels: usize::from(input.channels),
+            wet_channels: usize::from(output.channels),
+            span,
+            meter_range,
+            packets,
             readings,
-            output_peak: peak_db(output_peak.max(stereo_peaks[0]).max(stereo_peaks[1])),
-            output_channel_peaks: (wet_channels == 2).then(|| stereo_peaks.map(peak_db)),
             reduction,
             gate,
         })
@@ -289,15 +300,56 @@ impl PlaybackProbeWindow {
         options: TreatmentProbeOptions,
         mut stopped: impl FnMut() -> bool,
     ) -> Result<TreatmentProbe, MediaError> {
-        let (input, input_peak) = level_db(&self.dry);
-        let (output, _) = level_db(&self.wet);
+        // Decoded packet references were acquired under the history lock. PCM
+        // inspection and the optional FFT use them on the analysis worker.
+        let frames = (self.span.end - self.span.start) as usize;
+        let mut spectrum_samples = options.spectrum.then(|| {
+            (
+                Vec::with_capacity(frames * self.dry_channels),
+                Vec::with_capacity(frames * self.wet_channels),
+            )
+        });
+        let mut input_levels = SampleLevels::default();
+        let mut output_levels = SampleLevels::default();
+        let mut output_peak = 0_u32;
+        let mut stereo_peaks = [0_u32; 2];
+        for packet in &self.packets {
+            let span = FrameRange {
+                start: packet.start.max(self.span.start),
+                end: packet.end.min(self.span.end),
+            };
+            let dry = &packet.dry[interleaved(span, packet.start, self.dry_channels)];
+            let wet = &packet.wet[interleaved(span, packet.start, self.wet_channels)];
+            input_levels.extend(dry);
+            output_levels.extend(wet);
+            if let Some((dry_samples, wet_samples)) = &mut spectrum_samples {
+                dry_samples.extend_from_slice(dry);
+                wet_samples.extend_from_slice(wet);
+            }
+            if let Some(part) = overlap(packet.start, packet.end, self.meter_range) {
+                let samples = &packet.wet[interleaved(part, packet.start, self.wet_channels)];
+                if self.wet_channels == 2 {
+                    for &[left, right] in samples.as_chunks::<2>().0 {
+                        stereo_peaks[0] = stereo_peaks[0].max(left.unsigned_abs());
+                        stereo_peaks[1] = stereo_peaks[1].max(right.unsigned_abs());
+                    }
+                } else {
+                    for sample in samples {
+                        output_peak = output_peak.max(sample.unsigned_abs());
+                    }
+                }
+            }
+        }
+        let (input, input_peak) = input_levels.db();
+        let (output, _) = output_levels.db();
+        let peak_db = |sample| super::amplitude_db(f64::from(sample) / f64::from(super::PCM_SCALE));
         let (mut original, mut treated, mut frequencies) = (Vec::new(), Vec::new(), Vec::new());
-        if options.spectrum {
+        if let Some((dry, wet)) = spectrum_samples {
             with_spectrum(live_fft_size(self.rate) as usize, self.rate, |spectrum| {
                 (original, treated) = spectrum_views(
                     spectrum,
-                    (&self.dry, self.dry_channels),
-                    (&self.wet, self.wet_channels),
+                    (&dry, self.dry_channels),
+                    (&wet, self.wet_channels),
                     true,
                     options.spectrum_view,
                     &mut stopped,
@@ -317,11 +369,11 @@ impl PlaybackProbeWindow {
             output,
             input_peak,
             eq_input_peak: self.readings.eq_input_peak.unwrap_or(input_peak),
-            output_peak: self.output_peak,
+            output_peak: peak_db(output_peak.max(stereo_peaks[0]).max(stereo_peaks[1])),
             output_overload: self.readings.overload,
             from_playback: true,
             playback_frame: Some(self.frame),
-            output_channel_peaks: self.output_channel_peaks,
+            output_channel_peaks: (self.wet_channels == 2).then(|| stereo_peaks.map(peak_db)),
             detector: self.readings.detector,
             gate_reduction: self.gate,
             dynamic_eq_mix: self.readings.mix,
@@ -386,14 +438,17 @@ mod tests {
                 readings,
             );
         }
-        for frame in [144_000, 1_000] {
-            let probe = history
-                .take(frame, settings.clone())
-                .unwrap()
-                .analyze(TreatmentProbeOptions::default(), || false)
-                .unwrap();
-            assert!((probe.eq_input_peak - probe.input_peak + 18.0).abs() < 0.01);
-            assert!((probe.output_peak - probe.eq_input_peak).abs() < 0.01);
+        assert!(!history.producing());
+        for recipe in [Some(&settings), None] {
+            for frame in [144_000, 1_000] {
+                let probe = history
+                    .take(frame, recipe)
+                    .unwrap()
+                    .analyze(TreatmentProbeOptions::default(), || false)
+                    .unwrap();
+                assert!((probe.eq_input_peak - probe.input_peak + 18.0).abs() < 0.01);
+                assert!((probe.output_peak - probe.eq_input_peak).abs() < 0.01);
+            }
         }
     }
 
@@ -413,7 +468,7 @@ mod tests {
             eq_output_db: -6.0,
             ..recipe.clone()
         };
-        assert!(history.take(0, recipe.clone()).is_none());
+        assert!(history.take(0, Some(&recipe)).is_none());
         history.push(
             0,
             (input, input),
@@ -441,7 +496,7 @@ mod tests {
         );
         for (frame, settings) in [(3000, changed.clone()), (5000, recipe)] {
             let older = history
-                .take(frame, settings.clone())
+                .take(frame, Some(&settings))
                 .unwrap()
                 .analyze(
                     TreatmentProbeOptions {
@@ -456,7 +511,7 @@ mod tests {
             assert!((older.input - older.output - 6.0206).abs() < 0.001);
         }
         let result = history
-            .take(5000, changed.clone())
+            .take(5000, Some(&changed))
             .unwrap()
             .analyze(
                 TreatmentProbeOptions {
@@ -481,6 +536,95 @@ mod tests {
             &wet,
             PlaybackReadings::default(),
         );
-        assert!(history.take(5000, changed).is_none());
+        assert!(history.take(5000, Some(&changed)).is_none());
+    }
+
+    #[test]
+    fn dynamics_meter_uses_audible_packet_and_keeps_exact_stereo_levels() {
+        let source = SourceInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 48_000,
+            bits_per_sample: Some(24),
+        };
+        let treatment = AudioTreatment {
+            compressor_enabled: Some(true),
+            compressor_db: -18,
+            gate_db: -42,
+            ..AudioTreatment::default()
+        };
+        let mut history = PlaybackHistory::default();
+        assert!(history.take(0, None).is_none());
+        let dry = [1_000_000_000, 700_000_000].repeat(4096);
+        let previous_wet = [300_000_000, 150_000_000].repeat(4096);
+        let mut wet = [500_000_000, 200_000_000].repeat(4096);
+        // A peak after the playhead belongs to the RMS window, but not to the
+        // meter interval. The meter must never report that future peak.
+        wet[2] = i32::MIN;
+        for (start, wet, reduction, gate) in
+            [(0, &previous_wet, -3.0, -16.0), (4096, &wet, -7.0, -2.0)]
+        {
+            history.push(
+                start,
+                (source, source),
+                treatment.clone(),
+                &dry,
+                wet,
+                PlaybackReadings {
+                    detector: Some(-12.0),
+                    reduction,
+                    gate_reduction: gate,
+                    mix: vec![0.7],
+                    eq_input_peak: Some(-21.0),
+                    ..PlaybackReadings::default()
+                },
+            );
+        }
+        let meter = history.take(4096, None).unwrap();
+        let spectrum = history.take(4096, Some(&treatment)).unwrap();
+        // Seeking replaces the shared history. In-flight analysis still uses
+        // the exact packets captured for its request.
+        history.push(
+            16_384,
+            (source, source),
+            treatment.clone(),
+            &dry,
+            &wet,
+            PlaybackReadings::default(),
+        );
+        assert!(history.take(4096, None).is_none());
+        let meter = meter
+            .analyze(TreatmentProbeOptions::default(), || false)
+            .unwrap();
+        let spectrum = spectrum
+            .analyze(
+                TreatmentProbeOptions {
+                    spectrum: true,
+                    ..TreatmentProbeOptions::default()
+                },
+                || false,
+            )
+            .unwrap();
+        assert_eq!(meter.playback_frame, Some(4096));
+        assert_eq!(meter.reduction.len(), REDUCTION_POINTS);
+        assert_eq!(&meter.reduction[REDUCTION_POINTS - 2..], [-3.0, -7.0]);
+        assert_eq!(
+            &meter.gate_reduction.as_ref().unwrap()[REDUCTION_POINTS - 2..],
+            [-16.0, -2.0]
+        );
+        assert_eq!(meter.reduction, spectrum.reduction);
+        assert_eq!(meter.gate_reduction, spectrum.gate_reduction);
+        assert_eq!(spectrum.dynamic_eq_mix, [0.7]);
+        assert!(meter.dynamic_eq_mix.is_empty() && meter.frequencies.is_empty());
+        assert_eq!(meter.detector, spectrum.detector);
+        assert_eq!(meter.input, spectrum.input);
+        assert_eq!(meter.input_peak, spectrum.input_peak);
+        assert_eq!(meter.eq_input_peak, spectrum.eq_input_peak);
+        assert_eq!(meter.output, spectrum.output);
+        assert_eq!(meter.output_peak, spectrum.output_peak);
+        assert_eq!(meter.output_channel_peaks, spectrum.output_channel_peaks);
+        let [left, right] = meter.output_channel_peaks.unwrap();
+        assert!((left - (-12.6592)).abs() < 0.001);
+        assert!((right - (-20.6180)).abs() < 0.001);
     }
 }

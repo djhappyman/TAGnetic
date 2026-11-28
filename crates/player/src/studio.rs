@@ -195,7 +195,7 @@ impl Shared {
         &self,
         owner: &str,
         frame: u64,
-        settings: AudioTreatment,
+        settings: Option<&AudioTreatment>,
     ) -> (bool, Option<PlaybackProbeWindow>) {
         let history = {
             let state = self.0.lock().unwrap_or_else(|p| p.into_inner());

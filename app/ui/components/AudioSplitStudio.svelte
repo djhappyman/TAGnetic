@@ -20,7 +20,7 @@
     type EqMatchDetail, type EqMatchResult, type EqReference, type PreviewBand, type RepairListenCommand, type RepairListenState, type RepairLoopPreferences, type RepairTrialOutput,
     type SpectrogramViewOptions, type ToolRequest, type ToolSnapshot, type ToolVisibility,
   } from '../js/audio-tools-window';
-  import { compressorActive, maxSpectralRepairs, type EqBand, type SpectralRepair } from '../js/audio-treatment';
+  import { compressorActive, maxSpectralRepairs, patchTreatment, type EqBand, type SpectralRepair } from '../js/audio-treatment';
   import type { TreatmentProbe } from '../js/audio-treatment-plot';
   import { copyTreatmentSettings, portableTreatment, readCopiedTreatment, readTreatmentRecipes,
     saveTreatmentRecipes, treatmentForRecording, type TreatmentRecipe } from '../js/audio-treatment-recipes';
@@ -81,12 +81,14 @@
   type Tool = typeof toolModes[number];
   const toolRevisions: Partial<Record<Tool, string>> = {};
   let toolGesture: string | undefined;
-  let gestureCheckpoint: { undo: HistoryStep[]; redo: HistoryStep[]; dirty: boolean } | undefined;
+  let gestureCheckpoint: { undo: HistoryStep[]; redo: HistoryStep[]; dirty: boolean; settings: AudioTreatment } | undefined;
   let usedToolWindows = false;
   let toolWindowError = $state('');
   const visibleTools = new Set<Tool>();
   const connectedTools = new Set<Tool>();
   const sentToolStates: Partial<Record<Tool, ToolSnapshot | null>> = {};
+  let dynamicsSettingsSource: AudioTreatment | undefined;
+  let dynamicsSettings = noTreatment;
   const toolPins: Partial<Record<Tool, boolean>> = {};
   let activeToolTheme: ToolSnapshot['theme'] | undefined;
   let toolTimer: ReturnType<typeof setInterval> | undefined;
@@ -95,7 +97,7 @@
   let repairMeterRetryAt = 0;
   let repairMeterRead = { sequence: -1, at: 0 };
   const liveMeterRate = 30;
-  type ProbeLane = { pending?: string; retryAt: number; latest?: { key: string; sourceId: string; probe: TreatmentProbe } };
+  type ProbeLane = { pending?: string; retryAt: number; latest?: { key: string; sourceId: string; probe: TreatmentProbe; dynamicsOnly?: boolean } };
   let eqAnalyzerView: 'before' | 'after' | 'both' | 'off' = 'both';
   let reference: EqReference | undefined;
   let referenceMatch: EqMatchResult | undefined;
@@ -154,7 +156,6 @@
   let compareRevision = 0;
   let comparisonReady = false;
   let comparisonInFlight = 0;
-  let comparisonUsesProbe = false;
   let comparisonTimer: ReturnType<typeof setTimeout> | undefined;
   let treatmentVersion = 0;
   let retuneVersion = 0;
@@ -886,22 +887,28 @@
     retuneListening(true);
   }
 
-  function queueComparison(delay = 250) {
+  function queueComparison(delay = 250, keepGain = false) {
     clearTimeout(comparisonTimer);
     const revision = ++compareRevision;
     comparisonReady = false;
-    comparisonGain = noComparisonGain;
+    if (!keepGain) comparisonGain = noComparisonGain;
     const opened = source;
     const settings = listeningSettings();
     if (!opened || phase !== 'edit') return;
     const alternate = comparisonAlternate && !reference?.preview
       ? readTreatment({ ...settings, ...comparisonAlternate }) : undefined;
     const compareBoth = alternate && !sameTreatment(settings, alternate);
-    if (!compareBoth && (!levelMatch || !hasTreatment(settings))) return;
+    if (!compareBoth && (!levelMatch || !hasTreatment(settings))) { comparisonGain = noComparisonGain; return; }
     const frame = Math.max(0, Math.min(opened.frames - 1, Math.round(playhead)));
     function match(current: ComparisonLevels, other?: ComparisonLevels) {
       comparisonReady = true;
-      if (!Number.isFinite(current.output) || current.output <= -72) return;
+      if (!Number.isFinite(current.output) || current.output <= -72) {
+        if (comparisonGain !== noComparisonGain) {
+          comparisonGain = noComparisonGain;
+          retuneListening(true);
+        }
+        return;
+      }
       const matchOriginal = levelMatch && Number.isFinite(current.input) && current.input > -72;
       let target = matchOriginal ? Math.min(current.input, current.output) : current.output;
       if (other && Number.isFinite(other.output) && other.output > -72) target = Math.min(target, other.output);
@@ -921,26 +928,21 @@
     comparisonTimer = setTimeout(async () => {
       if (!stillCurrent()) return;
       comparisonInFlight = revision;
-      comparisonUsesProbe = !compareBoth;
       try {
+        // Use the independent comparison worker even for Original/Treated
+        // matching, so offline decoding cannot displace audible meters.
+        const current = await audioCommand<ComparisonLevels & { alternateOutput: number }>('compare_levels', {
+          id: opened.id, frame, treatment: settings, alternate: compareBoth ? alternate : noTreatment,
+        });
+        if (!stillCurrent() || !current) return;
         if (compareBoth) {
-          const current = await audioCommand<ComparisonLevels & { alternateOutput: number }>('compare_levels', {
-            id: opened.id, frame, treatment: settings, alternate,
-          });
-          if (!stillCurrent() || !current) return;
           const other = { input: current.input, output: current.alternateOutput };
           comparisonCache = { sourceId: opened.id, frame, readings: [{ settings, levels: current }, { settings: alternate, levels: other }] };
           match(current, other);
-        } else {
-          const current = await audioCommand<ComparisonLevels>('probe', { id: opened.id, frame, treatment: settings, spectrum: false });
-          if (stillCurrent() && current) match(current);
-        }
+        } else match(current);
       } catch { /* Keep the preview at its actual level if measurement fails. */ }
       finally {
-        if (comparisonInFlight === revision) {
-          comparisonInFlight = 0;
-          comparisonUsesProbe = false;
-        }
+        if (comparisonInFlight === revision) comparisonInFlight = 0;
       }
     }, delay);
   }
@@ -1291,7 +1293,12 @@
   }
 
   function publishToolState(kind: Tool, force = false) {
-    const selectedSettings = kind === 'eq' ? listeningSettings() : treatment;
+    if (kind === 'dynamics' && treatment !== dynamicsSettingsSource) {
+      dynamicsSettingsSource = treatment;
+      const settings = { ...noTreatment, ...toolPatch('dynamics', treatment), mono: treatment.mono };
+      if (!sameTreatment(settings, dynamicsSettings)) dynamicsSettings = settings;
+    }
+    const selectedSettings = kind === 'eq' ? listeningSettings() : kind === 'dynamics' ? dynamicsSettings : treatment;
     const snapshot: ToolSnapshot | null = source && active && phase === 'edit' ? {
       sourceId: source.id, frame: playhead, sampleRate, frames: source.frames, settings: selectedSettings, stereo: hasStereo,
       playing, original: hearOriginal, loop: loopEnabled, revision: toolRevisions[kind], theme: activeToolTheme ??= toolTheme(),
@@ -1332,7 +1339,7 @@
     const sameSource = !force && snapshot?.sourceId === sent?.sourceId;
     const message = snapshot && sameSource ? { ...snapshot, overview: undefined, stereoOverview: undefined,
       cuts: snapshot.cuts === sent?.cuts ? undefined : snapshot.cuts,
-      settings: kind === 'repair' && snapshot.settings === sent?.settings ? undefined : snapshot.settings } : snapshot;
+      settings: kind !== 'eq' && snapshot.settings === sent?.settings ? undefined : snapshot.settings } : snapshot;
     return sendToolState(kind, message)?.catch(reason => {
       if (sentToolStates[kind]?.sourceId === snapshot?.sourceId) sentToolStates[kind] = undefined;
       console.error(reason);
@@ -1352,9 +1359,13 @@
 
   function publishCachedProbe(kind: Tool) {
     const update = (kind === 'repair' ? repairLane : meterLane).latest;
-    if (update && update.sourceId === source?.id) {
+    if (update && update.sourceId === source?.id && (kind === 'dynamics' || !update.dynamicsOnly)) {
       const { sourceId, probe } = update;
-      void sendToolProbe(kind, { sourceId, probe })?.catch(console.error);
+      const reading = kind === 'dynamics' ? {
+        ...probe, frequencies: [], original: [], treated: [],
+        dynamicEqMix: undefined, dynamicEqDetectors: undefined, spectralResponse: undefined,
+      } : probe;
+      void sendToolProbe(kind, { sourceId, probe: reading })?.catch(console.error);
     }
   }
 
@@ -1395,7 +1406,7 @@
     const targets = () => [...visibleTools].filter(kind => spectrogram ? kind === 'repair'
       : kind === 'dynamics' || kind === 'eq');
     const now = performance.now();
-    if (!opened || !active || phase !== 'edit' || (!spectrogram && (lane.pending || comparisonUsesProbe))
+    if (!opened || !active || phase !== 'edit' || (!spectrogram && lane.pending)
       || (now < lane.retryAt && !movedViewport) || !targets().length) return;
     const frame = Math.max(0, Math.min(opened.frames - 1, Math.round(playing && !buffering && !scrubbing ? clockFrame(now) : playhead)));
     const version = transportVersion;
@@ -1407,6 +1418,7 @@
     const spectrumView = spectrum ? eqAnalyzerView : undefined;
     const audioIsAudible = () => playing && !buffering && !scrubbing;
     const playback = !spectrogram && audioIsAudible();
+    const dynamicsOnly = playback && visibleTools.has('dynamics') && !visibleTools.has('eq');
     const audibleMode = [hearOriginal, monitor?.kind].join(':');
     const probeRate = spectrogram ? 3 : playback ? liveMeterRate : 8;
     const viewport = spectrogram ? repairViewport : null;
@@ -1414,15 +1426,19 @@
     const gain = !spectrogram || view.treated ? treatmentAnalysis?.gainDb : null;
     const key = viewport ? JSON.stringify([opened.id, viewport.start, viewport.end, viewKey, settings, gain])
       : JSON.stringify([opened.id, version, Math.floor(frame * probeRate / opened.sampleRate),
-        playback ? null : settings, gain, spectrumView, viewKey, audibleMode]);
+        playback ? null : settings, gain, spectrumView, viewKey, audibleMode, dynamicsOnly]);
     if (lane.latest?.key === key || lane.pending === key) return;
     // A new camera can supersede an overview in flight. Follow playback lets
     // each local reading finish before requesting the next transport position.
     if (spectrogram && !viewport && lane.pending && !movedViewport) return;
     lane.pending = key;
     try {
-      const probe = await audioCommand<TreatmentProbe | null>('probe', { id: opened.id, frame, treatment: settings, spectrogram, spectrum, spectrumView, viewport,
-        playback,
+      // A running dev webview can reload before its native process. Older
+      // playback probes still use these three scalars to include GR readings.
+      const recipe = dynamicsOnly ? { gateDb: settings.gateDb, compressorDb: settings.compressorDb,
+        compressorEnabled: settings.compressorEnabled } : settings;
+      const probe = await audioCommand<TreatmentProbe | null>('probe', { id: opened.id, frame, spectrogram, spectrum, spectrumView, viewport,
+        playback, dynamicsOnly, treatment: recipe,
         ...(spectrogram ? { spectrogramChannel: view.channel, spectrogramTreated: view.treated,
           spectrogramDifference: view.difference, spectrogramDetail: view.detail, spectrogramFocus: view.focus } : {}) });
       const currentViewport = viewport ? repairViewport?.start === viewport.start && repairViewport.end === viewport.end
@@ -1442,7 +1458,7 @@
         if (!spectrogram && reading.fromPlayback) reading = {
           ...reading, playbackSequence: version, playbackMonitor: monitor?.kind, playbackOriginal: hearOriginal,
         };
-        lane.latest = { key, sourceId: opened.id, probe: reading };
+        lane.latest = { key, sourceId: opened.id, probe: reading, dynamicsOnly };
         targets().forEach(publishCachedProbe);
       }
     } catch (reason) {
@@ -1615,25 +1631,24 @@
       const patch = toolPatch(request.kind, request.patch);
       if (request.trial !== undefined) {
         if (request.kind === 'eq' && reference?.generation === request.trial && referenceCandidate) {
-          changeReference(readTreatment({ ...referenceCandidate, ...patch }), request.gesture);
+          changeReference(patchTreatment(referenceCandidate, patch), request.gesture);
         }
         publishToolState(request.kind);
         return;
       }
       const comparisonChanged = request.kind === 'eq' && request.compareEq !== undefined;
       if (comparisonChanged) comparisonAlternate = request.compareEq ? toolPatch('eq', request.compareEq) : undefined;
-      const settings = readTreatment({ ...treatment, ...patch });
+      const settings = patchTreatment(treatment, patch);
       if (!sameTreatment(settings, treatment)) {
         const gesture = request.gesture ? `${request.kind}:${request.gesture}` : undefined;
         if (!gesture || gesture !== toolGesture) {
-          const before = { undo: previous, redo: next, dirty };
+          const before = { undo: previous, redo: next, dirty, settings: treatment };
           capture(treatmentChangeLabel(request.kind, settings));
           if (gesture) gestureCheckpoint = before;
         }
         toolGesture = gesture;
         replaceTreatment(settings, comparisonChanged, request.kind === 'dynamics' && !!request.gesture);
-        const initial = previous.at(-1)?.draft.treatment;
-        if (gesture && gestureCheckpoint && initial && sameTreatment(readTreatment(initial), settings)) {
+        if (gesture && gestureCheckpoint && sameTreatment(gestureCheckpoint.settings, settings)) {
           previous = gestureCheckpoint.undo;
           next = gestureCheckpoint.redo;
           dirty = gestureCheckpoint.dirty;
@@ -1896,7 +1911,7 @@
     const releaseTrial = finishRepairTrial(true);
     treatment = settings;
     if (!hasTreatment(settings)) hearOriginal = false;
-    if (levelMatch || comparisonAlternate || comparisonChanged) queueComparison(comparisonChanged ? 0 : undefined);
+    if (levelMatch || comparisonAlternate || comparisonChanged) queueComparison(comparisonChanged ? 0 : undefined, liveDynamicsEdit);
     retuneListening(comparisonChanged || releaseTrial, releaseTrial);
     if (!liveDynamicsEdit && visibleTools.has('repair')) void refreshToolProbe(true, true);
     measureTreatment();

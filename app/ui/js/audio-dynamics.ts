@@ -3,7 +3,52 @@ import type { AudioTreatment } from './audio-treatment';
 export type DynamicsMode = 'compressor' | 'gate' | 'gain' | 'normalise';
 
 export const dynamicsHistorySeconds = 6;
+export const dynamicsHistoryOverscan = 0.4;
 export const dynamicsTraceOpacity = { output: 0.55, reduction: 0.76 } as const;
+
+export function createDynamicsHistoryClock() {
+  // Buffer a few probe intervals so the animation can follow display frames
+  // even when the readings arrive on alternating or delayed frames.
+  const lead = 0.12;
+  let position: number | undefined;
+  let paintedAt = 0;
+  let newest = 0;
+  let receivedAt = 0;
+  let rate = 1;
+  let rolling = false;
+  return {
+    reset() { position = undefined; },
+    advance(target: number, now: number, animate: boolean) {
+      if (position === undefined || !animate || target < position || target - position > dynamicsHistoryOverscan) {
+        position = newest = target;
+        paintedAt = receivedAt = now;
+        rate = 1;
+        rolling = false;
+        return { end: position, rolling };
+      }
+      if (target !== newest) {
+        newest = target;
+        receivedAt = now;
+      }
+      const ahead = target - position;
+      const elapsed = Math.max(0, Math.min(1 / 30, (now - paintedAt) / 1000));
+      rolling ||= ahead >= lead;
+      if (rolling) {
+        const age = now - receivedAt;
+        // Correct drift gradually. Individual packets must not change the
+        // trace velocity, even when two readings arrive on adjacent frames.
+        const leadEstimate = ahead + Math.min(age / 1000, 0.045);
+        const desiredRate = Math.max(0.93, Math.min(1.1, 1 + (leadEstimate - lead) * 1.5));
+        rate += (desiredRate - rate) * Math.min(1, elapsed * 4);
+        const step = elapsed * (age >= 150 ? rate : Math.min(rate, ahead / 0.035));
+        position = ahead - step < 0.0005 ? target : position + step;
+        rolling = position < target;
+      }
+      paintedAt = now;
+      return { end: position, rolling };
+    },
+  };
+}
 
 export type DynamicsHistoryPoint = {
   time: number;
@@ -15,7 +60,9 @@ export type DynamicsHistoryPoint = {
 export type DynamicsPlotOptions = {
   mode: DynamicsMode;
   history?: readonly DynamicsHistoryPoint[];
+  historySurface?: HTMLCanvasElement;
   historyThreshold?: number;
+  historyEnd?: number;
   outputStereo?: boolean;
   channelPeakHold?: readonly [number, number];
   appearance?: object;

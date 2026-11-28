@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { noTreatment, readTreatment, sameTreatment } from '../../app/ui/js/audio-treatment.ts';
+import { noTreatment, patchTreatment, readTreatment, sameTreatment } from '../../app/ui/js/audio-treatment.ts';
 import { defaultAnalyzerSettings } from '../../app/ui/js/audio-eq-analyzer.ts';
 import {
   createSpectrumMotion, eqResponse, frequencyX, gainY, levelX, levelY, plotBounds, spectrumTraceNear, spectrumY, xFrequency, xLevel, yGain, yLevel,
@@ -21,6 +21,18 @@ test('repair drafts retain the positions of edits across removal and undo', () =
   assert.deepEqual(original.spectralRepairs[2], removed.spectralRepairs[2]);
   assert.equal(sameTreatment(readTreatment(removed), removed), true);
   assert.equal(sameTreatment(original, removed), false);
+});
+
+test('live treatment patches reuse unchanged spectral masks and EQ bands', () => {
+  const original = readTreatment({
+    spectralRepairs: [{ startFrame: 1000, endFrame: 2000, lowHz: 300, highHz: 600, amountDb: 12 }],
+    eqBands: [{ kind: 'bell', hz: 1000, gainDb: -3, q: 100 }],
+  });
+  const retuned = patchTreatment(original, { compressorDb: -30 });
+  assert.equal(retuned.spectralRepairs, original.spectralRepairs);
+  assert.equal(retuned.eqBands, original.eqBands);
+  assert.equal(retuned.compressorDb, -30);
+  assert.equal(patchTreatment(retuned, { spectralRepairs: null }).spectralRepairs, null);
 });
 
 test('EQ response follows Butterworth cutoff and slope settings in Rust', () => {

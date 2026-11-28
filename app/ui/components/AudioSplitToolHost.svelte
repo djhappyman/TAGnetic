@@ -3,7 +3,7 @@
   import AudioSplitToolWindow from './AudioSplitToolWindow.svelte';
   import ControllerTooltip from './ControllerTooltip.svelte';
   import type { FrameRange } from '../js/audio-split';
-  import { readTreatment, sameTreatment, type AudioTreatment } from '../js/audio-treatment';
+  import { patchTreatment, sameTreatment, type AudioTreatment } from '../js/audio-treatment';
   import type { AnalyzerView, TreatmentPlotMode, TreatmentProbe } from '../js/audio-treatment-plot';
   import {
     applyToolTheme, listenRepairMeter, listenToolFlush, listenToolProbe, listenToolState, sendToolRequest, toolPatch,
@@ -63,7 +63,7 @@
   function edit(patch: Partial<AudioTreatment>, gesture?: string, compareEq?: Partial<AudioTreatment> | null) {
     if (!snapshot) return;
     const accepted = toolPatch(kind, patch);
-    const settings = readTreatment({ ...snapshot.settings, ...accepted });
+    const settings = patchTreatment(snapshot.settings, accepted);
     if (sameTreatment(snapshot.settings, settings) && compareEq === undefined) return;
     snapshot = { ...snapshot, settings };
     const trial = snapshot.reference?.preview ? snapshot.reference.generation : undefined;
@@ -164,7 +164,7 @@
     let settings = state.settings;
     const trial = state.reference?.preview ? state.reference.generation : undefined;
     for (const request of [sending, ...queued]) {
-      if (request?.action === 'edit' && request.trial === trial) settings = { ...settings, ...request.patch };
+      if (request?.action === 'edit' && request.trial === trial) settings = patchTreatment(settings, request.patch);
     }
     snapshot = {
       ...state,
