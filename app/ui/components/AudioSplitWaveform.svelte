@@ -619,18 +619,21 @@
           {/if}
           {#each visible as { track, index } (track.id)}
             {@const position = drag?.marker === track.id ? drag.frame : track.startFrame}
+            {@const sourceEdge = position === 0 ? 'start' : position === total ? 'end' : undefined}
             <Button class={['marker', { selected: track.id === selected }]} type="button"
               style={`left:${percent(position)}%`}
-              data-cut-id={track.id} data-dragging={drag?.marker === track.id}
+              data-cut-id={track.id} data-dragging={drag?.marker === track.id} data-source-edge={sourceEdge}
               aria-label={`${index === 0 ? 'Start of Track 1' : 'Cut'} at ${timeLabel(track.startFrame, sampleRate)}`} aria-pressed={track.id === selected}
               aria-haspopup="menu"
               onclick={event => { if (event.detail === 0) onplaymarker?.(track.id, track.startFrame); }}
               onkeydown={event => markerKeys(event, track)}
               onpointerdown={event => begin(event, track)}>
-              <span class="marker-line" aria-hidden="true"></span>
+              {#if !sourceEdge}<span class="marker-line" aria-hidden="true"></span>{/if}
             </Button>
-            <span class="marker-time" data-dragging={drag?.marker === track.id}
-              style:left={`clamp(45px, ${percent(position)}%, calc(100% - 45px))`} aria-hidden="true">{timeLabel(position, sampleRate)}</span>
+            {#if !sourceEdge}
+              <span class="marker-time" data-dragging={drag?.marker === track.id}
+                style:left={`clamp(45px, ${percent(position)}%, calc(100% - 45px))`} aria-hidden="true">{timeLabel(position, sampleRate)}</span>
+            {/if}
           {/each}
           {#if shownLoop && shownLoop.start < shownLoop.end}
             {#each ['start', 'end'] as edge (edge)}
@@ -714,7 +717,8 @@
   .panning :is(.scrubber, :global(.marker)) { cursor:grabbing; }
   .overview-pan { cursor:grab; }
   .overview-pan:active { cursor:grabbing; }
-  .overview-pan:focus-visible, .scrubber:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }
+  .overview-pan:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }
+  .scrubber:focus-visible { outline:none; }
   .window { position:absolute; inset-block:1px; background:color-mix(in srgb,var(--accent) 15%,transparent); border:1px solid var(--accent); border-radius:4px; pointer-events:none; }
   .detail { height:clamp(112px, 24dvh, 208px); background:var(--panel); }
   .detail.stereo-detail { height:clamp(152px, 31dvh, 256px); }
@@ -739,9 +743,16 @@
   .detail :global(.marker:is(:hover, :focus-visible, [data-dragging=true]) .marker-line) { background:color-mix(in srgb, var(--accent) 55%, var(--text)); width:2px; }
   .marker-time { position:absolute; bottom:var(--sp-2); z-index:1; translate:-50% 0; border-radius:var(--r-compact); padding:var(--sp-1) var(--sp-2); color:var(--text); background:var(--bg); font:var(--text-xs)/1.4 var(--font-literal); pointer-events:none; visibility:hidden; }
   .detail :global(.marker:is(:hover, :focus-visible) + .marker-time), .marker-time[data-dragging=true] { visibility:visible; }
-  .detail :global(.marker:focus-visible) { outline:2px solid var(--accent); outline-offset:-2px; }
+  .detail :global(.marker:not([data-source-edge]):focus-visible) { outline:2px solid var(--accent); outline-offset:-2px; }
+  .detail :global(.marker[data-source-edge]:focus-visible) { outline:none; }
   :global(.app-select-menu.studio-wave-context [data-slot='menu-item']) { display:flex; align-items:center; min-height:32px; border-radius:var(--r-menu-item); padding:var(--sp-1) var(--sp-3); cursor:default; outline:none; }
   .playhead { position:absolute; inset-block:0; left:0; width:1px; pointer-events:none; background:var(--text); }
   .playhead::before { content:''; position:absolute; top:0; left:-4px; border:4px solid transparent; border-top-color:var(--text); }
+  .scrubber:focus-visible ~ .playhead { width:2px; }
   .ruler { display:flex; justify-content:space-between; color:var(--muted); font:var(--text-xs)/1.4 var(--font-literal); }
+  .detail:has(.scrubber:focus-visible):not(:has(.playhead)) + .ruler { color:var(--text); }
+  .detail:has(:global(.marker[data-source-edge=start]:focus-visible)) + .ruler span:first-child,
+  .detail:has(:global(.marker[data-source-edge=end]:focus-visible)) + .ruler span:last-child {
+    color:var(--text); text-decoration:underline; text-underline-offset:2px;
+  }
 </style>

@@ -17,10 +17,10 @@
   import {
     activeRepairCount, listenToolRequests, listenToolVisibility, requestToolFlush, sameSpectrogramFocus, sendRepairMeter, sendToolProbe, sendToolState,
     toolEffectCount, toolModes, toolNames, toolPatch, toolTheme,
-    type EqReference, type PreviewBand, type RepairListenCommand, type RepairListenState, type RepairLoopPreferences, type RepairTrialOutput,
+    type EqMatchDetail, type EqMatchResult, type EqReference, type PreviewBand, type RepairListenCommand, type RepairListenState, type RepairLoopPreferences, type RepairTrialOutput,
     type SpectrogramViewOptions, type ToolRequest, type ToolSnapshot, type ToolVisibility,
   } from '../js/audio-tools-window';
-  import { maxSpectralRepairs, type EqBand, type SpectralRepair } from '../js/audio-treatment';
+  import { compressorActive, maxSpectralRepairs, patchTreatment, type EqBand, type SpectralRepair } from '../js/audio-treatment';
   import type { TreatmentProbe } from '../js/audio-treatment-plot';
   import { copyTreatmentSettings, portableTreatment, readCopiedTreatment, readTreatmentRecipes,
     saveTreatmentRecipes, treatmentForRecording, type TreatmentRecipe } from '../js/audio-treatment-recipes';
@@ -30,7 +30,7 @@
     type AudioTreatment, type TreatmentAnalysis, type Cue, type Draft, type ExportResult, type Format, type FrameRange, type Launch, type Loading, type PeakTile, type Progress, type ReplacementUndo, type Review, type SaveMode, type Source, type SplitMethod, type Status, type Tags, type Track,
   } from '../js/audio-split';
 
-  let { launch, onclose }: { launch: Launch; onclose: () => void } = $props();
+  let { launch, onclose, onclosecancel }: { launch: Launch; onclose: () => void; onclosecancel?: () => void } = $props();
   const split = $derived(launch.mode === 'split');
   const title = $derived(split ? 'Split recording' : 'Convert audio');
   const maxFiles = 200;
@@ -81,12 +81,14 @@
   type Tool = typeof toolModes[number];
   const toolRevisions: Partial<Record<Tool, string>> = {};
   let toolGesture: string | undefined;
-  let gestureCheckpoint: { undo: HistoryStep[]; redo: HistoryStep[]; dirty: boolean } | undefined;
+  let gestureCheckpoint: { undo: HistoryStep[]; redo: HistoryStep[]; dirty: boolean; settings: AudioTreatment } | undefined;
   let usedToolWindows = false;
   let toolWindowError = $state('');
   const visibleTools = new Set<Tool>();
   const connectedTools = new Set<Tool>();
   const sentToolStates: Partial<Record<Tool, ToolSnapshot | null>> = {};
+  let dynamicsSettingsSource: AudioTreatment | undefined;
+  let dynamicsSettings = noTreatment;
   const toolPins: Partial<Record<Tool, boolean>> = {};
   let activeToolTheme: ToolSnapshot['theme'] | undefined;
   let toolTimer: ReturnType<typeof setInterval> | undefined;
@@ -95,16 +97,18 @@
   let repairMeterRetryAt = 0;
   let repairMeterRead = { sequence: -1, at: 0 };
   const liveMeterRate = 30;
-  type ProbeLane = { pending?: string; retryAt: number; latest?: { key: string; sourceId: string; probe: TreatmentProbe } };
+  type ProbeLane = { pending?: string; retryAt: number; latest?: { key: string; sourceId: string; probe: TreatmentProbe; dynamicsOnly?: boolean } };
   let eqAnalyzerView: 'before' | 'after' | 'both' | 'off' = 'both';
   let reference: EqReference | undefined;
+  let referenceMatch: EqMatchResult | undefined;
   let referenceCandidate: AudioTreatment | undefined;
   let referenceGeneration = 0;
   let referenceStarted: number | undefined;
-  let referenceUndo: AudioTreatment[] = [];
-  let referenceRedo: AudioTreatment[] = [];
+  type ReferenceEdit = { settings: AudioTreatment; detail?: EqMatchDetail };
+  let referenceUndo: ReferenceEdit[] = [];
+  let referenceRedo: ReferenceEdit[] = [];
   let referenceGesture: string | undefined;
-  let referenceRedoBeforeGesture: AudioTreatment[] = [];
+  let referenceRedoBeforeGesture: ReferenceEdit[] = [];
   const meterLane: ProbeLane = { retryAt: 0 };
   const repairLane: ProbeLane = { retryAt: 0 };
   let repairViewport: FrameRange | null = null;
@@ -152,7 +156,6 @@
   let compareRevision = 0;
   let comparisonReady = false;
   let comparisonInFlight = 0;
-  let comparisonUsesProbe = false;
   let comparisonTimer: ReturnType<typeof setTimeout> | undefined;
   let treatmentVersion = 0;
   let retuneVersion = 0;
@@ -847,10 +850,11 @@
       if (signal === 'removed') return { treatment: settings, monitor: { kind: 'repair-difference' } };
       return { treatment: settings };
     }
+    if (monitor?.kind === 'detector-compressor') return { treatment, monitor: { kind: 'compressor-detector' } };
     if (monitor?.kind === 'difference-compressor') {
       return { treatment, monitor: { kind: 'compressor-difference' } };
     }
-    if (monitor?.kind === 'bypass-compressor') return { treatment: { ...treatment, compressorDb: 0 } };
+    if (monitor?.kind === 'bypass-compressor') return { treatment: { ...treatment, compressorEnabled: false } };
     const previewGainDb = hearOriginal ? comparisonGain.input : comparisonGain.output;
     return { treatment: hearOriginal ? noTreatment : listeningSettings(), ...(previewGainDb ? { previewGainDb } : {}) };
   }
@@ -883,22 +887,28 @@
     retuneListening(true);
   }
 
-  function queueComparison(delay = 250) {
+  function queueComparison(delay = 250, keepGain = false) {
     clearTimeout(comparisonTimer);
     const revision = ++compareRevision;
     comparisonReady = false;
-    comparisonGain = noComparisonGain;
+    if (!keepGain) comparisonGain = noComparisonGain;
     const opened = source;
     const settings = listeningSettings();
     if (!opened || phase !== 'edit') return;
     const alternate = comparisonAlternate && !reference?.preview
       ? readTreatment({ ...settings, ...comparisonAlternate }) : undefined;
     const compareBoth = alternate && !sameTreatment(settings, alternate);
-    if (!compareBoth && (!levelMatch || !hasTreatment(settings))) return;
+    if (!compareBoth && (!levelMatch || !hasTreatment(settings))) { comparisonGain = noComparisonGain; return; }
     const frame = Math.max(0, Math.min(opened.frames - 1, Math.round(playhead)));
     function match(current: ComparisonLevels, other?: ComparisonLevels) {
       comparisonReady = true;
-      if (!Number.isFinite(current.output) || current.output <= -72) return;
+      if (!Number.isFinite(current.output) || current.output <= -72) {
+        if (comparisonGain !== noComparisonGain) {
+          comparisonGain = noComparisonGain;
+          retuneListening(true);
+        }
+        return;
+      }
       const matchOriginal = levelMatch && Number.isFinite(current.input) && current.input > -72;
       let target = matchOriginal ? Math.min(current.input, current.output) : current.output;
       if (other && Number.isFinite(other.output) && other.output > -72) target = Math.min(target, other.output);
@@ -918,26 +928,21 @@
     comparisonTimer = setTimeout(async () => {
       if (!stillCurrent()) return;
       comparisonInFlight = revision;
-      comparisonUsesProbe = !compareBoth;
       try {
+        // Use the independent comparison worker even for Original/Treated
+        // matching, so offline decoding cannot displace audible meters.
+        const current = await audioCommand<ComparisonLevels & { alternateOutput: number }>('compare_levels', {
+          id: opened.id, frame, treatment: settings, alternate: compareBoth ? alternate : noTreatment,
+        });
+        if (!stillCurrent() || !current) return;
         if (compareBoth) {
-          const current = await audioCommand<ComparisonLevels & { alternateOutput: number }>('compare_levels', {
-            id: opened.id, frame, treatment: settings, alternate,
-          });
-          if (!stillCurrent() || !current) return;
           const other = { input: current.input, output: current.alternateOutput };
           comparisonCache = { sourceId: opened.id, frame, readings: [{ settings, levels: current }, { settings: alternate, levels: other }] };
           match(current, other);
-        } else {
-          const current = await audioCommand<ComparisonLevels>('probe', { id: opened.id, frame, treatment: settings, spectrum: false });
-          if (stillCurrent() && current) match(current);
-        }
+        } else match(current);
       } catch { /* Keep the preview at its actual level if measurement fails. */ }
       finally {
-        if (comparisonInFlight === revision) {
-          comparisonInFlight = 0;
-          comparisonUsesProbe = false;
-        }
+        if (comparisonInFlight === revision) comparisonInFlight = 0;
       }
     }, delay);
   }
@@ -958,7 +963,7 @@
 
   function startMonitor(owner: Tool, kind: Monitor['kind'], band?: PreviewBand) {
     if (kind === 'band' && !validMonitorBand(band)) return;
-    if (kind !== 'band' && !treatment.compressorDb) return;
+    if (kind !== 'band' && !compressorActive(treatment)) return;
     monitor = { owner, kind, band, started: monitor?.started ?? (playing ? undefined : playhead) };
     if (!playing) togglePlayback();
     else retuneListening(true);
@@ -1288,7 +1293,12 @@
   }
 
   function publishToolState(kind: Tool, force = false) {
-    const selectedSettings = kind === 'eq' ? listeningSettings() : treatment;
+    if (kind === 'dynamics' && treatment !== dynamicsSettingsSource) {
+      dynamicsSettingsSource = treatment;
+      const settings = { ...noTreatment, ...toolPatch('dynamics', treatment), mono: treatment.mono };
+      if (!sameTreatment(settings, dynamicsSettings)) dynamicsSettings = settings;
+    }
+    const selectedSettings = kind === 'eq' ? listeningSettings() : kind === 'dynamics' ? dynamicsSettings : treatment;
     const snapshot: ToolSnapshot | null = source && active && phase === 'edit' ? {
       sourceId: source.id, frame: playhead, sampleRate, frames: source.frames, settings: selectedSettings, stereo: hasStereo,
       playing, original: hearOriginal, loop: loopEnabled, revision: toolRevisions[kind], theme: activeToolTheme ??= toolTheme(),
@@ -1305,6 +1315,7 @@
         : next.length ? 'Redo ' + next.at(-1)?.label : undefined,
       reference: kind === 'eq' ? reference : undefined,
       normalisation: kind === 'dynamics' ? treatmentAnalysis ?? undefined : undefined,
+      ...(kind === 'dynamics' ? { transportSequence: transportVersion, clockRunning: playing && !buffering && !scrubbing } : {}),
       ...(kind === 'repair' ? { overview: source.overview, stereoOverview: source.stereoOverview, cuts: toolCuts,
         repairListen, selectionPlaying: playing && !!repairAudition?.selection, repeatSelection,
         transportSequence: transportVersion, repairStereoOutput: repairStereoOutput(),
@@ -1328,7 +1339,7 @@
     const sameSource = !force && snapshot?.sourceId === sent?.sourceId;
     const message = snapshot && sameSource ? { ...snapshot, overview: undefined, stereoOverview: undefined,
       cuts: snapshot.cuts === sent?.cuts ? undefined : snapshot.cuts,
-      settings: kind === 'repair' && snapshot.settings === sent?.settings ? undefined : snapshot.settings } : snapshot;
+      settings: kind !== 'eq' && snapshot.settings === sent?.settings ? undefined : snapshot.settings } : snapshot;
     return sendToolState(kind, message)?.catch(reason => {
       if (sentToolStates[kind]?.sourceId === snapshot?.sourceId) sentToolStates[kind] = undefined;
       console.error(reason);
@@ -1348,9 +1359,13 @@
 
   function publishCachedProbe(kind: Tool) {
     const update = (kind === 'repair' ? repairLane : meterLane).latest;
-    if (update && update.sourceId === source?.id) {
+    if (update && update.sourceId === source?.id && (kind === 'dynamics' || !update.dynamicsOnly)) {
       const { sourceId, probe } = update;
-      void sendToolProbe(kind, { sourceId, probe })?.catch(console.error);
+      const reading = kind === 'dynamics' ? {
+        ...probe, frequencies: [], original: [], treated: [],
+        dynamicEqMix: undefined, dynamicEqDetectors: undefined, spectralResponse: undefined,
+      } : probe;
+      void sendToolProbe(kind, { sourceId, probe: reading })?.catch(console.error);
     }
   }
 
@@ -1391,7 +1406,7 @@
     const targets = () => [...visibleTools].filter(kind => spectrogram ? kind === 'repair'
       : kind === 'dynamics' || kind === 'eq');
     const now = performance.now();
-    if (!opened || !active || phase !== 'edit' || (!spectrogram && (lane.pending || comparisonUsesProbe))
+    if (!opened || !active || phase !== 'edit' || (!spectrogram && lane.pending)
       || (now < lane.retryAt && !movedViewport) || !targets().length) return;
     const frame = Math.max(0, Math.min(opened.frames - 1, Math.round(playing && !buffering && !scrubbing ? clockFrame(now) : playhead)));
     const version = transportVersion;
@@ -1403,6 +1418,7 @@
     const spectrumView = spectrum ? eqAnalyzerView : undefined;
     const audioIsAudible = () => playing && !buffering && !scrubbing;
     const playback = !spectrogram && audioIsAudible();
+    const dynamicsOnly = playback && visibleTools.has('dynamics') && !visibleTools.has('eq');
     const audibleMode = [hearOriginal, monitor?.kind].join(':');
     const probeRate = spectrogram ? 3 : playback ? liveMeterRate : 8;
     const viewport = spectrogram ? repairViewport : null;
@@ -1410,15 +1426,19 @@
     const gain = !spectrogram || view.treated ? treatmentAnalysis?.gainDb : null;
     const key = viewport ? JSON.stringify([opened.id, viewport.start, viewport.end, viewKey, settings, gain])
       : JSON.stringify([opened.id, version, Math.floor(frame * probeRate / opened.sampleRate),
-        playback ? null : settings, gain, spectrumView, viewKey, audibleMode]);
+        playback ? null : settings, gain, spectrumView, viewKey, audibleMode, dynamicsOnly]);
     if (lane.latest?.key === key || lane.pending === key) return;
     // A new camera can supersede an overview in flight. Follow playback lets
     // each local reading finish before requesting the next transport position.
     if (spectrogram && !viewport && lane.pending && !movedViewport) return;
     lane.pending = key;
     try {
-      const probe = await audioCommand<TreatmentProbe | null>('probe', { id: opened.id, frame, treatment: settings, spectrogram, spectrum, spectrumView, viewport,
-        playback,
+      // A running dev webview can reload before its native process. Older
+      // playback probes still use these three scalars to include GR readings.
+      const recipe = dynamicsOnly ? { gateDb: settings.gateDb, compressorDb: settings.compressorDb,
+        compressorEnabled: settings.compressorEnabled } : settings;
+      const probe = await audioCommand<TreatmentProbe | null>('probe', { id: opened.id, frame, spectrogram, spectrum, spectrumView, viewport,
+        playback, dynamicsOnly, treatment: recipe,
         ...(spectrogram ? { spectrogramChannel: view.channel, spectrogramTreated: view.treated,
           spectrogramDifference: view.difference, spectrogramDetail: view.detail, spectrogramFocus: view.focus } : {}) });
       const currentViewport = viewport ? repairViewport?.start === viewport.start && repairViewport.end === viewport.end
@@ -1432,10 +1452,13 @@
       if (lane.pending === key && probe && active && source?.id === opened.id && phase === 'edit' && currentViewport
         && (spectrogram ? view === repairView && (!view.treated || staged === treatment)
           : (probe.fromPlayback ? liveAudio : currentSettings) && (!spectrum || eqAnalyzerView === spectrumView))) {
-        const reading = liveAudio && !currentSettings
+        let reading = liveAudio && !currentSettings
           ? { ...probe, dynamicEqMix: undefined, dynamicEqDetectors: undefined, spectralResponse: undefined }
           : probe;
-        lane.latest = { key, sourceId: opened.id, probe: reading };
+        if (!spectrogram && reading.fromPlayback) reading = {
+          ...reading, playbackSequence: version, playbackMonitor: monitor?.kind, playbackOriginal: hearOriginal,
+        };
+        lane.latest = { key, sourceId: opened.id, probe: reading, dynamicsOnly };
         targets().forEach(publishCachedProbe);
       }
     } catch (reason) {
@@ -1498,6 +1521,7 @@
     if (request.kind === 'eq') {
       if (request.action === 'learn-threshold' && Number.isSafeInteger(request.index) && request.index >= 0) { void learnEqThreshold(request.index); return; }
       if (request.action === 'reference-start') { void matchReference(); return; }
+      if (request.action === 'reference-detail') { chooseReferenceDetail(request.detail, request.generation); return; }
       if (request.action === 'reference-preview') { previewReference(); return; }
       if (request.action === 'reference-keep') { void keepReference(); return; }
       if (request.action === 'reference-cancel') { clearReference(); return; }
@@ -1548,7 +1572,7 @@
     if (request.action === 'audition-band' && request.kind === 'repair' && request.range && request.band) {
       listenToRepair({ type: 'loop', range: request.range, band: request.band, ...repairLoopPreferences });
     }
-    if (request.kind === 'dynamics' && (request.action === 'bypass-compressor' || request.action === 'difference-compressor')) {
+    if (request.kind === 'dynamics' && (request.action === 'bypass-compressor' || request.action === 'difference-compressor' || request.action === 'detector-compressor')) {
       startMonitor(request.kind, request.action);
     }
     if (request.action === 'stop-audition' && monitor?.owner === request.kind) stopMonitor();
@@ -1607,25 +1631,24 @@
       const patch = toolPatch(request.kind, request.patch);
       if (request.trial !== undefined) {
         if (request.kind === 'eq' && reference?.generation === request.trial && referenceCandidate) {
-          changeReference(readTreatment({ ...referenceCandidate, ...patch }), request.gesture);
+          changeReference(patchTreatment(referenceCandidate, patch), request.gesture);
         }
         publishToolState(request.kind);
         return;
       }
       const comparisonChanged = request.kind === 'eq' && request.compareEq !== undefined;
       if (comparisonChanged) comparisonAlternate = request.compareEq ? toolPatch('eq', request.compareEq) : undefined;
-      const settings = readTreatment({ ...treatment, ...patch });
+      const settings = patchTreatment(treatment, patch);
       if (!sameTreatment(settings, treatment)) {
         const gesture = request.gesture ? `${request.kind}:${request.gesture}` : undefined;
         if (!gesture || gesture !== toolGesture) {
-          const before = { undo: previous, redo: next, dirty };
+          const before = { undo: previous, redo: next, dirty, settings: treatment };
           capture(treatmentChangeLabel(request.kind, settings));
           if (gesture) gestureCheckpoint = before;
         }
         toolGesture = gesture;
-        replaceTreatment(settings, comparisonChanged);
-        const initial = previous.at(-1)?.draft.treatment;
-        if (gesture && gestureCheckpoint && initial && sameTreatment(readTreatment(initial), settings)) {
+        replaceTreatment(settings, comparisonChanged, request.kind === 'dynamics' && !!request.gesture);
+        if (gesture && gestureCheckpoint && sameTreatment(gestureCheckpoint.settings, settings)) {
           previous = gestureCheckpoint.undo;
           next = gestureCheckpoint.redo;
           dirty = gestureCheckpoint.dirty;
@@ -1662,6 +1685,7 @@
     if (!reference) return;
     const wasPreviewing = reference.preview;
     referenceGeneration++;
+    referenceMatch = undefined;
     referenceCandidate = undefined;
     referenceUndo = [];
     referenceRedo = [];
@@ -1689,17 +1713,32 @@
       if (!path) { clearReference(); return; }
       const name = leaf(path);
       setReference({ status: 'analysing', name });
-      const bands = await audioCommand<EqBand[]>('eq_match', { id: opened.id, range, reference: path });
+      const result = await audioCommand<EqBand[] | EqMatchResult>('eq_match', { id: opened.id, range, reference: path, includeDetails: true });
       if (!current()) return;
+      const options = Array.isArray(result) ? undefined
+        : (['broad', 'balanced', 'detailed'] as const).flatMap(detail => result[detail].length ? [{ detail, count: result[detail].length }] : []);
+      const detail = options?.find(option => option.detail === 'balanced')?.detail ?? options?.[0]?.detail;
+      const bands = Array.isArray(result) ? result : detail ? result[detail] : [];
       if (!bands.length) {
         setReference({ status: 'error', name, message: 'No useful tonal difference found.' });
         return;
       }
-      referenceCandidate = readTreatment({ ...treatment, ...toolPatch('eq', noTreatment), eqBands: bands });
-      setReference({ status: 'ready', generation, name, count: bands.length });
+      referenceMatch = Array.isArray(result) ? undefined : result;
+      referenceCandidate = referenceTreatment(bands);
+      setReference({ status: 'ready', generation, name, count: bands.length, detail, options, curve: referenceMatch?.curve });
     } catch (reason) {
       if (current()) setReference({ status: 'error', name: reference?.name, message: String(reason).replace(/^Error: /, '') });
     }
+  }
+
+  function referenceTreatment(bands: EqBand[]) {
+    return readTreatment({ ...treatment, ...toolPatch('eq', noTreatment), eqBands: bands });
+  }
+
+  function chooseReferenceDetail(detail: EqMatchDetail, generation: number) {
+    if (reference?.status !== 'ready' || reference.generation !== generation || detail === reference.detail
+      || !referenceMatch || !reference.options?.some(option => option.detail === detail)) return;
+    changeReference(referenceTreatment(referenceMatch[detail]), undefined, detail);
   }
 
   function previewReference() {
@@ -1717,37 +1756,39 @@
     void refreshToolProbe(false);
   }
 
-  function updateReferenceAudio(settings: AudioTreatment) {
+  function updateReferenceAudio(settings: AudioTreatment, detail = reference?.detail) {
     referenceCandidate = settings;
+    const count = settings.eqBands?.length ?? 0;
+    if (reference && (reference.detail !== detail || reference.count !== count)) setReference({ ...reference, detail, count });
     if (!reference?.preview) return;
     if (levelMatch || comparisonAlternate) queueComparison();
     retuneListening();
   }
 
-  function changeReference(settings: AudioTreatment, gesture?: string) {
-    if (!referenceCandidate || sameTreatment(referenceCandidate, settings)) return;
+  function changeReference(settings: AudioTreatment, gesture?: string, detail = reference?.detail) {
+    if (!referenceCandidate || (detail === reference?.detail && sameTreatment(referenceCandidate, settings))) return;
     if (!gesture || gesture !== referenceGesture) {
       referenceRedoBeforeGesture = referenceRedo;
-      referenceUndo = [...referenceUndo, referenceCandidate];
+      referenceUndo = [...referenceUndo, { settings: referenceCandidate, detail: reference?.detail }];
       referenceRedo = [];
     }
     referenceGesture = gesture;
-    if (gesture && sameTreatment(referenceUndo.at(-1) ?? noTreatment, settings)) {
+    if (gesture && sameTreatment(referenceUndo.at(-1)?.settings ?? noTreatment, settings)) {
       referenceUndo = referenceUndo.slice(0, -1);
       referenceRedo = referenceRedoBeforeGesture;
       referenceGesture = undefined;
     }
     if (referenceUndo.length > 50) referenceUndo = referenceUndo.slice(-50);
-    updateReferenceAudio(settings);
+    updateReferenceAudio(settings, detail);
   }
 
   function referenceHistory(redo: boolean) {
     const stack = redo ? referenceRedo : referenceUndo;
-    const settings = stack.pop();
-    if (!settings || !referenceCandidate) return;
-    (redo ? referenceUndo : referenceRedo).push(referenceCandidate);
+    const entry = stack.pop();
+    if (!entry || !referenceCandidate) return;
+    (redo ? referenceUndo : referenceRedo).push({ settings: referenceCandidate, detail: reference?.detail });
     referenceGesture = undefined;
-    updateReferenceAudio(settings);
+    updateReferenceAudio(entry.settings, entry.detail);
   }
 
   async function keepReference() {
@@ -1758,7 +1799,7 @@
     if (!candidate) return;
     clearReference(false);
     capture('EQ reference match');
-    replaceTreatment(candidate);
+    replaceTreatment(readTreatment({ ...treatment, ...toolPatch('eq', candidate) }));
     retuneListening(true);
     publishToolState('eq');
   }
@@ -1775,6 +1816,9 @@
       return edited ? 'repair at ' + timeLabel(edited.startFrame, sampleRate, 0) : 'repair settings';
     }
     if (kind === 'dynamics') {
+      if (compressorActive(settings) !== compressorActive(treatment)) return 'compressor power change';
+      if (settings.compressorMakeupDb !== treatment.compressorMakeupDb) return 'compressor makeup change';
+      if (settings.compressorMix !== treatment.compressorMix) return 'compressor mix change';
       if (settings.compressorInputDb !== treatment.compressorInputDb) return 'compressor input gain change';
       if (settings.compressorDb !== treatment.compressorDb) return 'compressor threshold change';
       if (settings.compressorRatio !== treatment.compressorRatio) return 'compression ratio change';
@@ -1861,15 +1905,15 @@
     } catch (reason) { recipeError = String(reason); }
   }
 
-  function replaceTreatment(settings: AudioTreatment, comparisonChanged = false) {
+  function replaceTreatment(settings: AudioTreatment, comparisonChanged = false, liveDynamicsEdit = false) {
     if (!source || sameTreatment(settings, treatment)) return;
     clearReference();
     const releaseTrial = finishRepairTrial(true);
     treatment = settings;
     if (!hasTreatment(settings)) hearOriginal = false;
-    if (levelMatch || comparisonAlternate || comparisonChanged) queueComparison(comparisonChanged ? 0 : undefined);
+    if (levelMatch || comparisonAlternate || comparisonChanged) queueComparison(comparisonChanged ? 0 : undefined, liveDynamicsEdit);
     retuneListening(comparisonChanged || releaseTrial, releaseTrial);
-    if (visibleTools.has('repair')) void refreshToolProbe(true, true);
+    if (!liveDynamicsEdit && visibleTools.has('repair')) void refreshToolProbe(true, true);
     measureTreatment();
   }
 
@@ -2710,6 +2754,7 @@
 
   function keepEditing() {
     closeRequested = false;
+    onclosecancel?.();
   }
 
   function restoreCloseFocus(event: Event) {
@@ -2724,14 +2769,16 @@
     else closeSaveError = error || toolWindowError;
   }
 
-  async function requestClose() {
-    if (closeRequested || phase === 'export' || working) return;
-    if (phase === 'edit' && (!await settleToolEdits() || !active)) return;
-    if (!dirty || !split) { onclose(); return; }
+  export async function requestClose() {
+    if (closeRequested) return true;
+    if (phase === 'export' || working) return false;
+    if (phase === 'edit' && (!await settleToolEdits() || !active)) return false;
+    if (!dirty || !split) { onclose(); return true; }
     closeTrigger = document.activeElement instanceof HTMLElement && document.activeElement.closest('[data-audio-studio]')
       ? document.activeElement : null;
     closeSaveError = '';
     closeRequested = true;
+    return true;
   }
 
 

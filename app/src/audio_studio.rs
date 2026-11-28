@@ -7,11 +7,12 @@ use std::sync::{
     Arc, Mutex,
 };
 use tagrex_commands::audio_studio::{
-    AudioTreatment, CueEncoding, DiscogsProposal, DraftSegment, EqBand, ExportResult, ImportedCue,
-    OpenedRecording, PreviewComparison, PreviewMonitor, Progress, ProviderAnchor,
-    RecordingProgress, RepairChannel, RepairLearnKind, RepairLearning, RestoreResult, Review,
-    ReviewRequest, SpectralRepair, SpectrogramChannel, SpectrogramDetail, SpectrogramFocus,
-    SpectrumView, Studio, StudioError, TreatmentAnalysis, TreatmentProbe, TreatmentProbeOptions,
+    AudioTreatment, CueEncoding, DiscogsProposal, DraftSegment, EqBand, EqReferenceMatch,
+    ExportResult, ImportedCue, OpenedRecording, PreviewComparison, PreviewMonitor, Progress,
+    ProviderAnchor, RecordingProgress, RepairChannel, RepairLearnKind, RepairLearning,
+    RestoreResult, Review, ReviewRequest, SpectralRepair, SpectrogramChannel, SpectrogramDetail,
+    SpectrogramFocus, SpectrumView, Studio, StudioError, TreatmentAnalysis, TreatmentProbe,
+    TreatmentProbeOptions,
 };
 use tagrex_commands::ErrorDto;
 use tauri::{
@@ -309,6 +310,8 @@ static TREATMENT: blocking::Queue = blocking::Queue::new();
 static LATEST_TREATMENT: blocking::Latest = blocking::Latest::new();
 static PROBE: blocking::Queue = blocking::Queue::new();
 static LATEST_PROBE: blocking::Latest = blocking::Latest::new();
+static DYNAMICS_METER: blocking::Queue = blocking::Queue::new();
+static LATEST_DYNAMICS_METER: blocking::Latest = blocking::Latest::new();
 static COMPARE: blocking::Queue = blocking::Queue::new();
 static LATEST_COMPARE: blocking::Latest = blocking::Latest::new();
 static SPECTROGRAM: blocking::Queue = blocking::Queue::new();
@@ -448,11 +451,12 @@ pub(super) async fn audio_split_probe(
     player: State<'_, Player>,
     id: String,
     frame: u64,
-    treatment: AudioTreatment,
+    treatment: Option<AudioTreatment>,
     spectrogram: Option<bool>,
     spectrum: Option<bool>,
     spectrum_view: Option<SpectrumView>,
     playback: Option<bool>,
+    dynamics_only: Option<bool>,
     viewport: Option<tagrex_commands::audio_studio::FrameRange>,
     spectrogram_channel: Option<SpectrogramChannel>,
     spectrogram_treated: Option<bool>,
@@ -472,12 +476,24 @@ pub(super) async fn audio_split_probe(
         spectrogram_detail: spectrogram_detail.unwrap_or_default(),
         spectrogram_focus,
     };
-    let (producing, window) = if playback.unwrap_or_default() && !options.spectrogram {
-        player.studio_playback_window(&id, frame, treatment.clone())
+    let playback = playback.unwrap_or_default() && !options.spectrogram;
+    let dynamics_only = playback && !options.spectrum && dynamics_only.unwrap_or_default();
+    let treatment = if dynamics_only {
+        None
+    } else {
+        Some(treatment.ok_or_else(|| shell_error("Choose a treatment to analyze."))?)
+    };
+    let (producing, window) = if playback {
+        player.studio_playback_window(&id, frame, treatment.as_ref())
     } else {
         (false, None)
     };
-    let (queue, lane) = if options.spectrogram_only() {
+    if window.is_none() && (dynamics_only || producing) {
+        return Ok(None);
+    }
+    let (queue, lane) = if dynamics_only {
+        (&DYNAMICS_METER, &LATEST_DYNAMICS_METER)
+    } else if options.spectrogram_only() {
         (&SPECTROGRAM, &LATEST_SPECTROGRAM)
     } else {
         (&PROBE, &LATEST_PROBE)
@@ -490,9 +506,9 @@ pub(super) async fn audio_split_probe(
                     .map(Some)
                     .map_err(shell_error);
             }
-            if producing {
+            let Some(treatment) = treatment else {
                 return Ok(None);
-            }
+            };
             studio
                 .treatment_probe(&id, frame, treatment, options, || cancel.cancelled())
                 .map(Some)
@@ -577,18 +593,31 @@ pub(super) async fn audio_split_eq_match(
     id: String,
     range: tagrex_commands::audio_studio::FrameRange,
     reference: String,
-) -> Result<Vec<EqBand>, ErrorDto> {
+    include_details: Option<bool>,
+) -> Result<EqMatchReply, ErrorDto> {
     if window.label() != "main" {
         return Err(shell_error("Choose the reference from Split Studio."));
     }
     let studio = studio.inner().clone();
     EQ_MATCH
         .run_latest(&LATEST_EQ_MATCH, move |cancel| {
-            studio
-                .match_reference(&id, range, Path::new(&reference), || cancel.cancelled())
-                .map_err(shell_error)
+            let result = studio
+                .match_reference_details(&id, range, Path::new(&reference), || cancel.cancelled())
+                .map_err(shell_error)?;
+            Ok(if include_details == Some(true) {
+                EqMatchReply::Details(result)
+            } else {
+                EqMatchReply::Bands(result.balanced)
+            })
         })
         .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum EqMatchReply {
+    Bands(Vec<EqBand>),
+    Details(EqReferenceMatch),
 }
 
 #[tauri::command]

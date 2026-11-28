@@ -2,7 +2,7 @@
   import { Activity, AudioLines, Crosshair, Equal, Headphones, Volume2, VolumeX, Zap } from '@lucide/svelte';
   import Button from './AudioSplitButton.svelte';
   import { isLegacyEqBand } from '../js/audio-eq';
-  import type { AudioTreatment } from '../js/audio-treatment';
+  import { compressorActive, type AudioTreatment } from '../js/audio-treatment';
   import type { TreatmentPlotMode } from '../js/audio-treatment-plot';
 
   const modes = {
@@ -39,7 +39,7 @@
   const tabStop = $derived(available.find(mode => mode.key === selected)?.key ?? available[0]?.key);
 
   function effectEnabled(effect: keyof AudioTreatment) {
-    if (effect === 'compressorDb') return !!(settings.compressorDb || settings.compressorInputDb);
+    if (effect === 'compressorDb') return compressorActive(settings) || settings.compressorInputDb !== 0;
     if (effect === 'stereoWidth') {
       return !!(settings.stereoWidth || settings.balance || settings.swapChannels
         || settings.mono !== 'off' || settings.polarity !== 'off');

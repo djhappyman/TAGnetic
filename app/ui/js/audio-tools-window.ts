@@ -1,6 +1,6 @@
 import type { FrameRange } from './audio-split';
 import type { AnalyzerView, SpectrogramFocus, TreatmentPlotMode, TreatmentProbe } from './audio-treatment-plot';
-import { effectIsActive, eqBandIsActive, type AudioTreatment, type EqChannel, type SpectralRepair } from './audio-treatment';
+import { effectIsActive, eqBandIsActive, type AudioTreatment, type EqBand, type EqChannel, type SpectralRepair } from './audio-treatment';
 
 export const toolModes = ['eq', 'dynamics', 'repair'] as const satisfies readonly TreatmentPlotMode[];
 export const toolNames = { eq: 'EQ', dynamics: 'Dynamics', repair: 'Repair' } as const;
@@ -15,7 +15,8 @@ const visibilityEvent = 'tagnetic:audio-tool-visibility';
 const toolKeys = {
   eq: ['rumble', 'rumbleHz', 'rumbleSlope', 'highCutHz', 'highCutSlope', 'bassDb', 'bassHz', 'presenceDb',
     'presenceHz', 'presenceQ', 'trebleDb', 'trebleHz', 'notchHz', 'notchQ', 'eqBands', 'eqBypassed', 'eqStrength', 'eqInputDb', 'eqOutputDb'],
-  dynamics: ['compressorInputDb', 'compressorDb', 'compressorRatio', 'compressorAttackMs', 'compressorReleaseMs', 'compressorKneeDb',
+  dynamics: ['compressorInputDb', 'compressorDb', 'compressorEnabled', 'compressorRatio', 'compressorAttackMs', 'compressorReleaseMs', 'compressorKneeDb',
+    'compressorMix', 'compressorMakeupDb', 'compressorRangeDb', 'compressorSidechainHz',
     'gateDb', 'gateReductionDb', 'gainDb', 'normalize', 'normalizeTargetDb'],
   repair: ['hum', 'humHarmonics', 'dcHz', 'mono', 'swapChannels', 'polarity', 'balance', 'stereoWidth', 'spectralRepairs'],
 } as const satisfies Record<TreatmentPlotMode, readonly (keyof AudioTreatment)[]>;
@@ -61,7 +62,13 @@ export function applyToolTheme(theme: ToolTheme) {
   });
 }
 
-export type EqReference = { status: 'choosing' | 'analysing' | 'ready' | 'error'; generation?: number; name?: string; count?: number; preview?: boolean; message?: string };
+export type EqMatchDetail = 'broad' | 'balanced' | 'detailed';
+export type EqMatchPoint = { hz: number; db: number };
+export type EqMatchResult = Record<EqMatchDetail, EqBand[]> & { curve: EqMatchPoint[] };
+export type EqReference = {
+  status: 'choosing' | 'analysing' | 'ready' | 'error'; generation?: number; name?: string; count?: number; preview?: boolean; message?: string;
+  detail?: EqMatchDetail; options?: { detail: EqMatchDetail; count: number }[]; curve?: EqMatchPoint[];
+};
 
 export type ToolSnapshot = {
   sourceId: string;
@@ -85,7 +92,7 @@ export type ToolSnapshot = {
   levelMatch?: boolean;
   eqLevelComparison?: boolean;
   eqLearning?: { index: number; status: 'learning' | 'error'; message?: string };
-  monitor?: 'band' | 'bypass-compressor' | 'difference-compressor';
+  monitor?: 'band' | 'bypass-compressor' | 'difference-compressor' | 'detector-compressor';
   repairListen?: RepairListenState;
   selectionPlaying?: boolean;
   repeatSelection?: boolean;
@@ -133,11 +140,12 @@ export type RepairListenCommand =
   | { type: 'stop'; returnTo?: RepairLoopPreferences['returnTo'] }
   | { type: 'all' };
 type DirectToolAction = 'play' | 'hide' | 'pin' | 'level-match' | 'seek' | 'solo-band' | 'retune-solo-band' | 'audition-band'
-  | 'bypass-compressor' | 'difference-compressor' | 'stop-audition'
+  | 'bypass-compressor' | 'difference-compressor' | 'detector-compressor' | 'stop-audition'
   | 'reference-start' | 'reference-preview' | 'reference-keep' | 'reference-cancel';
 export type ToolRequest = { kind: TreatmentPlotMode } & (
   | { action: 'sync' }
   | { action: 'learn-threshold'; sourceId: string; index: number }
+  | { action: 'reference-detail'; sourceId: string; generation: number; detail: EqMatchDetail }
   | { action: 'repair-listen'; sourceId: string; command: RepairListenCommand }
   | { action: 'analyzer'; sourceId: string; enabled: boolean; view?: AnalyzerView }
   | { action: DirectToolAction; sourceId: string; range?: FrameRange; band?: PreviewBand }

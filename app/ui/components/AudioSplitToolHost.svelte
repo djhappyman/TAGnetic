@@ -3,11 +3,11 @@
   import AudioSplitToolWindow from './AudioSplitToolWindow.svelte';
   import ControllerTooltip from './ControllerTooltip.svelte';
   import type { FrameRange } from '../js/audio-split';
-  import { readTreatment, sameTreatment, type AudioTreatment } from '../js/audio-treatment';
+  import { patchTreatment, sameTreatment, type AudioTreatment } from '../js/audio-treatment';
   import type { AnalyzerView, TreatmentPlotMode, TreatmentProbe } from '../js/audio-treatment-plot';
   import {
     applyToolTheme, listenRepairMeter, listenToolFlush, listenToolProbe, listenToolState, sendToolRequest, toolPatch,
-    type PreviewBand, type RepairListenCommand, type RepairMeterUpdate, type SpectrogramViewOptions, type ToolAction, type ToolProbeUpdate, type ToolRequest, type ToolSnapshot, type ToolStateUpdate,
+    type EqMatchDetail, type PreviewBand, type RepairListenCommand, type RepairMeterUpdate, type SpectrogramViewOptions, type ToolAction, type ToolProbeUpdate, type ToolRequest, type ToolSnapshot, type ToolStateUpdate,
   } from '../js/audio-tools-window';
 
   let { kind }: { kind: TreatmentPlotMode } = $props();
@@ -23,7 +23,7 @@
   const revisionPrefix = Math.random().toString(36).slice(2);
   let revision = 0;
   type Mutation = Extract<ToolRequest, { action: 'edit' | 'undo' | 'redo' }>;
-  type QueuedRequest = Mutation | Extract<ToolRequest, { action: 'learn-threshold' }>;
+  type QueuedRequest = Mutation | Extract<ToolRequest, { action: 'learn-threshold' | 'reference-detail' }>;
   let sending: Mutation | undefined;
   const queued: QueuedRequest[] = [];
   let requestedFence: string | undefined;
@@ -45,7 +45,7 @@
       }
       return;
     }
-    if (request.action === 'learn-threshold') {
+    if (request.action === 'learn-threshold' || request.action === 'reference-detail') {
       void send(request)?.catch(reason => { connectionError = String(reason); });
       flush();
       return;
@@ -63,7 +63,7 @@
   function edit(patch: Partial<AudioTreatment>, gesture?: string, compareEq?: Partial<AudioTreatment> | null) {
     if (!snapshot) return;
     const accepted = toolPatch(kind, patch);
-    const settings = readTreatment({ ...snapshot.settings, ...accepted });
+    const settings = patchTreatment(snapshot.settings, accepted);
     if (sameTreatment(snapshot.settings, settings) && compareEq === undefined) return;
     snapshot = { ...snapshot, settings };
     const trial = snapshot.reference?.preview ? snapshot.reference.generation : undefined;
@@ -96,6 +96,12 @@
   function learnThreshold(index: number) {
     if (!snapshot || kind !== 'eq') return;
     queued.push({ kind, sourceId: snapshot.sourceId, action: 'learn-threshold', index });
+    flush();
+  }
+
+  function chooseMatchDetail(detail: EqMatchDetail) {
+    if (!snapshot || kind !== 'eq' || snapshot.reference?.generation === undefined) return;
+    queued.push({ kind, action: 'reference-detail', sourceId: snapshot.sourceId, generation: snapshot.reference.generation, detail });
     flush();
   }
 
@@ -158,7 +164,7 @@
     let settings = state.settings;
     const trial = state.reference?.preview ? state.reference.generation : undefined;
     for (const request of [sending, ...queued]) {
-      if (request?.action === 'edit' && request.trial === trial) settings = { ...settings, ...request.patch };
+      if (request?.action === 'edit' && request.trial === trial) settings = patchTreatment(settings, request.patch);
     }
     snapshot = {
       ...state,
@@ -206,7 +212,7 @@
   {/if}
   {#key snapshot?.sourceId}
     <AudioSplitToolWindow {kind} {snapshot} {probe} {meter} notice={connectionError || probeError}
-      onedit={edit} onaction={action} onviewport={viewport} onanalyzer={analyzer} onlearn={learnThreshold} onlisten={listen}/>
+      onedit={edit} onaction={action} onviewport={viewport} onanalyzer={analyzer} onlearn={learnThreshold} onmatchdetail={chooseMatchDetail} onlisten={listen}/>
   {/key}
 </main>
 

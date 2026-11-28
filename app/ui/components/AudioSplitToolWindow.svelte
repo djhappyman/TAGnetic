@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { tick, untrack, type Snippet } from 'svelte';
-  import { AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, Ellipsis, FastForward, Pause, Pin, Play, Power, Repeat2, Redo2, Rewind, Scale, SkipBack, Undo2, X } from '@lucide/svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
+  import { AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, Ellipsis, FastForward, Headphones, Pause, Pin, Play, Power, Repeat2, Redo2, Rewind, Scale, SkipBack, Undo2, X } from '@lucide/svelte';
   import { createMenuController, Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuShortcut, MenuSub, MenuSubContent, MenuSubTrigger, MenuTrigger } from '@ui-sdk/svelte/menu';
   import { Input } from '@ui-sdk/svelte/input';
   import * as Dialog from '$lib/components/ui/dialog/index.js';
@@ -9,18 +9,18 @@
   import AudioSplitRepairListen from './AudioSplitRepairListen.svelte';
   import AudioSplitRepairPlot from './AudioSplitRepairPlot.svelte';
   import AudioSplitRepairMeters from './AudioSplitRepairMeters.svelte';
-  import AudioSplitToolModes, { isToolMode } from './AudioSplitToolModes.svelte';
+  import { isToolMode } from './AudioSplitToolModes.svelte';
   import Button from './AudioSplitButton.svelte';
   import { findEqNode, legacyEqBands, visibleEqNodes } from '../js/audio-eq';
-  import { dynamicsMode, dynamicsPresets } from '../js/audio-dynamics';
+  import { dynamicsPresets } from '../js/audio-dynamics';
   import { frameAtTime, timeLabel, type FrameRange } from '../js/audio-split';
-  import { noTreatment, readTreatment, sameTreatment, treatmentNumbers, type AudioTreatment, type SpectralRepair } from '../js/audio-treatment';
+  import { compressorActive, noTreatment, readTreatment, sameTreatment, treatmentNumbers, type AudioTreatment, type SpectralRepair } from '../js/audio-treatment';
   import type { AnalyzerView, TreatmentPlotMode, TreatmentProbe } from '../js/audio-treatment-plot';
   import { readEqPresets, saveEqPresets, treatmentForRecording, type SavedEqPreset } from '../js/audio-treatment-recipes';
-  import { toolPatch, type PreviewBand, type RepairListenCommand, type RepairMeterUpdate, type SpectrogramViewOptions, type ToolAction, type ToolSnapshot } from '../js/audio-tools-window';
+  import { toolPatch, type EqMatchDetail, type PreviewBand, type RepairListenCommand, type RepairMeterUpdate, type SpectrogramViewOptions, type ToolAction, type ToolSnapshot } from '../js/audio-tools-window';
   import { projectRepairFrame, repairClockHorizon } from '../js/audio-repair-clock';
 
-  let { kind, snapshot, probe, notice, meter, onedit, onaction, onviewport, onanalyzer, onlearn, onlisten }: {
+  let { kind, snapshot, probe, notice, meter, onedit, onaction, onviewport, onanalyzer, onlearn, onmatchdetail, onlisten }: {
     kind: TreatmentPlotMode;
     snapshot: ToolSnapshot | null;
     probe: TreatmentProbe | null;
@@ -28,6 +28,7 @@
     meter?: RepairMeterUpdate;
     onanalyzer: (view: AnalyzerView) => void;
     onlearn: (index: number) => void;
+    onmatchdetail: (detail: EqMatchDetail) => void;
     onlisten: (command: RepairListenCommand) => void;
     onedit: (patch: Partial<AudioTreatment>, gesture?: string, compareEq?: Partial<AudioTreatment> | null) => void;
     onaction: (action: ToolAction, range?: FrameRange, band?: PreviewBand) => void;
@@ -36,6 +37,7 @@
 
   type Preset = { label: string; patch: Partial<AudioTreatment> };
   type CompareSlot = 'A' | 'B';
+  type CompressorAudition = 'difference-compressor' | 'detector-compressor';
   const title = { eq: 'Equaliser', dynamics: 'Dynamics', repair: 'Repair' };
   const defaultMode = { eq: null, dynamics: 'compressor', repair: 'selection' };
   const presetMenu = createMenuController();
@@ -65,6 +67,9 @@
   let eqComparison = $state.raw<{ sourceId: string; slot: CompareSlot; A: Partial<AudioTreatment>; B: Partial<AudioTreatment> }>();
   let restoreDc = $state(0);
   const settings = $derived(snapshot?.settings ?? noTreatment);
+  const compressorEnabled = $derived(!!snapshot && compressorActive(settings) && !snapshot.original);
+  let audition = $state<CompressorAudition>();
+  let auditionSource: string | undefined;
   const sampleRate = $derived(snapshot?.sampleRate || 44100);
   const repairSignal = $derived(snapshot?.repairListen?.signal ?? (snapshot?.original ? 'original' : 'repaired'));
   const playTime = $derived(timeLabel(snapshot?.frame ?? 0, sampleRate, 3));
@@ -77,7 +82,7 @@
   }
   const presets: readonly Preset[] = $derived(
     kind === 'eq' ? [...eqPresets.filter(preset => (preset.patch.highCutHz ?? 0) <= Math.floor(sampleRate * .45)), ...savedPresets]
-      : kind === 'dynamics' ? dynamicsPresets[dynamicsMode(mode ?? '')] : repairPresets,
+      : kind === 'dynamics' ? dynamicsPresets.compressor : repairPresets,
   );
   const eqPresetIndex = $derived.by(() => {
     if (kind !== 'eq') return -1;
@@ -87,17 +92,19 @@
   const eqPresetName = $derived(presets[eqPresetIndex]?.label ?? 'Custom EQ');
   const compareSlots = $derived(eqComparison?.sourceId === snapshot?.sourceId ? eqComparison : undefined);
   const modKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
-  const commonKeys = [['Space', 'Play or pause'], ['L', 'Toggle loop'], ['B', 'Compare the preview with Original'],
-    [modKey + '+Z', 'Undo'], [modKey + '+Shift+Z', 'Redo'], ['?', 'Show keyboard shortcuts']];
+  const commonKeys = $derived([['Space', 'Play or pause'], ['L', 'Toggle loop'],
+    ...(kind === 'dynamics' ? [] : [['B', 'Compare the preview with Original']]),
+    [modKey + '+Z', 'Undo'], [modKey + '+Shift+Z', 'Redo'], ['?', 'Show keyboard shortcuts']]);
   const details = {
     eq: [['Enter', 'Add a band or edit its exact values'], ['Arrows', 'Move the focused band'], ['Shift+arrows', 'Move in finer steps'], [modKey === '⌘' ? 'Option+drag' : 'Alt+drag', 'Lock the drag to one axis'], ['Delete', 'Remove the focused band']],
-    dynamics: [['Arrows', 'Adjust the focused handle'], ['Shift+arrows', 'Adjust in finer steps']],
+    dynamics: [['Enter', 'Type a value for the focused dial'], ['Shift+drag', 'Adjust in finer steps']],
     repair: [['1–5', 'Rectangle, Time, Frequency, Brush, Lasso'], ['Enter', 'Audition the selection'],
       ['Shift+Enter', 'Audition the surrounding mix'], [modKey + '+Enter', 'Apply the repair'], ['Delete', 'Remove a selected repair'],
       ['F', 'Fit the selection'], ['0', 'Fit the recording'], ['Shift+scroll', 'Zoom frequencies']],
   };
 
   function readMode() {
+    if (kind === 'dynamics') return defaultMode.dynamics;
     try {
       const stored = localStorage.getItem('tagnetic.audioToolMode.' + kind);
       if (stored && isToolMode(kind, stored)) return stored;
@@ -233,6 +240,42 @@
     if (kind === 'repair') pointerButton = event.target instanceof Element ? event.target.closest('button') : null;
   }
 
+  function toggleCompressor() {
+    if (!snapshot) return;
+    stopCompressorAudition();
+    if (!snapshot.original || !compressorActive(settings)) {
+      const threshold = settings.compressorEnabled === null && settings.compressorDb === 0
+        ? treatmentNumbers.compressorDb.initial : settings.compressorDb;
+      onedit({ compressorEnabled: !compressorEnabled, compressorDb: threshold });
+    }
+    if (snapshot.original) onaction('treated');
+  }
+
+  function startCompressorAudition(action: CompressorAudition) {
+    if (!snapshot || !compressorEnabled || audition === action) return;
+    audition = action;
+    auditionSource = snapshot.sourceId;
+    onaction(action);
+  }
+
+  function stopCompressorAudition() {
+    if (!audition) return;
+    audition = undefined;
+    onaction('stop-audition');
+  }
+
+  function compressorAuditionKeys(event: KeyboardEvent, action?: CompressorAudition) {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    event.preventDefault();
+    if (!action) stopCompressorAudition();
+    else if (!event.repeat) startCompressorAudition(action);
+  }
+
+  $effect(() => {
+    if (audition && (!compressorEnabled || auditionSource !== snapshot?.sourceId)) stopCompressorAudition();
+  });
+  onDestroy(stopCompressorAudition);
+
   function windowKeys(event: KeyboardEvent) {
     if (event.key === 'Tab') pointerButton = null;
     if (event.defaultPrevented || event.isComposing || event.altKey || presetDialog) return;
@@ -241,6 +284,11 @@
     const key = event.key.toLowerCase();
     if (key === 'escape') {
       if (event.repeat) return;
+      if (audition) {
+        event.preventDefault();
+        stopCompressorAudition();
+        return;
+      }
       // Local graph handlers get the first chance to restore or clear selection.
       queueMicrotask(() => {
         if (event.defaultPrevented) return;
@@ -266,7 +314,7 @@
       if (key !== 'z' && key !== 'y') return;
       event.preventDefault();
       onaction(key === 'y' || event.shiftKey ? 'redo' : 'undo');
-    } else if (key === 'b' || key === 'l') {
+    } else if ((kind !== 'dynamics' && key === 'b') || key === 'l') {
       event.preventDefault();
       const original = kind === 'repair' ? repairSignal === 'original' : snapshot.original;
       if (!event.repeat) onaction(key === 'l' ? 'loop' : original ? 'treated' : 'original');
@@ -320,7 +368,22 @@
 
 
 
-<svelte:window onkeydown={windowKeys} onpointerdowncapture={rememberPointerButton}/>
+<svelte:window onkeydown={windowKeys} onpointerdowncapture={rememberPointerButton} onblur={stopCompressorAudition}/>
+{#snippet compressorMonitor(action: CompressorAudition, label: string, Icon: typeof AudioLines)}
+  <Button variant="ghost" size="icon-sm" aria-pressed={audition === action} aria-label={label}
+    title={'Hold to ' + label.toLowerCase()} disabled={!compressorEnabled}
+    onpointerdown={(event: PointerEvent) => {
+      if (event.button !== 0) return;
+      (event.currentTarget as HTMLButtonElement).setPointerCapture(event.pointerId);
+      startCompressorAudition(action);
+    }}
+    onpointerup={stopCompressorAudition} onpointercancel={stopCompressorAudition}
+    onlostpointercapture={stopCompressorAudition} onblur={stopCompressorAudition}
+    onkeydown={(event: KeyboardEvent) => compressorAuditionKeys(event, action)} onkeyup={compressorAuditionKeys}
+    onclick={(event: MouseEvent) => { if (!event.detail) audition === action ? stopCompressorAudition() : startCompressorAudition(action); }}>
+    <Icon size={14} aria-hidden="true"/>
+  </Button>
+{/snippet}
 {#snippet transportControls()}
     <div class="transport" role="group" aria-label="Preview controls">
       <Button variant="ghost" size="icon-sm" disabled={!snapshot} aria-label={snapshot?.playing ? 'Pause' : 'Play'} aria-keyshortcuts="Space"
@@ -369,12 +432,13 @@
           </MenuContent>
         </Menu>
       {:else}
-        <div class="comparison" role="group" aria-label="Preview sound">
-          <Button variant="ghost" size="sm" disabled={!snapshot} title="Compare Original and Treated (B)" aria-pressed={snapshot?.original ?? false} onclick={() => onaction('original')}>Original</Button>
-          <Button variant="ghost" size="sm" disabled={!snapshot} title="Compare Original and Treated (B)" aria-pressed={!!snapshot && !snapshot.original} onclick={() => onaction('treated')}>Treated</Button>
-        </div>
+        <Button variant="ghost" size="icon-sm" class="tool-power" disabled={!snapshot} aria-label="Compressor"
+          title={compressorEnabled ? 'Bypass compressor' : 'Enable compressor'}
+          aria-pressed={compressorEnabled} onclick={toggleCompressor}><Power size={15} aria-hidden="true"/></Button>
+        {@render compressorMonitor('difference-compressor', 'Hear what compression removes', AudioLines)}
+        {@render compressorMonitor('detector-compressor', 'Listen to the detector', Headphones)}
       {/if}
-      {#if kind !== 'repair'}
+      {#if kind === 'eq'}
         <Button variant="ghost" size="icon-sm" class="tool-power" disabled={!snapshot} aria-label="Match preview levels" title="Match Original and Treated volume"
           aria-pressed={snapshot?.levelMatch ?? false} onclick={() => onaction('level-match')}><Scale size={15} aria-hidden="true"/></Button>
       {/if}
@@ -465,17 +529,17 @@
     </div>
 {/snippet}
 
-<section class={['tool-window', { eq: kind === 'eq', repair: kind === 'repair' }]} aria-label={title[kind]}>
+<section class={['tool-window', { eq: kind === 'eq', dynamics: kind === 'dynamics', repair: kind === 'repair' }]} aria-label={title[kind]}>
   {#if kind !== 'repair'}
-    <header class={['tool-header', { 'tool-chrome': kind === 'eq' }]}>
+    <header class="tool-header tool-chrome">
       {@render transportControls()}
       {@render windowControls()}
     </header>
   {/if}
   {#if kind === 'eq'}
-    <AudioSplitEqPanel {snapshot} {probe} {mode} onmode={setMode} {onedit} {onaction} {onanalyzer} {onlearn}/>
+    <AudioSplitEqPanel {snapshot} {probe} {mode} onmode={setMode} {onedit} {onaction} {onanalyzer} {onlearn} {onmatchdetail}/>
   {:else if kind === 'dynamics'}
-    <AudioSplitDynamicsPanel {snapshot} {probe} mode={mode ?? 'compressor'} {onedit} {onaction}/>
+    <AudioSplitDynamicsPanel {snapshot} {probe} enabled={compressorEnabled} {onedit}/>
   {:else}
     {#snippet repairHeader(overview: Snippet)}
       <header class="tool-header tool-chrome overview-bar">
@@ -506,11 +570,6 @@
     {/key}
   {/if}
 
-  {#if kind === 'dynamics'}
-    <div class="tool-side">
-      <AudioSplitToolModes {kind} {settings} selected={mode} enabled={!!snapshot} stereo={!!snapshot?.stereo} onchoose={setMode}/>
-    </div>
-  {/if}
 
   {#if kind === 'eq'}
     <Dialog.Root open={presetDialog !== null} onOpenChange={open => { if (!open) presetDialog = null; }}>
@@ -579,19 +638,18 @@
 
   .tool-window {
     position:relative; min-height:max(100dvh,342px); display:grid;
-    grid-template-columns:minmax(0,1fr) auto; grid-template-rows:auto 1fr auto;
+    grid-template-columns:minmax(0,1fr); grid-template-rows:auto 1fr auto;
     gap:var(--sp-2,8px); padding:var(--sp-3,12px); background:var(--panel); color:var(--text); font-family:var(--font-ui,system-ui);
   }
-  .tool-window:is(.eq,.repair)::after {
+  .tool-window:is(.eq,.dynamics,.repair)::after {
     content:''; position:absolute; inset:1px; border:1px solid var(--border);
     border-radius:var(--r-dialog); pointer-events:none;
   }
-  .tool-window:is(.eq,.repair) { grid-template-columns:minmax(0,1fr); }
   .tool-window.repair {
     --repair-well:color-mix(in srgb,var(--panel) 87%,var(--border));
     min-height:100dvh; grid-template-rows:minmax(0,1fr);
   }
-  .tool-header,.transport,.comparison { display:flex; align-items:center; gap:var(--sp-2,8px); }
+  .tool-header,.transport { display:flex; align-items:center; gap:var(--sp-2,8px); }
   .tool-header { grid-column:1 / -1; justify-content:space-between; min-width:0; }
   .tool-header.overview-bar { min-height:32px; }
   .overview-bar .preset-controls { flex:none; }
@@ -603,11 +661,7 @@
   .repair-transport .transport { flex-wrap:wrap; }
   .repair-transport :global(.repair-meters) { flex:1 1 210px; max-inline-size:360px; }
   .repair-transport :global(.repair-footer-tools) { margin-inline-start:auto; }
-  .tool-side { grid-column:2; grid-row:2 / 4; align-self:start; }
   .transport { gap:var(--sp-1,4px); }
-  .comparison { gap:2px; }
-  .comparison :global(button) { block-size:24px; border:0; border-radius:var(--r-compact); background:transparent; }
-  .comparison :global([aria-pressed=true]) { background:var(--sel-tint); color:var(--accent-ink,var(--text)); }
   .repair-seek { display:flex; align-items:center; gap:2px; }
   .repair :global(.repair-position) {
     width:11ch; min-width:0; padding:0 var(--sp-1); block-size:28px;
@@ -633,7 +687,7 @@
     display:grid; inline-size:104px; padding-inline:4px; font-size:var(--text-xs); color:var(--text);
   }
   :global(.tool-window .compact-presets) span { max-inline-size:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .eq .tool-header { flex-wrap:wrap; gap:var(--sp-1) var(--sp-3); }
+  :is(.eq,.dynamics) .tool-header { flex-wrap:wrap; gap:var(--sp-1) var(--sp-3); }
   .tool-chrome .transport :global(button) {
     border:0; box-shadow:none; background:transparent; color:var(--muted);
   }
@@ -646,7 +700,7 @@
     color:color-mix(in srgb,var(--del) 78%,var(--muted));
     background:color-mix(in srgb,var(--del) 14%,transparent);
   }
-  .eq .preset-controls { margin-inline-start:auto; }
+  :is(.eq,.dynamics) .preset-controls { margin-inline-start:auto; }
   .eq .preset-controls :global(.compact-presets) { color:var(--text); font-weight:var(--fw-medium,500); }
   :global(.tool-window .tool-menu:hover) { color:var(--text); }
   :global(.tool-window .tool-menu:focus-visible) { outline:2px solid var(--accent); }

@@ -97,6 +97,7 @@ test.beforeEach(async ({ page }) => {
               if (window.studioFixture.holdTreatment) await new Promise(resolve => { (window.studioFixture.treatmentWaiters ||= []).push(resolve); });
               return { gainDb: args.treatment.normalize ? 4.2 : 0, loudnessLufs: -22.2, outputChannels: args.treatment.mono === 'off' ? 2 : 1 };
             case 'audio_split_compare_levels': {
+              if (window.studioFixture.holdComparison) await new Promise(resolve => { window.studioFixture.releaseComparison = resolve; });
               const measure = treatment => ({ input: -30, output: -30, ...window.studioFixture.treatmentProbe?.({ ...args, treatment }) });
               return { ...measure(args.treatment), alternateOutput: measure(args.alternate).output };
             }
@@ -106,7 +107,7 @@ test.beforeEach(async ({ page }) => {
             }
             case 'audio_split_eq_learn_threshold': return -32.5;
             case 'audio_split_eq_match':
-              return [{ id: 1, kind: 'bell', hz: 2500, gainDb: -4, q: 140 }];
+              return window.studioFixture.eqMatchResult ?? [{ id: 1, kind: 'bell', hz: 2500, gainDb: -4, q: 140 }];
             case 'audio_split_tool_window':
               if (args.action === 'hide_all') { toolVisibility.clear(); return false; }
               if (args.action === 'pin' || args.action === 'unpin') toolPins.set(args.kind, args.action === 'pin');
@@ -434,7 +435,10 @@ test('keyboard and pointer cuts, exact draft reopen and reviewed MP3 export', as
   await expect(rows(studio)).toHaveCount(1);
 
   const waveform = studio.getByRole('slider', { name: 'Waveform playhead' });
+  await page.keyboard.press('Tab');
   await waveform.focus();
+  await expect(waveform).toHaveCSS('outline-style', 'none');
+  await expect(studio.locator('.playhead')).toHaveCSS('width', '2px');
   await waveform.press('ArrowRight');
   await expect.poll(async () => (await calls(page, 'transport')).at(-1)?.args).toMatchObject({ action: 'seek', frame: 48000 });
   await waveform.press('m');
@@ -1001,13 +1005,14 @@ test('Track 1 can be trimmed and selecting a row visibly moves the playhead to i
   const waveform = studio.getByRole('slider', { name: 'Waveform playhead' });
   const first = studio.getByRole('button', { name: 'Start of Track 1 at 0:00.000' });
   await expect(first).toHaveCSS('left', '0px');
+  await expect(first.locator('.marker-line')).toHaveCount(0);
   await expect(studio.locator('.track-header span:first-child')).toHaveText('01');
   await expect(studio.getByRole('button', { name: 'Import splits' })).toHaveCSS('border-top-width', '0px');
   await editFromMenu(page, first, 'Edit start time');
   const time = studio.getByRole('textbox', { name: 'Track start time' });
   await time.fill('0:02');
   await time.press('Enter');
-  await expect(studio.getByRole('button', { name: 'Start of Track 1 at 0:02.000' })).toBeVisible();
+  await expect(studio.getByRole('button', { name: 'Start of Track 1 at 0:02.000' }).locator('.marker-line')).toBeVisible();
   await expect(studio.locator('.trimmed-opening')).toHaveAttribute('style', /width: 20%/);
   await waveform.press('End');
   await waveform.press('ArrowLeft');
@@ -1768,6 +1773,42 @@ test('the live analyzer keeps receiving audible spectra during EQ edits', async 
   expect((await shown()).dynamicEqMix).toBeUndefined();
 });
 
+test('Dynamics keeps receiving compact audible readings during background level matching', async ({ page }) => {
+  await page.evaluate(() => {
+    window.studioFixture.holdComparison = true;
+    window.studioFixture.treatmentProbe = ({ frame, playback, spectrum }) => ({
+      fromPlayback: playback, playbackFrame: frame, frequencies: spectrum ? [100, 500] : [],
+      original: spectrum ? [-32, -29] : [], treated: spectrum ? [-38, -34] : [],
+      input: -20, output: -26, reduction: [-6], dynamicEqMix: [0.4],
+    });
+  });
+  await page.getByRole('button', { name: 'Split recording', exact: true }).click();
+  const studio = page.getByRole('dialog', { name: 'Split recording' });
+  await studio.getByRole('button', { name: 'Dynamics', exact: true }).click();
+  const request = (action, patch) => page.evaluate(({ action, patch }) => window.__TAURI__.event.emitTo('main',
+    'tagnetic:audio-tools-command', { kind: 'dynamics', action, sourceId: 'recording', patch }), { action, patch });
+  await request('edit', { compressorDb: -30 });
+  await request('play');
+  await expect.poll(async () => (await calls(page, 'probe')).at(-1)?.args).toMatchObject({
+    dynamicsOnly: true, playback: true, spectrum: false, treatment: { gateDb: 0, compressorDb: -30, compressorEnabled: null },
+  });
+  await studio.getByRole('button', { name: 'EQ', exact: true }).click();
+  await expect.poll(async () => (await calls(page, 'probe')).at(-1)?.args).toMatchObject({ playback: true, spectrum: true });
+  expect((await calls(page, 'probe')).at(-1)?.args.dynamicsOnly).toBe(false);
+  await request('level-match');
+  await page.waitForFunction(() => typeof window.studioFixture.releaseComparison === 'function');
+  const currentProbe = label => page.evaluate(name => window.studioFixture.toolProbes?.['audio-tool-' + name]?.probe, label);
+  const first = (await currentProbe('dynamics'))?.playbackFrame ?? 0;
+  try {
+    await expect.poll(async () => (await currentProbe('dynamics'))?.playbackFrame ?? 0).toBeGreaterThan(first);
+    await expect.poll(() => currentProbe('dynamics')).toMatchObject({ frequencies: [], original: [], treated: [], reduction: [-6] });
+    await expect.poll(() => currentProbe('eq')).toMatchObject({ frequencies: [100, 500], treated: [-38, -34] });
+    expect((await currentProbe('dynamics')).dynamicEqMix).toBeUndefined();
+  } finally {
+    await page.evaluate(() => window.studioFixture.releaseComparison());
+  }
+});
+
 test('EQ threshold learning follows the active loop and is undoable', async ({ page }) => {
   await page.getByRole('button', { name: 'Split recording', exact: true }).click();
   const studio = page.getByRole('dialog', { name: 'Split recording' });
@@ -1922,6 +1963,47 @@ test('reference EQ auditions without changing edits, then keeps the fit as one u
   await expect.poll(async () => (await snapshot()).settings.rumble).toBe(true);
 });
 
+test('reference EQ switches between fitted detail levels without analysing a second time', async ({ page }) => {
+  await page.evaluate(() => {
+    const band = (id, hz, gainDb, q) => ({ id, kind: 'bell', hz, gainDb, q });
+    window.studioFixture.eqMatchResult = {
+      broad: [band(1, 1250, -3, 80)],
+      balanced: [band(1, 2500, -4, 140)],
+      detailed: [band(1, 1250, -3, 225), band(2, 3535, 3, 225)],
+      curve: [{ hz: 1250, db: -3 }, { hz: 2500, db: 4 }],
+    };
+  });
+  await page.getByRole('button', { name: 'Split recording', exact: true }).click();
+  const studio = page.getByRole('dialog', { name: 'Split recording' });
+  await studio.getByRole('button', { name: 'EQ', exact: true }).click();
+  const request = (action, extra = {}) => page.evaluate(payload =>
+    window.__TAURI__.event.emitTo('main', 'tagnetic:audio-tools-command', { sourceId: 'recording', ...payload }),
+    { kind: 'eq', action, ...extra });
+  const snapshot = () => page.evaluate(() => window.studioFixture.toolSnapshots?.['audio-tool-eq']);
+  await request('reference-start');
+  await expect.poll(async () => (await snapshot()).reference).toMatchObject({ status: 'ready', detail: 'balanced', count: 1, curve: [{ hz: 1250, db: -3 }, { hz: 2500, db: 4 }] });
+  const generation = (await snapshot()).reference.generation;
+  await request('reference-detail', { detail: 'broad', generation });
+  await expect.poll(async () => (await snapshot()).reference.detail).toBe('broad');
+  expect((await snapshot()).settings.eqBands).toBeNull();
+  await request('reference-preview');
+  await expect.poll(async () => (await snapshot()).settings.eqBands?.[0]).toMatchObject({ hz: 1250, q: 80 });
+  await request('reference-detail', { detail: 'detailed', generation });
+  await expect.poll(async () => (await snapshot()).settings.eqBands).toHaveLength(2);
+  await request('undo', { revision: 'detail-undo', trial: generation });
+  await expect.poll(async () => (await snapshot()).reference.detail).toBe('broad');
+  await request('redo', { revision: 'detail-redo', trial: generation });
+  await expect.poll(async () => (await snapshot()).reference.detail).toBe('detailed');
+  await request('reference-detail', { detail: 'broad', generation: generation - 1 });
+  expect((await snapshot()).reference.detail).toBe('detailed');
+  expect(await calls(page, 'eq_match')).toHaveLength(1);
+  await request('reference-keep');
+  await expect.poll(async () => (await snapshot()).undoLabel).toBe('Undo EQ reference match');
+  expect((await snapshot()).settings.eqBands).toHaveLength(2);
+  await request('undo', { revision: 'keep-undo' });
+  await expect.poll(async () => (await snapshot()).settings.eqBands).toBeNull();
+});
+
 test('requests the full spectrogram once and reuses it through transport seeks', async ({ page }) => {
   await page.evaluate(() => { window.studioFixture.sampleRate = 16_000; });
   await page.getByRole('button', { name: 'Split recording', exact: true }).click();
@@ -1955,4 +2037,36 @@ test('requests the full spectrogram once and reuses it through transport seeks',
   const focus = { lowHz: 250, highHz: 700 };
   await viewport(local, { channel: 'combined', treated: true, difference: true, focus });
   await expect.poll(async () => (await probes()).at(-1)?.args).toMatchObject({ viewport: local, spectrogramFocus: focus });
+});
+
+test('the main close prompt defaults to keeping the app open and confirms explicitly', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__TAURI__ = { event: { async listen(name, handler) {
+      if (name === 'tagnetic:quit-requested') window.requestNativeQuit = handler;
+      return () => {};
+    } } };
+  });
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => typeof window.requestNativeQuit)).toBe('function');
+  await page.evaluate(() => {
+    window.quitCommands = [];
+    window.__TAURI__.core = { async invoke(command) {
+      if (command === 'confirm_app_quit') window.quitCommands.push(command);
+    } };
+    window.requestNativeQuit();
+    window.requestNativeQuit();
+  });
+  const prompt = page.getByRole('alertdialog', { name: 'Close TAGnetic?' });
+  const stay = prompt.getByRole('button', { name: 'Keep open' });
+  await expect(stay).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(prompt).toHaveCount(0);
+  expect(await page.evaluate(() => window.quitCommands)).toEqual([]);
+  await page.evaluate(() => window.requestNativeQuit());
+  await expect(stay).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(prompt).toHaveCount(0);
+  await page.evaluate(() => window.requestNativeQuit());
+  await prompt.getByRole('button', { name: 'Close TAGnetic' }).click();
+  await expect.poll(() => page.evaluate(() => window.quitCommands)).toEqual(['confirm_app_quit']);
 });
