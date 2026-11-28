@@ -66,10 +66,15 @@ pub(super) fn interpolated_sample(anchors: [i32; 4], offset: usize, length: usiz
     let span = (length + 1) as f64;
     let outgoing = left - before;
     let incoming = after - right;
-    // Guard against a boundary slope spanning an implausibly large peak.
+    // Limit the equivalent Bézier control points to the shoulders' level
+    // envelope. Clipping the evaluated samples can instead create a flat
+    // shelf when a steep shoulder tangent is extended across a longer gap.
     let headroom = (right - left).abs().max(outgoing.abs()).max(incoming.abs());
     let min = left.min(right) - headroom;
     let max = left.max(right) + headroom;
+    let slope_scale = 3.0 / span;
+    let outgoing = outgoing.clamp((min - left) * slope_scale, (max - left) * slope_scale);
+    let incoming = incoming.clamp((right - max) * slope_scale, (right - min) * slope_scale);
     let t = (offset + 1) as f64 / span;
     let cross = smooth(t);
     let estimate = (1.0 - cross) * left
@@ -361,6 +366,44 @@ mod tests {
                 assert_eq!(after, source);
             }
         }
+    }
+
+    #[test]
+    fn a_single_sample_click_keeps_the_original_cubic_estimate() {
+        let anchors = [70_000_000, 80_000_000, 84_000_000, 86_000_000];
+        assert_eq!(interpolated_sample(anchors, 0, 1), 84_000_000);
+    }
+
+    #[test]
+    fn a_two_millisecond_dropout_preserves_a_locally_linear_signal() {
+        let length = limit(RATE, 2);
+        let rise = 250_000;
+        let right = (length + 1) as i32 * rise;
+        let anchors = [-rise, 0, right, right + rise];
+        for offset in 0..length {
+            assert_eq!(
+                interpolated_sample(anchors, offset, length),
+                (offset + 1) as i32 * rise
+            );
+        }
+    }
+
+    #[test]
+    fn steep_shoulders_do_not_create_a_clipped_shelf_in_a_dropout() {
+        let length = limit(RATE, 2);
+        let anchors = [0, 1_000_000, 1_000_000, 0];
+        let restored: Vec<_> = (0..length)
+            .map(|offset| interpolated_sample(anchors, offset, length))
+            .collect();
+        assert!(restored
+            .iter()
+            .all(|&sample| (1_000_000..2_000_000).contains(&sample)));
+        assert!(restored[..length / 2]
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        assert!(restored[length / 2..]
+            .windows(2)
+            .all(|pair| pair[0] > pair[1]));
     }
 
     #[test]

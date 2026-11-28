@@ -2952,6 +2952,8 @@ fn main() {
             audio_studio::audio_split_probe,
             audio_studio::audio_split_compare_levels,
             audio_studio::audio_split_eq_match,
+            audio_studio::audio_split_repair_learn,
+            audio_studio::audio_split_cancel_repair_learn,
             audio_studio::audio_split_eq_learn_threshold,
             audio_studio::audio_split_transport,
             audio_studio::audio_split_audition_output,

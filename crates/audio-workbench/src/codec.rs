@@ -12,6 +12,7 @@ mod encode;
 mod peaks;
 mod probe;
 mod repair_source;
+mod repair_tools;
 mod restoration;
 mod seek;
 mod treatment;
@@ -26,6 +27,9 @@ pub use probe::{
     SpectrumView, TreatmentProbe, TreatmentProbeOptions,
 };
 pub use repair_source::{RepairBlock, RepairSource, SelectionPcm};
+pub use repair_tools::{
+    learn_repair, FadeDirection, NoiseProfile, RepairLearnKind, RepairLearning, RepairTool,
+};
 pub use seek::SeekIndex;
 pub use treatment::{
     prepare_treatment, AudioTreatment, DynamicEq, EqBand, EqBandKind, EqChannel, HumFilter,

@@ -9,6 +9,8 @@
   import { NumberInput, NumberInputControl } from '@ui-sdk/svelte/number-input';
   import Button from './AudioSplitButton.svelte';
   import EqDial from './AudioSplitEqDial.svelte';
+  import RepairTools from './AudioSplitRepairTools.svelte';
+  import { conflictingRepair, repairToolLabel } from '../js/audio-repair-tools';
   import AudioSplitRepairAnalysis from './AudioSplitRepairAnalysis.svelte';
   import RepairPopup from './AudioSplitRepairPopup.svelte';
   import type { SpectrogramFocus, TreatmentProbe } from '../js/audio-treatment-plot';
@@ -25,7 +27,7 @@
   import { projectRepairFrame, repairClockHorizon, type RepairClock } from '../js/audio-repair-clock';
   import { frameAtTime, timeLabel, type FrameRange } from '../js/audio-split';
 
-  let { snapshot, probe, notice, signal, onsignal, onlisten, onviewport, onedit, onaction, modeRail, listen, header, footer }: {
+  let { snapshot, probe, notice, signal, onsignal, onlisten, onviewport, onedit, onaction, listen, header, footer }: {
     snapshot: ToolSnapshot | null;
     probe: TreatmentProbe | null;
     notice?: string;
@@ -35,7 +37,6 @@
     onviewport: (range: FrameRange | null, options?: SpectrogramViewOptions) => void;
     onedit: (patch: Partial<AudioTreatment>, gesture?: string) => void;
     onaction: (action: ToolAction, range?: FrameRange, band?: PreviewBand) => void;
-    modeRail: Snippet;
     header: Snippet<[Snippet]>;
     footer: Snippet<[Snippet]>;
     listen: Snippet<[SpectralRepair | undefined, SpectralRepair | undefined, number | undefined]>;
@@ -167,7 +168,7 @@
   const appearance = $derived(snapshot?.theme);
   const lightTheme = $derived(appearance?.theme === 'light');
   const settings = $derived(snapshot?.settings);
-  const waveformIsDry = $derived(!treated || (!difference && !snapshot?.repairListen?.trial && !!settings && !hasTreatment(settings)));
+  const waveformIsDry = $derived(!treated || (!difference && !!settings && !hasTreatment(settings)));
   const repairs = $derived(settings?.spectralRepairs ?? noRepairs);
   const attached = $derived(repairs.flatMap((repair, index) => repair ? [{ repair, index }] : []));
   const active = $derived.by(() => {
@@ -534,7 +535,10 @@
 
   function forListening(pick: Pick): SpectralRepair {
     const { startFrame, endFrame, lowHz, highHz, channel, mask } = pick;
-    return { startFrame, endFrame, lowHz, highHz, channel, mask, amountDb: 1 };
+    const region = { kind: 'rectangle' as const, operation: 'add' as const, startFrame, endFrame, lowHz, highHz };
+    const scoped = pick.tool || pick.interpolate;
+    return { startFrame, endFrame, lowHz, highHz, channel, amountDb: 1,
+      mask: mask ?? (scoped ? { version: 1, featherFrames: 0, featherHz: 0, regions: [region] } : undefined) };
   }
 
   function syncSelection(pick: Pick, adjust = false) {
@@ -556,16 +560,131 @@
     onaction('seek', { start: frame, end: frame + 1 });
   }
 
-  function overviewClick(event: MouseEvent) {
-    if (event.detail === 0) {
-      jumpTo(snapshot?.frame ?? 0);
+  type OverviewMode = 'seek' | 'pan' | 'start' | 'end' | 'pick' | 'move-selection';
+  type OverviewGesture = {
+    pointer: number; node: HTMLButtonElement; rect: DOMRect; x: number; frame: number; mode: OverviewMode;
+    viewport: RepairViewport; previous: RepairViewport | null; pick?: Pick; moved: boolean;
+  };
+  let overviewGesture: OverviewGesture | undefined;
+  let overviewCursor = $state('crosshair');
+
+  function overviewModeAt(event: PointerEvent, rect: DOMRect): OverviewMode {
+    if (event.shiftKey) return 'pick';
+    if (event.altKey || event.ctrlKey || event.metaKey) return 'seek';
+    const x = event.clientX - rect.left;
+    const pixel = (frame: number) => frame * rect.width / frames;
+    if (selection && event.clientY >= rect.bottom - 8
+      && x >= pixel(selection.startFrame) - 2 && x <= pixel(selection.endFrame) + 2) return 'move-selection';
+    const at = scrubFrame ?? (playbackClock ? projectRepairFrame(playbackClock, performance.now()) : snapshot?.frame ?? 0);
+    if (Math.abs(x - pixel(at)) <= 4) return 'seek';
+    const { start, end } = visible.time;
+    const left = pixel(start);
+    const right = pixel(end);
+    const edge = Math.min(7, (right - left) / 3);
+    if (Math.abs(x - left) <= edge) return 'start';
+    if (Math.abs(x - right) <= edge) return 'end';
+    return end - start < frames && x > left && x < right ? 'pan' : 'seek';
+  }
+
+  function overviewCursorFor(mode: OverviewMode, dragging = false) {
+    return mode === 'start' || mode === 'end' ? 'ew-resize'
+      : mode === 'pan' || mode === 'move-selection' ? dragging ? 'grabbing' : 'grab' : 'crosshair';
+  }
+
+  function beginOverview(event: PointerEvent) {
+    if (!viewportReady || event.button !== 0 || overviewGesture || interaction) return;
+    const node = event.currentTarget as HTMLButtonElement;
+    const rect = node.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const mode = overviewModeAt(event, rect);
+    overviewGesture = { pointer: event.pointerId, node, rect, mode, x: event.clientX,
+      frame: clampRepair((event.clientX - rect.left) * frames / rect.width, 0, frames),
+      viewport: visible, previous: manual, pick: selection, moved: false };
+    node.setPointerCapture(event.pointerId);
+  }
+
+  function moveOverview(event: PointerEvent) {
+    const gesture = overviewGesture;
+    if (!gesture) {
+      const rect = (event.currentTarget as HTMLButtonElement).getBoundingClientRect();
+      overviewCursor = overviewCursorFor(overviewModeAt(event, rect));
       return;
     }
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    jumpTo((event.clientX - rect.left) * frames / Math.max(1, rect.width));
+    if (gesture.pointer !== event.pointerId) return;
+    const pixels = event.clientX - gesture.x;
+    if (!gesture.moved && Math.abs(pixels) < 3) return;
+    gesture.moved = true;
+    const delta = Math.round(pixels * frames / gesture.rect.width);
+    const frame = Math.round(clampRepair(gesture.frame + delta, 0, frames));
+    const { mode, viewport, pick } = gesture;
+    overviewCursor = overviewCursorFor(mode, true);
+    if (mode === 'seek') {
+      scrubFrame = Math.min(frames - 1, frame);
+    } else if (mode === 'pick') {
+      const first = Math.round(gesture.frame);
+      draft = maskedPick([{ kind: 'rectangle', operation: 'add', startFrame: Math.min(first, frame),
+        endFrame: Math.max(first, frame), lowHz: 0, highHz: Math.ceil(rate / 2) }]);
+      moving = 'pick';
+    } else if (mode === 'move-selection' && pick) {
+      const slide = clampRepair(delta, -pick.startFrame, frames - pick.endFrame);
+      draft = reshape(pick, { ...pick, startFrame: pick.startFrame + slide, endFrame: pick.endFrame + slide });
+      moving = 'edit';
+    } else {
+      const { start, end } = viewport.time;
+      const minimum = Math.min(frames, Math.round(rate / 4));
+      const time = mode === 'start' ? { start: clampRepair(start + delta, 0, end - minimum), end }
+        : mode === 'end' ? { start, end: clampRepair(end + delta, start + minimum, frames) }
+        : boundedTime(start + delta, end - start, rate, frames);
+      setManual({ ...viewport, time });
+    }
+  }
+
+  function finishOverview(event?: PointerEvent) {
+    const gesture = overviewGesture;
+    if (!gesture || (event && gesture.pointer !== event.pointerId)) return;
+    if (event?.type === 'pointerup') {
+      moveOverview(event);
+      const { mode, viewport, moved } = gesture;
+      if (!moved || mode === 'seek') {
+        jumpTo(scrubFrame ?? gesture.frame);
+      } else if (mode === 'pick' || mode === 'move-selection') {
+        if (draft && draft.endFrame > draft.startFrame) {
+          selection = draft;
+          if (mode === 'pick') amount = defaultAmount;
+          syncSelection(draft, mode === 'move-selection');
+        }
+      } else if (manual && (manual.time.start !== viewport.time.start || manual.time.end !== viewport.time.end)) {
+        history = [...history.slice(-15), viewport];
+        requestViewport(manual.time);
+      }
+    } else if (gesture.moved && ['pan', 'start', 'end'].includes(gesture.mode)) {
+      cancelView();
+      manual = gesture.previous;
+      shown = gesture.viewport;
+      requestViewport(manual?.time ?? null);
+    }
+    overviewGesture = undefined;
+    overviewCursor = 'crosshair';
+    scrubFrame = undefined;
+    draft = undefined;
+    moving = undefined;
+    if (gesture.node.hasPointerCapture(gesture.pointer)) gesture.node.releasePointerCapture(gesture.pointer);
+  }
+
+  function fitOverview() {
+    if (visible.time.start === 0 && visible.time.end === frames) return;
+    rememberCamera();
+    setManual({ ...visible, time: fullRecording.time }, 140);
+    requestViewport(fullRecording.time);
   }
 
   function overviewKeys(event: KeyboardEvent) {
+    if (event.key === 'Escape' && overviewGesture) {
+      event.preventDefault();
+      event.stopPropagation();
+      finishOverview();
+      return;
+    }
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     const current = snapshot?.frame ?? 0;
     if (event.key === 'PageUp' || event.key === 'PageDown') {
@@ -780,10 +899,12 @@
     const hz = frequencyAtY(y, bounds, visible.frequency);
     const initial = gesture.baseline;
     if (initial) {
-      const max = initial.pick.mask ? Math.max(fullFrequency.highHz, Math.ceil(rate / 2)) : fullFrequency.highHz;
-      const handles = waveformView ? { ...initial.handles, y: 0 as const } : initial.handles;
-      const geometry = editRepairBounds(initial.pick, handles, frame - gesture.firstFrame, waveformView ? 0 : Math.log(hz / gesture.firstHz), frames, max,
-        initial.pick.mask ? 0 : 20);
+      const extendedBand = initial.pick.mask || initial.pick.tool;
+      const max = extendedBand ? Math.ceil(rate / 2) : fullFrequency.highHz;
+      const lockedBand = waveformView || timeOnly(initial.pick);
+      const handles = lockedBand ? { ...initial.handles, y: 0 as const } : initial.handles;
+      const geometry = editRepairBounds(initial.pick, handles, frame - gesture.firstFrame,
+        lockedBand ? 0 : Math.log(hz / gesture.firstHz), frames, max, extendedBand ? 0 : 20);
       draft = reshape(initial.pick, geometry);
       return;
     }
@@ -860,6 +981,11 @@
     if (selection) syncSelection(selection);
     boundsPopup.close();
     inputError = undefined;
+  }
+
+  function timeOnly(pick: Pick) {
+    const kind = pick.tool?.kind;
+    return pick.interpolate || (kind !== undefined && kind !== 'de_hum' && kind !== 'de_noise');
   }
 
   function reshape(pick: Pick, geometry: RepairBounds) {
@@ -1142,7 +1268,7 @@
     }
     const next = { ...current };
     const nudge = Math.max(1, Math.round((visible.time.end - visible.time.start) / 36));
-    const maxHz = current.mask ? Math.ceil(rate / 2) : fullFrequency.highHz;
+    const maxHz = current.mask || current.tool ? Math.ceil(rate / 2) : fullFrequency.highHz;
     switch (event.key) {
       case 'ArrowLeft':
       case 'ArrowRight': {
@@ -1153,10 +1279,11 @@
       }
       case 'ArrowUp':
       case 'ArrowDown': {
+        if (timeOnly(current)) return;
         const ratio = Math.exp(Math.log(visible.frequency.highHz / visible.frequency.lowHz) / 115);
         const step = event.key === 'ArrowUp' ? ratio : 1 / ratio;
         if (event.shiftKey) next.highHz = clampRepair(Math.round(next.highHz * step), next.lowHz + 20, maxHz);
-        else next.lowHz = clampRepair(Math.round(Math.max(1, next.lowHz) * step), current.mask ? 0 : 20, next.highHz - 20);
+        else next.lowHz = clampRepair(Math.round(Math.max(1, next.lowHz) * step), (current.mask || current.tool) ? 0 : 20, next.highHz - 20);
         break;
       }
     }
@@ -1241,21 +1368,21 @@
   }
 
   function asRepair(pick: Pick, strength: number): SpectralRepair {
-    const { startFrame, endFrame, lowHz, highHz, channel: target, mask, name, bypassed, interpolate } = pick;
+    const { startFrame, endFrame, lowHz, highHz, channel: target, mask, name, bypassed, interpolate, tool } = pick;
     return { startFrame, endFrame, lowHz, highHz, amountDb: strength, ...(target && stereo ? { channel: target } : {}),
       ...(mask ? { mask } : {}), ...(name ? { name } : {}), ...(bypassed ? { bypassed: true } : {}),
-      ...(interpolate ? { interpolate: true } : {}) };
+      ...(interpolate ? { interpolate: true } : {}), ...(tool ? { tool } : {}) };
   }
 
   const listenSelection = $derived(selection && validPick ? forListening(selection) : undefined);
   const listenRepair = $derived.by(() => {
-    if (!selection || selection.interpolate || !validPick || (!active && nextSlot >= editLimit)) return;
+    if (!selection || selection.tool || selection.interpolate || !validPick || (!active && nextSlot >= editLimit)) return;
     return asRepair(selection, amount ?? defaultAmount);
   });
 
   function apply() {
     if (!selection || !validPick || interaction || inputError) return;
-    if (selection.interpolate && !validClickBounds(selection)) return;
+    if (selection.tool || (selection.interpolate && !validClickBounds(selection))) return;
     const index = active && selection.index !== undefined ? selection.index : nextSlot;
     if (index >= editLimit) return;
     const updated = [...repairs];
@@ -1264,6 +1391,22 @@
     updated[index] = repair;
     onedit({ spectralRepairs: updated });
     selection = { ...selection, index, saved: repair };
+  }
+
+  function applyTool(edit: SpectralRepair, previousSlot?: number) {
+    if (interaction) return;
+    const index = previousSlot ?? nextSlot;
+    if (index >= editLimit) return;
+    const updated = [...repairs];
+    const previous = previousSlot === undefined ? undefined : repairs[previousSlot];
+    const repair = previous?.name ? { ...edit, name: previous.name } : edit;
+    updated[index] = repair;
+    onedit({ spectralRepairs: updated });
+    selection = { ...repair, index, saved: repair };
+    amount = repair.amountDb;
+    selectionNotice = previousSlot === undefined ? 'Applied ' + repairToolLabel(repair) + '.'
+      : 'Updated ' + repairToolLabel(repair) + '.';
+    if (signal !== 'repaired') onsignal('repaired');
   }
 
   function validClickBounds(bounds: RepairBounds) {
@@ -1334,6 +1477,10 @@
     if (!selection || selection.index === undefined || !active) return;
     const slot = selection.index;
     const saved = { ...active, ...patch };
+    if (conflictingRepair(saved, repairs, slot)) {
+      selectionNotice = 'This repair overlaps another active cut. Bypass the other repair before enabling it.';
+      return;
+    }
     if (!saved.name) delete saved.name;
     if (!saved.bypassed) delete saved.bypassed;
     onedit({ spectralRepairs: repairs.map((repair, index) => index === slot ? saved : repair) });
@@ -1343,7 +1490,7 @@
   type PickMeta = { name?: string; bypassed?: boolean };
 
   function feather(axis: 'featherFrames' | 'featherHz', value: number | null) {
-    if (!selection || selection.interpolate || value === null) return;
+    if (!selection || selection.tool || selection.interpolate || value === null) return;
     const regions = regionsFor(selection);
     selection = { ...selection, mask: { version: 1, featherFrames: selection.mask?.featherFrames ?? 0,
       featherHz: selection.mask?.featherHz ?? 0, [axis]: axis === 'featherFrames' ? Math.round(value * rate / 1000) : Math.round(value), regions } };
@@ -1414,8 +1561,8 @@
       : analysisChannel === 'right' ? sourceProbe.spectrogramRight : sourceProbe.spectrogram;
     return { ...sourceProbe, spectrogram, spectrogramChannel: analysisChannel };
   });
-  const minSelectableHz = $derived(selection?.mask ? 0 : 20);
-  const maxSelectableHz = $derived(selection?.mask ? Math.ceil(rate / 2) : fullFrequency.highHz);
+  const minSelectableHz = $derived(selection?.mask || selection?.tool ? 0 : 20);
+  const maxSelectableHz = $derived(selection?.mask || selection?.tool ? Math.ceil(rate / 2) : fullFrequency.highHz);
   const canInterpolate = $derived(!!selection && singleTimeRegion(selection) && !active?.interpolate && nextSlot < editLimit && validClickBounds(selection));
 
   onDestroy(() => {
@@ -1426,7 +1573,7 @@
   });
 </script>
 
-<svelte:window onblur={() => finish()} onkeydown={fieldShortcuts}/>
+<svelte:window onblur={() => { finish(); finishOverview(); }} onkeydown={fieldShortcuts}/>
 
 {#snippet displayChoice(label: string, value: string, options: Readonly<Record<string, string>>, change: (value: string) => void)}
   <label>
@@ -1440,15 +1587,19 @@
 <div class="repair-layout" {@attach attachPlayheads}
   style:--time-ruler-height={(splitLanes ? sharedRulerHeight : 25) + 'px'}>
   {#snippet overview()}
-    <div class="recording-overview" bind:clientWidth={overviewWidth} bind:clientHeight={overviewHeight}>
+    <div class="recording-overview" bind:clientWidth={overviewWidth} bind:clientHeight={overviewHeight} style:--overview-cursor={overviewCursor}>
       <canvas aria-hidden="true" {@attach paintOverview}></canvas>
       {#if visibleLoop}
         <span class="overview-loop" aria-hidden="true" style:left={String(visibleLoop.start * 100 / frames) + '%'}
           style:width={String((visibleLoop.end - visibleLoop.start) * 100 / frames) + '%'}></span>
       {/if}
-      <span class="overview-window" aria-hidden="true"
+      <span class={{ "overview-window": true, zoomed: visible.time.end - visible.time.start < frames }} aria-hidden="true"
         style:left={String(visible.time.start * 100 / frames) + '%'}
         style:width={String((visible.time.end - visible.time.start) * 100 / frames) + '%'}></span>
+      {#if selected}
+        <span class="overview-selection" aria-hidden="true" style:left={String(selected.startFrame * 100 / frames) + '%'}
+          style:width={String((selected.endFrame - selected.startFrame) * 100 / frames) + '%'}></span>
+      {/if}
       {#each cuts as frame (frame)}
         <button type="button" tabindex="-1" class="overview-cut" style:left={String(frame * 100 / frames) + '%'}
           aria-label={'Jump to cut at ' + repairTimeLabel(frame, rate, true)} onclick={() => jumpTo(frame)}></button>
@@ -1458,8 +1609,10 @@
       {/if}
       <PlotButton class="overview-hit" type="button" aria-label="Jump in recording overview"
         aria-keyshortcuts="ArrowLeft ArrowRight PageUp PageDown Home End"
-        title="Click to jump. Page Up and Page Down move between cuts and repairs. Arrow keys move by one second."
-        disabled={!viewportReady} onclick={overviewClick} onkeydown={overviewKeys}/>
+        title="Click or drag the playhead to seek. Drag the window to pan or drag its edges to zoom. Drag the selection strip to move it. Shift-drag selects time. Double-click fits the recording."
+        disabled={!viewportReady} onpointerdown={beginOverview} onpointermove={moveOverview} onpointerup={finishOverview}
+        onpointercancel={finishOverview} onlostpointercapture={finishOverview}
+        onclick={event => { if (!event.detail) jumpTo(snapshot?.frame ?? 0); }} ondblclick={fitOverview} onkeydown={overviewKeys}/>
       {#each attached as { repair, index } (index)}
         <button type="button" tabindex="-1" class={['overview-repair', { bypassed: repair.bypassed }]} style:left={String(repair.startFrame * 100 / frames) + '%'}
           aria-label={'Jump to ' + (repair.name || 'repair ' + (index + 1))} title={repair.name || editLabel(repair)}
@@ -1506,10 +1659,10 @@
         <span class="view-status" role="status">{notice}</span>
       {:else if snapshot?.repairPlayback}
         <span class="view-status" role="status">{playbackMessage[snapshot.repairPlayback]}</span>
-      {:else if selectionNotice}
-        <span class="view-status" role="status">{selectionNotice}</span>
       {:else if updatingView}
         <span class="view-status" role="status">Updating spectrogram…</span>
+      {:else if selectionNotice}
+        <span class="view-status" role="status">{selectionNotice}</span>
       {/if}
       {#each displayLanes as lane (lane)}
         <canvas aria-hidden="true" data-channel={lane} class={ { dimmed: lane !== 'combined' && highlightedChannel !== 'stereo' && highlightedChannel !== lane } }
@@ -1614,24 +1767,26 @@
           </Button>
         {/each}
         {#if currentTool === 'frequency' || currentTool === 'brush'}
-          <RepairPopup label={currentTool === 'frequency' ? 'Frequency selection scope' : 'Brush size'} disabled={!viewportReady}>
-            {#snippet icon()}<SlidersHorizontal size={15} aria-hidden="true"/>{/snippet}
-            {#if currentTool === 'frequency'}
-              <select class="repair-compact-select" aria-label="Frequency selection scope" value={scope}
-                onchange={event => { frequencyScope = event.currentTarget.value as FrequencyScope; }}>
-                <option value="view">{scopeLabels.view}</option>
-                <option value="loop" disabled={!loopRange}>{scopeLabels.loop}</option>
-                <option value="recording">{scopeLabels.recording}</option>
-              </select>
-            {:else}
-              <div class="display-dials">
-                <EqDial label="Time" value={brushMs} min={2} max={500} step={1} unit="ms" logarithmic resetValue={34}
-                  color="var(--accent-ink)" onvalue={value => brushMs = value}/>
-                <EqDial label="Frequency" value={brushHz} min={20} max={20_000} step={10} unit="Hz" logarithmic resetValue={220}
-                  color="var(--accent-ink)" onvalue={value => brushHz = value}/>
-              </div>
-            {/if}
-          </RepairPopup>
+          <div {@attach node => { node.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }}>
+            <RepairPopup label={currentTool === 'frequency' ? 'Frequency selection scope' : 'Brush size'} disabled={!viewportReady}>
+              {#snippet icon()}<SlidersHorizontal size={15} aria-hidden="true"/>{/snippet}
+              {#if currentTool === 'frequency'}
+                <select class="repair-compact-select" aria-label="Frequency selection scope" value={scope}
+                  onchange={event => { frequencyScope = event.currentTarget.value as FrequencyScope; }}>
+                  <option value="view">{scopeLabels.view}</option>
+                  <option value="loop" disabled={!loopRange}>{scopeLabels.loop}</option>
+                  <option value="recording">{scopeLabels.recording}</option>
+                </select>
+              {:else}
+                <div class="display-dials">
+                  <EqDial label="Time" value={brushMs} min={2} max={500} step={1} unit="ms" logarithmic resetValue={34}
+                    color="var(--accent-ink)" onvalue={value => brushMs = value}/>
+                  <EqDial label="Frequency" value={brushHz} min={20} max={20_000} step={10} unit="Hz" logarithmic resetValue={220}
+                    color="var(--accent-ink)" onvalue={value => brushHz = value}/>
+                </div>
+              {/if}
+            </RepairPopup>
+          </div>
         {/if}
       </div>
       <div class="draw-tools operation-tools" role="group" aria-label="Combine selection regions">
@@ -1644,7 +1799,10 @@
           <Minus size={15} aria-hidden="true"/>
         </Button>
       </div>
-      <div class="repair-effect-tools" role="group" aria-label="Repair tools">{@render modeRail()}</div>
+      <div class="repair-effect-tools">
+        <RepairTools {snapshot} selection={selection ? forListening(selection) : undefined} saved={active} slot={active ? selection?.index : undefined}
+          available={nextSlot < editLimit} {onlisten} onapply={applyTool}/>
+      </div>
     </div>
   </div>
   {@render footer(plotControls)}
@@ -1721,7 +1879,7 @@
           {#each attached as { repair, index } (index)}
             {@const label = repair.name ? repair.name + ' · ' + editLabel(repair) : editLabel(repair)}
             <MenuItem data-slot="select-item" {label} onSelect={() => chooseExisting(repair, index, true)}>
-              {label} · {repair.interpolate ? 'Click interpolation' : '−' + repair.amountDb + ' dB'}{repair.bypassed ? ' · Bypassed' : ''}
+              {repairToolLabel(repair)} · {label}{!repair.tool && !repair.interpolate ? ' · −' + repair.amountDb + ' dB' : ''}{repair.bypassed ? ' · Bypassed' : ''}
             </MenuItem>
           {/each}
         </MenuContent>
@@ -1759,7 +1917,7 @@
                 </MenuContent>
               </Menu>
             {/if}
-            {#if !selection.interpolate}
+            {#if !selection.interpolate && !selection.tool}
               <NumberInput class="repair-number" bind:value={amount} min={1} max={36} step={1}>
                 <NumberInputControl class="repair-amount" aria-label="Attenuation in dB" title="Attenuation in dB" placeholder={String(defaultAmount)}/>
                 <span aria-hidden="true">dB</span>
@@ -1790,7 +1948,7 @@
                   onkeydown={event => exactTimeKeys(event, key)}/>
               </label>
             {/each}
-            {#if !selection.interpolate}
+            {#if !selection.interpolate && !selection.tool}
               {#each ['lowHz', 'highHz'] as edge (edge)}
                 {@const key = edge as FrequencyEdge}
                 {@const name = key === 'lowHz' ? 'Low frequency' : 'High frequency'}
@@ -1828,14 +1986,14 @@
             {/if}
             {#if inputError}<p class="boundary-error" id={plotHelpID + '-error'} role="status">{inputError.message}</p>{/if}
           </div>
-          <div class="commit-controls">
+          {#if !selection.tool}<div class="commit-controls">
             <Button size="sm" disabled={!validPick || (!active && nextSlot >= editLimit) || !!inputError || (!!selection.interpolate && !validClickBounds(selection))}
               title={!validPick ? 'Select at least 20 Hz'
                 : !active && nextSlot >= editLimit ? 'All eight repair slots are used' : 'Apply selected reduction (Ctrl/⌘+Enter)'}
               aria-keyshortcuts="Control+Enter Meta+Enter" onclick={apply}>
               {active ? 'Update' : 'Reduce'}
             </Button>
-          </div>
+          </div>{/if}
         {/if}
       </RepairPopup>
     </div>
@@ -1864,7 +2022,6 @@
   @media (max-height: 420px) {
     .repair-layout { row-gap: var(--sp-1); }
     .repair-workspace, .repair-workspace.two-lanes { min-height: 0; }
-    .repair-rail .draw-tools:not(.operation-tools), .repair-rail .repair-effect-tools { grid-template-columns: repeat(3, 1fr); }
     .repair-rail :global(button) { inline-size: 24px; block-size: 24px; min-inline-size: 24px; min-block-size: 24px; }
   }
   .recording-overview, .repair-plot {
@@ -1873,10 +2030,12 @@
     overflow: hidden;
     overflow: clip;
   }
-  .recording-overview { flex: 1; min-width: 0; height: 28px; border-radius: var(--r-compact); background: var(--repair-well); }
+  .recording-overview { flex: 1; min-width: 0; height: 34px; border-radius: var(--r-compact); background: var(--repair-well); }
+  @media (max-height: 420px) { .recording-overview { height: 28px; } }
   .repair-rail {
-    grid-column: -2; grid-row: 1; align-self: start; display: grid; justify-items: center;
-    gap: var(--sp-1); margin-inline-start: var(--sp-1);
+    grid-column: -2; grid-row: 1; display: grid; align-content: start; justify-items: center;
+    min-block-size: 0; overflow-y: auto; overscroll-behavior-block: contain; scrollbar-width: thin;
+    gap: var(--sp-1); padding: 3px; margin-inline-start: var(--sp-1);
   }
   .monitor-channels { display: grid; grid-column: 1; grid-row: 1; margin-block-end: var(--time-ruler-height); }
   .monitor-channels :global(.monitor-channel) {
@@ -1897,7 +2056,7 @@
   }
   .draw-tools :global(.draw-tool:hover:enabled) { color: var(--text); background: var(--row-hover); }
   .draw-tools :global(.draw-tool[aria-pressed=true]) { color: var(--accent-ink); background: var(--sel-tint); }
-  .operation-tools { grid-template-columns: 1fr 1fr; gap: 0; }
+  .operation-tools { gap: 0; }
   .operation-tools :global(.draw-tool) { inline-size: 24px; block-size: 24px; }
   .repair-effect-tools { padding-block-start: var(--sp-1); border-block-start: 1px solid var(--border); width: 100%; }
   .db-legend {
@@ -1941,7 +2100,7 @@
     padding: 0;
     touch-action: none;
   }
-  .recording-overview :global(.overview-hit) { cursor: pointer; }
+  .recording-overview :global(.overview-hit) { cursor: var(--overview-cursor, crosshair); }
   .recording-overview :global(.overview-hit:disabled), .repair-plot :global(.repair-hit:disabled) { cursor: default; }
   .recording-overview :global(.overview-hit:focus-visible), .repair-plot :global(.repair-hit:focus-visible) {
     outline: none;
@@ -1968,11 +2127,24 @@
     background: color-mix(in srgb, var(--accent) 16%, transparent);
     border-radius: var(--r-media-edge, 2px);
   }
+  .recording-overview:hover .overview-window,
+  .overview-window.zoomed {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-ink) 72%, transparent);
+    border-inline: 2px solid var(--accent-ink);
+  }
+  .overview-selection {
+    position: absolute; inset-block-end: 0; block-size: 6px; min-inline-size: 2px;
+    background: var(--accent-ink); border-radius: 2px; pointer-events: none;
+  }
   .overview-loop { background: color-mix(in srgb, var(--accent-ink, var(--accent)) 22%, transparent); }
   .overview-cut { position: absolute; z-index: 1; inset-block: 0; width: 10px; padding: 0; transform: translateX(-50%); background: transparent; border: 0; }
   .overview-cut::before { content: ''; display: block; margin-inline: auto; width: 1px; height: 100%; background: var(--muted); opacity: .65; }
   .overview-cut:focus-visible::before { width: 2px; opacity: 1; background: var(--accent-ink); }
   .overview-playhead { left: 0; width: 2px; background: var(--accent-ink, var(--text)); }
+  .overview-playhead::before {
+    content: ''; position: absolute; inset: 0 auto auto -3px; width: 8px; height: 5px;
+    background: inherit; clip-path: polygon(0 0, 100% 0, 50% 100%);
+  }
   .overview-repair { position: absolute; bottom: 0; min-width: 14px; min-height: 14px; padding: 0; transform: translateX(-50%); color: var(--accent-ink); background: transparent; border: 0; }
   .overview-repair::before { content: ''; display: inline-block; width: 7px; height: 7px; transform: rotate(45deg); border-radius: 1px; background: currentColor; }
   .overview-repair.bypassed { opacity: .45; }

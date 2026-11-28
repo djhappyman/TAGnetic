@@ -160,6 +160,13 @@ impl Latest {
     pub const fn new() -> Self {
         Self(Mutex::new(None))
     }
+    pub fn cancel(&self) {
+        let active = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(active) = active {
+            active.cancel();
+        }
+    }
+
     fn begin(&self) -> Cancellation {
         let next = Cancellation(Arc::new(CancelFlag {
             cancelled: AtomicBool::new(false),

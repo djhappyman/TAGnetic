@@ -579,6 +579,7 @@ impl Job {
         let decoder = RepairSource::open(
             self.decode.file.try_clone().map_err(|e| e.to_string())?,
             decode_start,
+            self.decode.source_rate,
             self.decode.seek_index.as_deref(),
             treatment.settings(),
             || self.shared.cancelled(),

@@ -662,8 +662,24 @@ fn raster_region(
             crossings.sort_unstable_by(f64::total_cmp);
             for &[low, high] in crossings.as_chunks::<2>().0 {
                 let bins = bins_between(low, high, bin_hz, weights.len());
-                include_bins(&mut support, &bins);
-                weights[bins].fill(1.0);
+                if bins.is_empty() {
+                    // A lasso can enclose part of a bin without enclosing its
+                    // center. Paint that fraction without widening the shape.
+                    let half = bin_hz / 2.0;
+                    let nyquist = (weights.len() - 1) as f64 * bin_hz;
+                    let cells = bins_between(low - half, high + half, bin_hz, weights.len());
+                    include_bins(&mut support, &cells);
+                    for (index, weight) in cells.clone().zip(&mut weights[cells]) {
+                        let hz = index as f64 * bin_hz;
+                        let left = (hz - half).max(0.0);
+                        let right = (hz + half).min(nyquist);
+                        let enclosed = (high.min(right) - low.max(left)).max(0.0);
+                        *weight = (*weight + enclosed / (right - left)).min(1.0);
+                    }
+                } else {
+                    include_bins(&mut support, &bins);
+                    weights[bins].fill(1.0);
+                }
             }
             let radii = [time_feather.max(1e-6), freq_feather.max(1e-6)];
             for (a, b) in nearby {
@@ -765,6 +781,29 @@ mod tests {
         );
         assert_eq!(weights[2047], 0.0);
         assert!((weights[2048] - 8.0 / bin_hz).abs() < 1e-12);
+    }
+
+    #[test]
+    fn narrow_lasso_reaches_fft_cells_between_centers() {
+        let region = RepairMaskRegion::Lasso {
+            operation: MaskOperation::Add,
+            points: [(400, 986), (800, 986), (800, 1006), (400, 1006)]
+                .map(|(frame, hz)| RepairMaskPoint { frame, hz })
+                .into(),
+        };
+        let mask = RepairMask {
+            version: 1,
+            feather_frames: 0,
+            feather_hz: 0,
+            regions: Vec::new(),
+        };
+        let mut weights = vec![0.0; 2049];
+        let bin_hz = 96_000.0 / 4096.0;
+        let support = raster_region(&region, 600.0, bin_hz, &mask, &mut weights);
+
+        assert_eq!(support, 42..44);
+        assert!(weights[42] > 0.0 && weights[43] > 0.0);
+        assert!((weights.iter().sum::<f64>() - 20.0 / bin_hz).abs() < 1e-12);
     }
 
     #[test]

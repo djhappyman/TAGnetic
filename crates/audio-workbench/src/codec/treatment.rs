@@ -238,9 +238,13 @@ impl AudioTreatment {
         self.active_repairs().filter(|repair| repair.interpolate)
     }
 
+    pub(super) fn tool_repairs(&self) -> impl Iterator<Item = &SpectralRepair> {
+        self.active_repairs().filter(|repair| repair.tool.is_some())
+    }
+
     fn band_repairs(&self) -> impl Iterator<Item = &SpectralRepair> {
         self.active_repairs()
-            .filter(|repair| repair.mask.is_none() && !repair.interpolate)
+            .filter(|repair| repair.mask.is_none() && !repair.interpolate && repair.tool.is_none())
     }
 
     fn has_dynamics(&self) -> bool {
@@ -535,7 +539,17 @@ impl AudioTreatment {
             ));
         }
         let frequency_limit = (u64::from(source.sample_rate) * 45 / 100).min(20_000);
-        for repair in self.repairs() {
+        for (index, repair) in self.repairs().enumerate() {
+            if repair.tool.is_some()
+                && self
+                    .repairs()
+                    .take(index)
+                    .any(|previous| super::repair_tools::RepairTool::overlaps_cut(repair, previous))
+            {
+                return Err(MediaError::Range(
+                    "Adjust or bypass the overlapping repair before applying this tool",
+                ));
+            }
             if repair.channel.is_some() && source.channels != 2 {
                 return Err(MediaError::Unsupported(
                     "A channel-specific repair needs a stereo recording",
@@ -563,7 +577,13 @@ impl AudioTreatment {
                     "Click interpolation needs a selection of up to 2 ms with two source samples at each edge",
                 ));
             }
-            if let Some(mask) = &repair.mask {
+            if let Some(tool) = &repair.tool {
+                tool.validate(
+                    repair,
+                    source,
+                    verified_frames.unwrap_or(MAX_FRAMES).min(MAX_FRAMES),
+                )?;
+            } else if let Some(mask) = &repair.mask {
                 if repair.high_hz <= repair.low_hz
                     || repair.high_hz > source.sample_rate.div_ceil(2)
                 {

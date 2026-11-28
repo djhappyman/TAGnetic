@@ -111,6 +111,7 @@ export function sameSpectrogramFocus(left?: SpectrogramFocus, right?: Spectrogra
 }
 export type PreviewBand = { lowHz: number; highHz: number; channel?: Exclude<EqChannel, 'stereo'> };
 export type RepairMonitorChannel = 'stereo' | 'left' | 'right';
+export type RepairTrialOutput = 'repaired' | 'bypass' | 'changes';
 export type RepairListenState = {
   signal: 'original' | 'repaired' | 'removed';
   channel: RepairMonitorChannel;
@@ -125,7 +126,10 @@ export type RepairListenCommand =
   | { type: 'clear-selection'; frame?: number }
   | { type: 'signal'; signal: RepairListenState['signal'] }
   | { type: 'channel'; channel: RepairListenState['channel'] }
-  | { type: 'trial'; strength: NonNullable<RepairListenState['trial']>; candidate: SpectralRepair; slot?: number }
+  | { type: 'trial'; strength: NonNullable<RepairListenState['trial']>; candidate: SpectralRepair; slot?: number;
+      play?: boolean; preservePosition?: boolean; audition?: SpectralRepair; range?: FrameRange; output?: RepairTrialOutput }
+  | { type: 'trial-output'; output: RepairTrialOutput }
+  | { type: 'cancel-trial'; applied?: boolean }
   | { type: 'stop'; returnTo?: RepairLoopPreferences['returnTo'] }
   | { type: 'all' };
 type DirectToolAction = 'play' | 'hide' | 'pin' | 'level-match' | 'seek' | 'solo-band' | 'retune-solo-band' | 'audition-band'

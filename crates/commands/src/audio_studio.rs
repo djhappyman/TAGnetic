@@ -21,9 +21,9 @@ use tagrex_audio_workbench::{
     RenderSegment,
 };
 pub use tagrex_audio_workbench::{
-    AudioTreatment, EqBand, FrameRange, PreviewComparison, PreviewMonitor, SpectralRepair,
-    SpectrogramChannel, SpectrogramDetail, SpectrogramFocus, SpectrumView, TreatmentProbe,
-    TreatmentProbeOptions,
+    AudioTreatment, EqBand, FrameRange, PreviewComparison, PreviewMonitor, RepairChannel,
+    RepairLearnKind, RepairLearning, SpectralRepair, SpectrogramChannel, SpectrogramDetail,
+    SpectrogramFocus, SpectrumView, TreatmentProbe, TreatmentProbeOptions,
 };
 use tagrex_core::mask::{portable_file_name, Mask};
 use tagrex_core::model::{
@@ -1051,6 +1051,32 @@ impl Studio {
         .map_err(StudioError::new)?;
         source.open_current()?;
         Ok(levels)
+    }
+
+    pub fn learn_repair(
+        &self,
+        id: &str,
+        range: FrameRange,
+        kind: RepairLearnKind,
+        channel: Option<RepairChannel>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<RepairLearning> {
+        let source = self.source(id)?;
+        let learned = audio::learn_repair(
+            source.open_current()?,
+            source.info,
+            range,
+            source
+                .analysis
+                .as_ref()
+                .and_then(|analysis| analysis.seek_index.as_deref()),
+            kind,
+            channel,
+            cancelled,
+        )
+        .map_err(StudioError::new)?;
+        source.open_current()?;
+        Ok(learned)
     }
 
     pub fn learn_eq_threshold(

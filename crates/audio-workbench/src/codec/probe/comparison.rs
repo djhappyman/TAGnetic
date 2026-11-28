@@ -120,12 +120,15 @@ pub fn compare_preview_levels(
     let mut dry = Vec::with_capacity((span.end - span.start) as usize * channels);
     if settings.iter().any(|treatment| {
         let recipe = treatment.settings();
-        recipe.mask_repairs().next().is_some() || recipe.click_repairs().next().is_some()
+        recipe.mask_repairs().next().is_some()
+            || recipe.click_repairs().next().is_some()
+            || recipe.tool_repairs().next().is_some()
     }) {
         for (number, (variant, treatment)) in variants.iter_mut().zip(&settings).enumerate() {
             let decoder = RepairSource::open(
                 source.try_clone()?,
                 variant.start,
+                info.sample_rate,
                 index,
                 treatment.settings(),
                 &mut stop,

@@ -54,6 +54,7 @@ pub fn learn_eq_threshold(
         let mut decoder = RepairSource::open(
             source.try_clone()?,
             warmup,
+            info.sample_rate,
             index,
             prepared.settings(),
             &mut stop,

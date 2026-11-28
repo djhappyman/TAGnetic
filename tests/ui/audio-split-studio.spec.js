@@ -1260,6 +1260,38 @@ test('Repair selection arms a filtered loop and changes its boundaries on the ru
   expect(await lastTransport()).not.toHaveProperty('previewSelection');
 });
 
+test('Repair compares an updated tool with bypass and isolates its changes from other edits', async ({ page }) => {
+  await page.evaluate(() => {
+    window.studioFixture.statusProbe = ({ sequence }) => ({ sequence, frame: 120_000, playing: true });
+  });
+  await page.getByRole('button', { name: 'Split recording', exact: true }).click();
+  const studio = page.getByRole('dialog', { name: 'Split recording' });
+  await studio.getByRole('button', { name: 'Repair', exact: true }).click();
+  const send = request => page.evaluate(request => window.__TAURI__.event.emitTo('main', 'tagnetic:audio-tools-command', {
+    kind: 'repair', sourceId: 'recording', ...request,
+  }), request);
+  const listen = command => send({ action: 'repair-listen', command });
+  const lastTransport = async () => (await calls(page, 'transport')).at(-1)?.args;
+  const saved = { startFrame: 96_000, endFrame: 144_000, lowHz: 0, highHz: 24_000, amountDb: 1,
+    tool: { kind: 'de_click', sensitivity: 40 } };
+  const other = { startFrame: 25_000, endFrame: 40_000, lowHz: 200, highHz: 900, amountDb: 3 };
+  const candidate = { ...saved, tool: { kind: 'de_click', sensitivity: 65 } };
+  await send({ action: 'edit', revision: 'repair-fixture-1', patch: { spectralRepairs: [saved, other] } });
+  await listen({ type: 'trial', strength: 'full', output: 'changes', candidate, slot: 0, play: true });
+  await expect.poll(lastTransport).toMatchObject({
+    action: 'audition', frame: saved.startFrame, monitor: { kind: 'repair-difference' },
+    treatment: { spectralRepairs: [candidate] },
+  });
+  const { sequence } = await lastTransport();
+  await listen({ type: 'trial-output', output: 'bypass' });
+  await expect.poll(lastTransport).toMatchObject({ action: 'retune', sequence, treatment: { spectralRepairs: [null, other] } });
+  expect(await lastTransport()).not.toHaveProperty('monitor');
+  await listen({ type: 'trial-output', output: 'repaired' });
+  await expect.poll(lastTransport).toMatchObject({ action: 'retune', sequence, treatment: { spectralRepairs: [candidate, other] } });
+  await listen({ type: 'cancel-trial' });
+  await expect.poll(lastTransport).toMatchObject({ action: 'pause' });
+});
+
 test('Repair streams native output peaks at the live meter cadence and solos without retuning audio', async ({ page }) => {
   await page.evaluate(() => {
     const fixture = window.studioFixture;

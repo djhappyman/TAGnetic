@@ -37,7 +37,7 @@ impl Biquad {
         true
     }
 
-    pub(super) fn high_pass(rate: f64, frequency: u16) -> Self {
+    pub(in crate::codec) fn high_pass(rate: f64, frequency: u16) -> Self {
         let (sin, cos) = angle(rate, frequency);
         Self::pass(cos, sin * FRAC_1_SQRT_2, true)
     }
@@ -176,7 +176,7 @@ impl Biquad {
             .log10()
     }
 
-    pub(super) fn filter(&mut self, input: f64) -> f64 {
+    pub(in crate::codec) fn filter(&mut self, input: f64) -> f64 {
         let output = self.b[0] * input + self.delay[0];
         self.delay[0] = self.b[1] * input - self.a[0] * output + self.delay[1];
         self.delay[1] = self.b[2] * input - self.a[1] * output;

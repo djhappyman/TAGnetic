@@ -1,6 +1,7 @@
 //! Temporal band attenuation with four minimum-phase second-order sections.
 
 use super::{deserialize_slots, Biquad, RepairMask};
+use crate::RepairTool;
 use rustfft::num_complex::Complex64;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::f64::consts::PI;
@@ -35,6 +36,8 @@ pub struct SpectralRepair {
     pub interpolate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Arc<RepairMask>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<Arc<RepairTool>>,
 }
 
 type RepairSlots = [Option<SpectralRepair>; MAX_SPECTRAL_REPAIRS];

@@ -26,6 +26,7 @@ test.beforeEach(async ({ page }) => {
     const calls = [];
     const handlers = new Map();
     const history = [];
+    const redo = [];
     let pendingProbe;
     let levelSweep = false;
     const overview = Array.from({ length: 256 }, (_, i) => Math.sin(i * .21) ** 2 * (i % 2 ? .8 : -.8));
@@ -99,6 +100,16 @@ test.beforeEach(async ({ page }) => {
     };
     window.repairFixture = fixture;
     window.__TAURI__ = {
+      core: {
+        async invoke(command, args) {
+          calls.push({ action: command, ...args });
+          if (command === 'audio_split_repair_learn') {
+            if (fixture.holdLearning) await new Promise(resolve => { fixture.finishLearning = resolve; });
+            return args.kind === 'hum' ? { kind: 'hum', frequencyHz: 60 }
+              : { kind: 'noise', profile: { sampleRate: rate, channels: 2, levels: Array.from({ length: 2 }, () => Array(1025).fill(-820)) } };
+          }
+        },
+      },
       event: {
         async listen(name, handler) { handlers.set(name, handler); return () => handlers.delete(name); },
         async emitTo(target, _name, payload) {
@@ -149,7 +160,10 @@ test.beforeEach(async ({ page }) => {
               } else if (command.type === 'channel') {
                 snapshot = { ...snapshot, repairListen: { ...before, channel: command.channel } };
               } else if (command.type === 'trial') {
-                snapshot = { ...snapshot, repairListen: { ...before, signal: 'repaired', trial: command.strength }, monitor: undefined };
+                snapshot = { ...snapshot, repairListen: { ...before, signal: 'repaired', trial: command.strength }, monitor: undefined,
+                  playing: command.play === true || snapshot.playing };
+              } else if (command.type === 'cancel-trial') {
+                snapshot = { ...snapshot, repairListen: { ...before, trial: undefined } };
               } else if (command.type === 'stop') {
                 snapshot = { ...snapshot, playing: false, selectionPlaying: false };
               }
@@ -165,11 +179,21 @@ test.beforeEach(async ({ page }) => {
               break;
             case 'edit':
               history.push(snapshot.settings);
-              snapshot = { ...snapshot, settings: { ...snapshot.settings, ...payload.patch }, revision: payload.revision };
+              redo.length = 0;
+              snapshot = { ...snapshot, settings: { ...snapshot.settings, ...payload.patch }, revision: payload.revision,
+                undoLabel: 'Undo repair', redoLabel: undefined };
               send('state', snapshot);
               break;
             case 'undo':
-              snapshot = { ...snapshot, settings: history.pop() ?? settings, revision: payload.revision };
+              if (history.length) redo.push(snapshot.settings);
+              snapshot = { ...snapshot, settings: history.pop() ?? settings, revision: payload.revision,
+                undoLabel: history.length ? 'Undo repair' : undefined, redoLabel: redo.length ? 'Redo repair' : undefined };
+              send('state', snapshot);
+              break;
+            case 'redo':
+              if (redo.length) history.push(snapshot.settings);
+              snapshot = { ...snapshot, settings: redo.pop() ?? snapshot.settings, revision: payload.revision,
+                undoLabel: history.length ? 'Undo repair' : undefined, redoLabel: redo.length ? 'Redo repair' : undefined };
               send('state', snapshot);
               break;
           }
@@ -725,6 +749,18 @@ test('opens two channel strips with one ruler and groups playback and graph cont
   await expect.poll(measureFrame).toMatchObject(fitted);
   await expect(footer.getByRole('meter', { name: 'Right playback level' })).toBeInViewport({ ratio: 1 });
   expect((await measureFrame()).surface).not.toBe(dark.surface);
+
+  const rail = page.locator('.repair-rail');
+  expect(await rail.getByRole('button').evaluateAll(buttons => {
+    const centres = buttons.map(button => {
+      const { x, width } = button.getBoundingClientRect();
+      return x + width / 2;
+    });
+    return Math.max(...centres) - Math.min(...centres);
+  })).toBeLessThanOrEqual(1);
+  await openPopup(page, 'Fade Edges');
+  await expect(page.getByRole('dialog', { name: 'Fade Edges', exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(footer.getByRole('meter', { name: 'Right playback level' })).toBeInViewport({ ratio: 1 });
 });
 
 test('uses the same theme shades for signal levels in the spectrogram and legend', async ({ page }) => {
@@ -830,11 +866,11 @@ test('persists spectrogram display choices and requests the correct channel and 
   expect(mode.x).toBeGreaterThanOrEqual(graph.x + graph.width);
   expect(controls.y).toBeGreaterThanOrEqual(graph.y + graph.height);
   expect(await page.getByRole('button', { name: 'Rectangle' }).innerText()).toBe('');
-  const hum = await openPopup(page, 'Mains hum');
-  await expect(page.getByRole('combobox', { name: 'Mains frequency' })).toBeVisible();
-  const menu = await page.getByRole('dialog', { name: 'Mains hum' }).boundingBox();
+  const hum = await openPopup(page, 'De-hum');
+  await expect(page.getByRole('button', { name: 'Learn…' })).toBeVisible();
+  const menu = await page.getByRole('dialog', { name: 'De-hum' }).boundingBox();
   expect(menu.x + menu.width).toBeLessThanOrEqual((await hum.boundingBox()).x);
-  await closePopup(page, 'Mains hum');
+  await closePopup(page, 'De-hum');
   const bandEnergy = () => page.locator('.repair-plot canvas').evaluate(canvas => {
     // Sample inside the 2500 Hz band, away from plot axes and menus.
     const data = canvas.getContext('2d').getImageData(
@@ -1154,6 +1190,50 @@ test('playhead feedback continues between snapshots and holds while audio is buf
 });
 
 
+test('the overview pans and resizes the viewport, scrubs, and moves a time selection', async ({ page }) => {
+  await zoomToPlayhead(page);
+  const overview = page.getByRole('button', { name: 'Jump in recording overview' });
+  const view = page.locator('.overview-window');
+  const rail = await overview.boundingBox();
+  const y = rail.y + rail.height / 2;
+  const seeks = () => page.evaluate(() => window.repairFixture.calls.filter(call => call.action === 'seek').length);
+  const drag = async (from, to, atY = y) => {
+    await page.mouse.move(from, atY);
+    await page.mouse.down();
+    await page.mouse.move(to, atY, { steps: 6 });
+    await page.mouse.up();
+  };
+  const before = await view.boundingBox();
+  const seekCount = await seeks();
+  const grip = before.x + before.width * .3;
+  await drag(grip, grip + rail.width * .16);
+  await expect.poll(async () => (await view.boundingBox()).x).toBeGreaterThan(before.x + rail.width * .14);
+  const panned = await view.boundingBox();
+  await drag(panned.x + panned.width - 2, panned.x + panned.width + rail.width * .05);
+  await expect.poll(async () => (await view.boundingBox()).width).toBeGreaterThan(panned.width + rail.width * .04);
+  expect(await seeks()).toBe(seekCount);
+
+  await drag(rail.x + rail.width * .78, rail.x + rail.width * .84);
+  await expect.poll(seeks).toBe(seekCount + 1);
+  await expect.poll(() => page.evaluate(() => window.repairFixture.snapshot.frame / window.repairFixture.snapshot.frames))
+    .toBeCloseTo(.84, 2);
+
+  await page.keyboard.down('Shift');
+  await drag(rail.x + rail.width * .52, rail.x + rail.width * .62);
+  await page.keyboard.up('Shift');
+  const pick = () => page.evaluate(() => window.repairFixture.calls.findLast(call => call.command?.type === 'set-selection')?.command);
+  await expect.poll(pick).toMatchObject({ adjust: false, selection: { lowHz: 0, highHz: 24000 } });
+  const original = (await pick()).selection;
+  const selection = await page.locator('.overview-selection').boundingBox();
+  await drag(selection.x + selection.width * .5, selection.x + selection.width * .5 + rail.width * .06, rail.y + rail.height - 3);
+  await expect.poll(pick).toMatchObject({ adjust: true });
+  const moved = (await pick()).selection;
+  expect(moved.startFrame).toBeGreaterThan(original.startFrame);
+  expect(moved.endFrame - moved.startFrame).toBe(original.endFrame - original.startFrame);
+  await overview.dblclick({ position: { x: rail.width * .91, y: rail.height / 2 } });
+  await expect.poll(() => view.evaluate(el => parseFloat(el.style.width))).toBe(100);
+});
+
 test('many cut landmarks share one keyboard entry in the overview', async ({ page }) => {
   await page.evaluate(() => window.repairFixture.setCuts(Array.from({ length: 48 }, (_, index) => (index + 1) * 48_000)));
   const overview = page.getByRole('button', { name: 'Jump in recording overview' });
@@ -1162,4 +1242,104 @@ test('many cut landmarks share one keyboard entry in the overview', async ({ pag
   await expect.poll(() => page.evaluate(() => window.repairFixture.snapshot.frame)).toBe(528_000);
   await overview.press('PageUp');
   await expect.poll(() => page.evaluate(() => window.repairFixture.snapshot.frame)).toBe(480_000);
+});
+
+test('previews a scoped module without staging it, then applies one undoable edit', async ({ page }) => {
+  await expect(page.getByRole('group', { name: 'Repair modules' }).getByRole('button')).toHaveCount(10);
+  await zoomToPlayhead(page);
+  await drawSelection(page);
+  await openPopup(page, 'De-click');
+  const module = page.getByRole('dialog', { name: 'De-click' });
+  expect((await module.locator('.dial-face').boundingBox()).width).toBeGreaterThanOrEqual(30);
+  await expect(module.getByRole('button', { name: 'Preview', exact: true })).toBeDisabled();
+  await module.getByRole('switch', { name: 'Include all frequencies' }).click();
+  await module.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.calls.findLast(call => call.command?.type === 'trial')?.command))
+    .toMatchObject({ play: true, candidate: { tool: { kind: 'de_click', sensitivity: 40 }, lowHz: 0, highHz: 24000 },
+      audition: { lowHz: 0, highHz: 24000 } });
+  const sensitivity = module.getByRole('button', { name: 'Sensitivity, 40 %' });
+  await sensitivity.press('Enter');
+  await module.getByRole('textbox', { name: 'Sensitivity in %' }).fill('57');
+  await module.getByRole('textbox', { name: 'Sensitivity in %' }).press('Enter');
+  await expect.poll(() => page.evaluate(() => window.repairFixture.calls.findLast(call => call.command?.type === 'trial')?.command))
+    .toMatchObject({ preservePosition: true, candidate: { tool: { kind: 'de_click', sensitivity: 57 } } });
+  expect(await page.evaluate(() => window.repairFixture.snapshot.settings.spectralRepairs)).toBeNull();
+  await module.getByRole('button', { name: 'Changes only' }).click();
+  await expect(module.getByText('Playing changes only', { exact: false })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.calls.findLast(call => call.command?.type === 'trial-output')?.command.output)).toBe('changes');
+  await module.getByRole('button', { name: 'Bypass' }).click();
+  await expect(module.getByText('Playing with this tool bypassed')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.calls.findLast(call => call.command?.type === 'trial-output')?.command.output)).toBe('bypass');
+  await module.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.snapshot.settings.spectralRepairs))
+    .toMatchObject([{ tool: { kind: 'de_click', sensitivity: 57 } }]);
+  expect(await page.evaluate(() => window.repairFixture.calls.filter(call => call.action === 'edit').length)).toBe(1);
+  const history = page.getByRole('group', { name: 'Repair history' });
+  await history.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.snapshot.settings.spectralRepairs)).toBeNull();
+  await history.getByRole('button', { name: 'Redo', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.snapshot.settings.spectralRepairs?.[0]?.tool?.kind)).toBe('de_click');
+});
+
+test('keeps the playhead target fixed while previewing and lets a long selection supply a Learn sample', async ({ page }) => {
+  await openPopup(page, 'De-click');
+  const module = page.getByRole('dialog', { name: 'De-click' });
+  await expect(module.getByRole('combobox', { name: 'Target' })).toHaveValue('playhead');
+  await module.getByRole('button', { name: 'Changes only' }).click();
+  await module.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.calls.findLast(call => call.command?.type === 'trial')?.command))
+    .toMatchObject({ output: 'changes', candidate: { startFrame: 480000, endFrame: 2880000 } });
+  await page.evaluate(() => window.repairFixture.updateClock({frame: 600000}));
+  await expect(module.locator('.scope')).toHaveText('0:10.000 – 1:00.000');
+  await module.getByRole('combobox', { name: 'Target' }).selectOption('recording');
+  await expect(module.locator('.scope')).toHaveText('0:00.000 – 1:00.000');
+  await module.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.calls.findLast(call => call.command?.type === 'trial')?.command))
+    .toMatchObject({ candidate: { startFrame: 0, endFrame: 2880000 } });
+  await closePopup(page, 'De-click');
+
+  await page.getByRole('button', { name: 'Time', exact: true }).click();
+  await drawSelection(page);
+  await openPopup(page, 'De-hum');
+  await page.getByRole('button', { name: 'Learn…' }).click();
+  const learn = page.getByRole('dialog', { name: 'Learn mains hum' });
+  await expect(learn.getByText('Learning uses the beginning of this selection.')).toBeVisible();
+  await page.evaluate(() => { window.repairFixture.holdLearning = true; });
+  await learn.getByRole('button', { name: 'Learn sample' }).click();
+  await expect(learn.getByRole('progressbar', { name: 'Analysing source audio' })).toBeVisible();
+  const request = await page.evaluate(() => window.repairFixture.calls.findLast(call => call.action === 'audio_split_repair_learn'));
+  expect(request.range.end - request.range.start).toBe(96000);
+  await page.evaluate(() => window.repairFixture.finishLearning());
+  await expect(learn.getByText('Steady hum detected')).toBeVisible();
+  await learn.getByRole('button', { name: 'Use frequency' }).click();
+  await expect(page.getByRole('dialog', { name: 'De-hum' }).getByText('Learned 60 Hz')).toBeVisible();
+});
+
+test('learns a noise-only time range and reopens the noise module without applying', async ({ page }) => {
+  await zoomToPlayhead(page);
+  await page.getByRole('button', { name: 'Time', exact: true }).click();
+  const plot = await page.getByRole('button', { name: 'Select time and frequency' }).boundingBox();
+  await page.mouse.move(plot.x + plot.width * .25, plot.y + plot.height * .45);
+  await page.mouse.down();
+  await page.mouse.move(plot.x + plot.width * .62, plot.y + plot.height * .45, { steps: 8 });
+  await page.mouse.up();
+  await openPopup(page, 'Spectral De-noise');
+  await page.getByRole('button', { name: 'Learn…' }).click();
+  const learn = page.getByRole('dialog', { name: 'Learn noise profile' });
+  await learn.getByRole('button', { name: 'Learn sample' }).click();
+  await expect(learn.getByRole('img', { name: 'Learned noise level by frequency' })).toBeVisible();
+  await learn.getByRole('combobox', { name: 'Profile shape' }).selectOption('hiss');
+  await expect(learn.locator('polyline.original')).toHaveCount(2);
+  const high = learn.getByRole('slider', { name: 'High · 8 kHz' });
+  await expect(high).toHaveValue('6');
+  await high.press('End');
+  await expect(high).toHaveValue('12');
+  await learn.getByRole('button', { name: 'Use profile' }).click();
+  await expect(page.getByRole('dialog', { name: 'Spectral De-noise' }).getByText('Noise profile ready')).toBeVisible();
+  expect(await page.evaluate(() => window.repairFixture.snapshot.settings.spectralRepairs)).toBeNull();
+  await page.getByRole('dialog', { name: 'Spectral De-noise' }).getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.repairFixture.snapshot.settings.spectralRepairs?.[0]?.tool?.profile.levels[0].at(-1))).toBe(-700);
+  await openPopup(page, 'Spectral De-noise');
+  await page.getByRole('button', { name: 'Edit profile' }).click();
+  await expect(page.getByRole('dialog', { name: 'Edit noise profile' }).getByRole('slider', { name: 'High · 8 kHz' })).toHaveValue('0');
 });
