@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Recording overview.** Click or drag the playhead to seek, drag the visible
   range to pan, and resize its edges to zoom. Create or move a time selection
   from the overview. Undo and Redo are visible beside the waveform.
+- **Live compressor.** Adjust threshold, ratio, timing, knee, and gain directly
+  over the scrolling history. See gain reduction and stereo output while you
+  listen. The graph scrolls smoothly between readings and fades on bypass.
+- **Equaliser display.** Show a musical note ruler, snap frequencies to notes,
+  and adjust the spectrum analyser's display range, tilt, and smoothing.
+- **Close confirmation.** Confirm before closing Tagnetic from the main window.
 
 ## [1.5.1] - 2026-11-27
 
