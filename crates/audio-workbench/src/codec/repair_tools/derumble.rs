@@ -158,11 +158,10 @@ mod tests {
             &edit,
             35,
         );
-        for (frame, (wet, dry)) in repaired
-            .chunks_exact(2)
-            .zip(source.chunks_exact(2))
-            .enumerate()
-        {
+        let (wet_frames, wet_remainder) = repaired.as_chunks::<2>();
+        let (dry_frames, dry_remainder) = source.as_chunks::<2>();
+        assert!(wet_remainder.is_empty() && dry_remainder.is_empty());
+        for (frame, (wet, dry)) in wet_frames.iter().zip(dry_frames).enumerate() {
             assert_eq!(wet[1], dry[1], "right channel at frame {frame}");
             if frame as u64 <= edit.start_frame || frame as u64 >= edit.end_frame - 1 {
                 assert_eq!(wet[0], dry[0], "left channel at frame {frame}");

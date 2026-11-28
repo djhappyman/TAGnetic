@@ -220,11 +220,11 @@ impl Denoiser {
         let first_window = i128::from(start / HOP as u64 * HOP as u64) - (SIZE - HOP) as i128;
         self.delta.resize((end - start) as usize, 0.0);
 
-        for channel in 0..input.channels {
+        for (channel, levels) in profile.levels.iter().enumerate() {
             if !selected(edit, channel) {
                 continue;
             }
-            for (noise, level) in self.noise.iter_mut().zip(&profile.levels[channel]) {
+            for (noise, level) in self.noise.iter_mut().zip(levels) {
                 *noise = if *level == QUIETEST_LEVEL {
                     0.0
                 } else {
