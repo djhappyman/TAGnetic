@@ -1,23 +1,20 @@
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte';
-  import { AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, Ellipsis, Equal, FastForward, Headphones, Pause, Pin, Play, Power, Repeat2, Rewind, Scale, SkipBack, X, Zap } from '@lucide/svelte';
+  import { AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, Ellipsis, FastForward, Pause, Pin, Play, Power, Repeat2, Redo2, Rewind, Scale, SkipBack, Undo2, X } from '@lucide/svelte';
   import { createMenuController, Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuShortcut, MenuSub, MenuSubContent, MenuSubTrigger, MenuTrigger } from '@ui-sdk/svelte/menu';
-  import { createSelectController, Select, SelectContent, SelectItem, SelectTrigger } from '@ui-sdk/svelte/select';
   import { Input } from '@ui-sdk/svelte/input';
   import * as Dialog from '$lib/components/ui/dialog/index.js';
   import AudioSplitDynamicsPanel from './AudioSplitDynamicsPanel.svelte';
   import AudioSplitEqPanel from './AudioSplitEqPanel.svelte';
-  import EqDial from './AudioSplitEqDial.svelte';
   import AudioSplitRepairListen from './AudioSplitRepairListen.svelte';
   import AudioSplitRepairPlot from './AudioSplitRepairPlot.svelte';
   import AudioSplitRepairMeters from './AudioSplitRepairMeters.svelte';
-  import RepairPopup from './AudioSplitRepairPopup.svelte';
   import AudioSplitToolModes, { isToolMode } from './AudioSplitToolModes.svelte';
   import Button from './AudioSplitButton.svelte';
   import { findEqNode, legacyEqBands, visibleEqNodes } from '../js/audio-eq';
   import { dynamicsMode, dynamicsPresets } from '../js/audio-dynamics';
   import { frameAtTime, timeLabel, type FrameRange } from '../js/audio-split';
-  import { noTreatment, readTreatment, sameTreatment, treatmentNumbers, type AudioTreatment, type SpectralRepair, type TreatmentNumber } from '../js/audio-treatment';
+  import { noTreatment, readTreatment, sameTreatment, treatmentNumbers, type AudioTreatment, type SpectralRepair } from '../js/audio-treatment';
   import type { AnalyzerView, TreatmentPlotMode, TreatmentProbe } from '../js/audio-treatment-plot';
   import { readEqPresets, saveEqPresets, treatmentForRecording, type SavedEqPreset } from '../js/audio-treatment-recipes';
   import { toolPatch, type PreviewBand, type RepairListenCommand, type RepairMeterUpdate, type SpectrogramViewOptions, type ToolAction, type ToolSnapshot } from '../js/audio-tools-window';
@@ -37,7 +34,6 @@
     onviewport: (range: FrameRange | null, options?: SpectrogramViewOptions) => void;
   } = $props();
 
-  type Option = { value: string; label: string };
   type Preset = { label: string; patch: Partial<AudioTreatment> };
   type CompareSlot = 'A' | 'B';
   const title = { eq: 'Equaliser', dynamics: 'Dynamics', repair: 'Repair' };
@@ -45,13 +41,6 @@
   const presetMenu = createMenuController();
   const signalMenu = createMenuController();
   const signalLabels = { original: 'Original', repaired: 'Repaired', removed: 'Removed' } as const;
-  const humControl = createSelectController<string>();
-  const monoControl = createSelectController<string>();
-  const polarityControl = createSelectController<string>();
-  const humOptions = [{ value: 'off', label: 'Off' }, { value: 'hz50', label: '50 Hz' }, { value: 'hz60', label: '60 Hz' }];
-  const monoOptions = [{ value: 'off', label: 'Keep stereo' }, { value: 'mix', label: 'Mix to mono' },
-    { value: 'left', label: 'Use left only' }, { value: 'right', label: 'Use right only' }];
-  const polarityOptions = [{ value: 'off', label: 'Off' }, { value: 'left', label: 'Invert left' }, { value: 'right', label: 'Invert right' }];
   const eqPresets: readonly Preset[] = [
     { label: 'Flat', patch: {} },
     { label: 'Reduce rumble', patch: { rumble: true, rumbleHz: 35 } },
@@ -291,10 +280,7 @@
     }
   }
 
-  function toggleDc() {
-    if (settings.dcHz) restoreDc = settings.dcHz;
-    onedit({ dcHz: settings.dcHz ? 0 : restoreDc || treatmentNumbers.dcHz.initial });
-  }
+
 
   function seek(frame: number) {
     if (!snapshot?.frames) return;
@@ -330,55 +316,11 @@
   }
 </script>
 
-{#snippet choice(label: string, value: string, options: readonly Option[], controller: ReturnType<typeof createSelectController<string>>, change: (value: string) => void)}
-  <Select {controller} {value} disabled={!snapshot} onValueChange={value => { if (value !== null) change(value); }}>
-    <SelectTrigger class="tool-select" aria-label={label}>{options.find(option => option.value === value)?.label ?? label}<ChevronDown size={13} aria-hidden="true"/></SelectTrigger>
-    <SelectContent class="app-select-menu audio-tool-popup" align="start" sideOffset={4}>
-      {#each options as option (option.value)}<SelectItem value={option.value} label={option.label} data-slot="select-item">{option.label}</SelectItem>{/each}
-    </SelectContent>
-  </Select>
-{/snippet}
 
-{#snippet dial(key: TreatmentNumber, label: string)}
-  {@const spec = treatmentNumbers[key]}
-  <EqDial {label} value={settings[key] || (key === 'dcHz' ? restoreDc || spec.initial : 0)}
-    min={spec.min} max={spec.max} step={spec.step ?? 1} unit={spec.unit} color="var(--accent-ink)"
-    resetValue={spec.initial} onvalue={(value, gesture) => onedit({ [key]: value }, gesture)}/>
-{/snippet}
+
+
 
 <svelte:window onkeydown={windowKeys} onpointerdowncapture={rememberPointerButton}/>
-{#snippet modeRail()}
-  <RepairPopup label="Mains hum" disabled={!snapshot} active={settings.hum !== 'off'}>
-    {#snippet icon()}<Zap size={16} aria-hidden="true"/>{/snippet}
-    <div class="repair-options">
-      {@render choice('Mains frequency', settings.hum, humOptions, humControl, value => onedit({ hum: value as AudioTreatment['hum'] }))}
-      {@render dial('humHarmonics', 'Harmonics')}
-    </div>
-  </RepairPopup>
-  <RepairPopup label="DC offset" disabled={!snapshot} active={!!settings.dcHz}>
-    {#snippet icon()}<Equal size={16} aria-hidden="true"/>{/snippet}
-    <div class="repair-options">
-      <Button role="switch" size="sm" variant="ghost" class="repair-switch" aria-checked={!!settings.dcHz}
-        onclick={toggleDc}>Remove DC offset</Button>
-      {@render dial('dcHz', 'Cutoff')}
-    </div>
-  </RepairPopup>
-  <RepairPopup label="Stereo" disabled={!snapshot?.stereo}
-    active={!!(settings.balance || settings.stereoWidth || settings.swapChannels || settings.mono !== 'off' || settings.polarity !== 'off')}>
-    {#snippet icon()}<Headphones size={16} aria-hidden="true"/>{/snippet}
-    <div class="repair-options stereo-options">
-      {@render choice('Mono conversion', settings.mono, monoOptions, monoControl, value => onedit({ mono: value as AudioTreatment['mono'] }))}
-      {@render choice('Channel polarity', settings.polarity, polarityOptions, polarityControl, value => onedit({ polarity: value as AudioTreatment['polarity'] }))}
-      <Button role="switch" size="sm" variant="ghost" class="repair-switch" aria-checked={settings.swapChannels}
-        onclick={() => onedit({ swapChannels: !settings.swapChannels })}>Swap L/R</Button>
-    </div>
-    <div class="repair-dials">
-      {@render dial('balance', 'Balance')}
-      {@render dial('stereoWidth', 'Width change')}
-    </div>
-  </RepairPopup>
-{/snippet}
-
 {#snippet transportControls()}
     <div class="transport" role="group" aria-label="Preview controls">
       <Button variant="ghost" size="icon-sm" disabled={!snapshot} aria-label={snapshot?.playing ? 'Pause' : 'Play'} aria-keyshortcuts="Space"
@@ -538,6 +480,12 @@
     {#snippet repairHeader(overview: Snippet)}
       <header class="tool-header tool-chrome overview-bar">
         {@render overview()}
+        <div class="repair-history" role="group" aria-label="Repair history">
+          <Button variant="ghost" size="icon-sm" aria-label="Undo" title={snapshot?.undoLabel ?? 'Undo'}
+            disabled={!snapshot?.undoLabel} onclick={() => onaction('undo')}><Undo2 size={15} aria-hidden="true"/></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="Redo" title={snapshot?.redoLabel ?? 'Redo'}
+            disabled={!snapshot?.redoLabel} onclick={() => onaction('redo')}><Redo2 size={15} aria-hidden="true"/></Button>
+        </div>
         {@render windowControls()}
       </header>
     {/snippet}
@@ -553,7 +501,7 @@
       <AudioSplitRepairListen {snapshot} {selection} {candidate} {repairSlot} {onlisten}/>
     {/snippet}
     {#key snapshot?.sourceId}
-      <AudioSplitRepairPlot {snapshot} {probe} {notice} {onviewport} {onedit} {onaction} {onlisten} {modeRail} {listen} header={repairHeader} footer={repairFooter}
+      <AudioSplitRepairPlot {snapshot} {probe} {notice} {onviewport} {onedit} {onaction} {onlisten} {listen} header={repairHeader} footer={repairFooter}
         signal={repairSignal} onsignal={signal => onlisten({ type: 'signal', signal })}/>
     {/key}
   {/if}
@@ -647,6 +595,7 @@
   .tool-header { grid-column:1 / -1; justify-content:space-between; min-width:0; }
   .tool-header.overview-bar { min-height:32px; }
   .overview-bar .preset-controls { flex:none; }
+  .repair-history { display:flex; align-items:center; flex:none; }
   .repair-transport {
     display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-1) var(--sp-2); min-width:0;
     min-height:36px; padding-inline:var(--sp-1);
@@ -701,16 +650,6 @@
   .eq .preset-controls :global(.compact-presets) { color:var(--text); font-weight:var(--fw-medium,500); }
   :global(.tool-window .tool-menu:hover) { color:var(--text); }
   :global(.tool-window .tool-menu:focus-visible) { outline:2px solid var(--accent); }
-  .repair-options,.repair-dials { display:flex; align-items:center; gap:var(--sp-3); }
-  .stereo-options { flex-wrap:wrap; gap:var(--sp-1); }
-  .repair-dials { justify-content:center; }
-  .repair-options :global(.tool-select) {
-    display:inline-flex; align-items:center; justify-content:space-between; gap:var(--sp-2); min-height:28px;
-    padding-inline:var(--sp-2); border-radius:var(--input-radius); border:0;
-    background:var(--row-hover); color:var(--text); font-size:var(--text-xs);
-  }
-  .repair-options :global(.tool-select:focus-visible) { outline:2px solid var(--accent); outline-offset:1px; }
-  .repair-options :global(.repair-switch[aria-checked=true]) { background:var(--sel-tint); color:var(--accent-ink); }
   .shortcut-help { position:absolute; z-index:10; inset-block-start:49px; inset-inline-end:var(--sp-3,12px); width:min(310px,calc(100% - 24px)); background:var(--panel); padding:var(--sp-3,12px); border-radius:var(--r-inset,14px); box-shadow:0 8px 24px rgb(0 0 0 / 24%); }
   .shortcut-help div { display:flex; align-items:center; justify-content:space-between; gap:8px; }
   .shortcut-help h2 { margin:0; font-size:.875rem; font-weight:600; }

@@ -499,9 +499,10 @@ fn probe_window(
     } else {
         prepared.settings()
     };
-    let mut decoder = super::RepairSource::open_with(cursor, mask_settings, |start| {
-        input.open(start, overview_column, &mut stop_decoding)
-    })?;
+    let mut decoder =
+        super::RepairSource::open_with(cursor, info.sample_rate, mask_settings, |start| {
+            input.open(start, overview_column, &mut stop_decoding)
+        })?;
     if decoder.source_info().sample_rate != info.sample_rate
         || decoder.source_info().channels != info.channels
     {

@@ -1,3 +1,4 @@
+import { readRepairTool, sameRepairTool, type RepairTool } from './audio-repair-tools.ts';
 import { eqFrequencyLimit, eqGainLimit, eqGainStep, eqSpectralShape, roundEqDb } from './audio-eq-range.js';
 
 export type RepairMaskPoint = { frame: number; hz: number };
@@ -23,6 +24,7 @@ export type SpectralRepair = {
   bypassed?: boolean;
   interpolate?: boolean;
   mask?: RepairMask;
+  tool?: RepairTool;
 };
 export const maxSpectralRepairs = 8;
 
@@ -190,16 +192,19 @@ function readRepairs(value: AudioTreatment['spectralRepairs']) {
   const repairs = value.slice(0, maxSpectralRepairs).map(edit => {
     if (!edit) return null;
     const { startFrame, endFrame, lowHz, highHz, amountDb, channel, name, bypassed } = edit;
+    const tool = readRepairTool(edit.tool);
+    if (edit.tool != null && !tool) return null;
+    const scoped = Boolean(edit.mask || tool);
     if (!repairInteger(startFrame, 0) || !repairInteger(endFrame, startFrame + 1) || !repairInteger(amountDb, 1, 36)
-      || !repairInteger(lowHz, edit.mask ? 0 : 20) || !repairInteger(highHz, lowHz + (edit.mask ? 1 : 20), edit.mask ? 384_000 : 20_000)) return null;
+      || !repairInteger(lowHz, scoped ? 0 : 20) || !repairInteger(highHz, lowHz + (scoped ? 1 : 20), scoped ? 384_000 : 20_000)) return null;
     const mask = edit.mask && readRepairMask(edit.mask, edit);
     const interpolate = edit.interpolate === true;
-    if ((edit.mask != null && !mask) || (interpolate && mask)) return null;
+    if ((edit.mask != null && !mask) || (interpolate && mask) || (tool && (interpolate || mask))) return null;
     const label = typeof name === 'string' ? Array.from(name.trim()).slice(0, 80).join('') : '';
     return { startFrame, endFrame, lowHz, highHz, amountDb,
       ...(channel === 'left' || channel === 'right' ? { channel } : {}),
       ...(label ? { name: label } : {}), ...(bypassed === true ? { bypassed: true } : {}),
-      ...(interpolate ? { interpolate: true } : {}), ...(mask ? { mask } : {}) };
+      ...(interpolate ? { interpolate: true } : {}), ...(mask ? { mask } : {}), ...(tool ? { tool } : {}) };
   });
   while (repairs.length && !repairs.at(-1)) repairs.pop();
   return repairs.length ? repairs : null;
@@ -284,6 +289,7 @@ export function sameTreatment(left: AudioTreatment, right: AudioTreatment): bool
 export function sameSavedRepair(left: SpectralRepair | null, right: SpectralRepair | null): boolean {
   return left === right || (!!left && !!right && sameRepairBounds(left, right) && left.amountDb === right.amountDb
     && left.name === right.name && !!left.bypassed === !!right.bypassed && !!left.interpolate === !!right.interpolate
+    && sameRepairTool(left.tool, right.tool)
     && (left.mask === right.mask || JSON.stringify(left.mask) === JSON.stringify(right.mask)));
 }
 

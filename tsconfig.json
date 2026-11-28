@@ -8,6 +8,7 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "baseUrl": ".",
     "paths": { "$lib": ["./app/ui/lib"], "$lib/*": ["./app/ui/lib/*"] }
   },

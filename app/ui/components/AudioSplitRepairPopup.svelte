@@ -2,7 +2,7 @@
   import type { Snippet } from 'svelte';
   import { createPopoverController, Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@ui-sdk/svelte/popover';
 
-  let { label, icon, children, controller = createPopoverController(), side = 'left', disabled = false, active = false }: {
+  let { label, icon, children, controller = createPopoverController(), side = 'left', disabled = false, active = false, onopenchange }: {
     label: string;
     icon: Snippet;
     children: Snippet;
@@ -10,10 +10,11 @@
     side?: 'left' | 'top';
     disabled?: boolean;
     active?: boolean;
+    onopenchange?: (open: boolean) => void;
   } = $props();
 </script>
 
-<Popover {controller}>
+<Popover {controller} onOpenChange={onopenchange}>
   <PopoverTrigger class="repair-popup-trigger" aria-label={label} title={label} {disabled} data-effect={active}>
     {@render icon()}
   </PopoverTrigger>
@@ -36,6 +37,7 @@
   :global(.app-select-menu.repair-popup) {
     display:grid; gap:var(--sp-2); width:max-content; min-inline-size:160px;
     max-inline-size:min(340px, calc(100vw - 20px)); padding:var(--sp-3);
+    max-block-size:calc(100dvh - 20px); overflow:auto;
   }
   :global(.repair-popup-title) { margin:0; color:var(--text); font-size:var(--text-sm); font-weight:var(--fw-semibold,600); }
 </style>

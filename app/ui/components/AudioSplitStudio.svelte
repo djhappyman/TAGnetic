@@ -17,7 +17,7 @@
   import {
     activeRepairCount, listenToolRequests, listenToolVisibility, requestToolFlush, sameSpectrogramFocus, sendRepairMeter, sendToolProbe, sendToolState,
     toolEffectCount, toolModes, toolNames, toolPatch, toolTheme,
-    type EqReference, type PreviewBand, type RepairListenCommand, type RepairListenState, type RepairLoopPreferences,
+    type EqReference, type PreviewBand, type RepairListenCommand, type RepairListenState, type RepairLoopPreferences, type RepairTrialOutput,
     type SpectrogramViewOptions, type ToolRequest, type ToolSnapshot, type ToolVisibility,
   } from '../js/audio-tools-window';
   import { maxSpectralRepairs, type EqBand, type SpectralRepair } from '../js/audio-treatment';
@@ -115,12 +115,20 @@
   };
   let repairView = defaultRepairView;
   let repairListen: RepairListenState | undefined;
-  type RepairTrial = { edit: SpectralRepair; slot?: number };
+  type RepairAudition = RepairLoopPreferences & { origin: number; range: FrameRange; selection?: SpectralRepair };
+  type RepairTrial = { edit: SpectralRepair; slot?: number; output: RepairTrialOutput; restore?: {
+    audition?: RepairAudition;
+    pick?: SpectralRepair;
+    loopRange: FrameRange | null;
+    loopEnabled: boolean;
+    signal: RepairListenState['signal'];
+    wasPlaying: boolean;
+  } };
   let repairTrial: RepairTrial | undefined;
   let repairTrialCache: { treatment: AudioTreatment; trial: RepairTrial; preview: AudioTreatment } | undefined;
   const defaultRepairLoop: RepairLoopPreferences = { smooth: false, returnTo: 'hold' };
   let repairLoopPreferences = defaultRepairLoop;
-  let repairAudition: (RepairLoopPreferences & { origin: number; range: FrameRange; selection?: SpectralRepair }) | undefined;
+  let repairAudition: RepairAudition | undefined;
   let repairPick: SpectralRepair | undefined;
   let repeatSelection = false;
   let toolFence: { id: string; remaining: Set<Tool>; finish: (ready: boolean) => void } | undefined;
@@ -801,7 +809,7 @@
       const sequence = transportVersion;
       const revision = ++retuneVersion;
       listeningError = '';
-      const selectedAudition = repairAudition?.selection ? repairAudition : undefined;
+      const selectedAudition = repairAudition?.selection || (releaseSelectionRange && repairAudition) ? repairAudition : undefined;
       const range = selectedAudition
         ? { loopStartFrame: selectedAudition.range.start, endFrame: selectedAudition.range.end, repeat: loopEnabled, smoothLoop: selectedAudition.smooth }
         : releaseSelectionRange ? { loopStartFrame: 0, endFrame: total, repeat: false } : {};
@@ -817,6 +825,10 @@
   }
 
   function playbackTreatment() {
+    if (repairTrial?.output === 'changes') {
+      return { treatment: repairListeningSettings(), previewSelection: repairAudition?.selection,
+        monitor: { kind: 'repair-difference' } };
+    }
     if (repairAudition?.selection) {
       const signal = repairListen?.signal ?? (hearOriginal ? 'original' : 'repaired');
       return {
@@ -963,13 +975,14 @@
   }
 
   function repairListeningSettings() {
-    const settings = listeningSettings();
     const trial = repairTrial;
-    if (!trial) return settings;
+    const settings = trial?.output === 'changes' ? noTreatment : listeningSettings();
+    if (!trial || (trial.output === 'bypass' && trial.slot === undefined)) return settings;
     if (repairTrialCache?.treatment === settings && repairTrialCache.trial === trial) return repairTrialCache.preview;
     const repairs = [...(settings.spectralRepairs ?? [])];
     const slot = trial.slot ?? repairs.findIndex(edit => !edit);
-    if (slot >= 0) repairs[slot] = trial.edit;
+    if (trial.output === 'changes') repairs.push(trial.edit);
+    else if (slot >= 0) repairs[slot] = trial.output === 'bypass' ? null : trial.edit;
     else if (repairs.length < maxSpectralRepairs) repairs.push(trial.edit);
     else return settings;
     const preview = readTreatment({ ...settings, spectralRepairs: repairs });
@@ -982,6 +995,26 @@
     const frame = returnTo === 'loop' && loopRegion ? loopRegion.start : returnTo === 'start' && action ? action.origin : playhead;
     stopMonitor(false);
     void transport('pause', frame);
+  }
+
+  function finishRepairTrial(applied = false) {
+    if (!repairTrial) return false;
+    const { restore } = repairTrial;
+    repairTrial = repairTrialCache = undefined;
+    if (restore && restore.pick === repairPick) {
+      repairAudition = restore.audition;
+      loopRegion = restore.loopRange;
+      loopEnabled = restore.loopEnabled;
+    }
+    if (repairListen) {
+      const signal = applied ? 'repaired' : restore?.signal ?? repairListen.signal;
+      repairListen = { ...repairListen, signal, trial: undefined };
+      hearOriginal = signal === 'original';
+    }
+    if (restore && !applied && !restore.wasPlaying && playing) {
+      void transport('pause', Math.round(clockFrame(performance.now())));
+    }
+    return !!restore;
   }
 
   function listenToRepair(command: RepairListenCommand) {
@@ -1067,7 +1100,8 @@
         syncRepairMonitor();
         break;
       case 'trial': {
-        if (!['light', 'full'].includes(command.strength) || !command.candidate) return;
+        if (!['light', 'full'].includes(command.strength) || !command.candidate
+          || (command.output !== undefined && !['repaired', 'bypass', 'changes'].includes(command.output))) return;
         const amountDb = command.strength === 'light' ? Math.max(1, Math.round(command.candidate.amountDb / 2)) : command.candidate.amountDb;
         const candidate = readTreatment({ spectralRepairs: [{ ...command.candidate, amountDb, bypassed: false }] }).spectralRepairs?.[0];
         if (!candidate || candidate.endFrame > total) return;
@@ -1075,13 +1109,41 @@
         const saved = listeningSettings().spectralRepairs;
         if (slot === undefined ? saved?.length === maxSpectralRepairs && saved.every(Boolean)
           : !Number.isSafeInteger(slot) || slot < 0 || slot >= maxSpectralRepairs || !saved?.[slot]) return;
-        repairTrial = { edit: candidate, slot };
+        const audition = command.audition && readTreatment({ spectralRepairs: [command.audition] }).spectralRepairs?.[0];
+        const range = command.range ?? { start: candidate.startFrame, end: candidate.endFrame };
+        if (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end > total
+          || range.start > candidate.startFrame || range.end < candidate.endFrame) return;
+        if (command.audition && (!audition || audition.startFrame !== range.start
+          || audition.endFrame !== range.end || audition.highHz > Math.ceil(sampleRate / 2))) return;
+        const restore = repairTrial?.restore ?? (command.play ? {
+          audition: repairAudition, pick: repairPick, loopRange: loopRegion, loopEnabled, signal: before.signal, wasPlaying: playing,
+        } : undefined);
+        repairTrial = { edit: candidate, slot, output: command.output ?? (command.preservePosition ? repairTrial?.output : undefined) ?? 'repaired', restore };
         repairListen = { ...before, signal: 'repaired', trial: command.strength };
         hearOriginal = false;
         stopMonitor(false);
-        retuneListening(true);
+        if (command.play) {
+          const position = playing ? clockFrame(performance.now()) : playhead;
+          const keepPosition = command.preservePosition && position >= range.start && position < range.end;
+          repairAudition = { origin: repairAudition?.origin ?? playhead, range, selection: audition ?? undefined, ...repairLoopPreferences };
+          loopRegion = range;
+          loopEnabled = audition ? repeatSelection : false;
+          if (keepPosition && playing) retuneListening(true, true);
+          else void transport('audition', keepPosition ? Math.round(position) : range.start, range.end);
+        } else {
+          retuneListening(true, true);
+        }
         break;
       }
+      case 'trial-output':
+        if (repairTrial && ['repaired', 'bypass', 'changes'].includes(command.output) && repairTrial.output !== command.output) {
+          repairTrial = { ...repairTrial, output: command.output };
+          retuneListening(true, true);
+        }
+        break;
+      case 'cancel-trial':
+        if (repairTrial) retuneListening(true, finishRepairTrial(command.applied));
+        break;
       case 'all':
         repairListen = repairTrial = repairAudition = undefined;
         stopMonitor(false);
@@ -1335,8 +1397,8 @@
     const version = transportVersion;
     const view = repairView;
     const listening = listeningSettings();
-    const trial = repairTrial;
-    const settings = spectrogram ? view.treated ? repairListeningSettings() : noTreatment : listening;
+    const staged = treatment;
+    const settings = spectrogram ? view.treated ? staged : noTreatment : listening;
     const spectrum = !spectrogram && eqAnalyzerView !== 'off' && visibleTools.has('eq');
     const spectrumView = spectrum ? eqAnalyzerView : undefined;
     const audioIsAudible = () => playing && !buffering && !scrubbing;
@@ -1368,7 +1430,7 @@
       // slower cadence while allowing live PCM probes to follow the fast timer.
       if (playback && probe && !probe.fromPlayback) lane.retryAt = performance.now() + 90;
       if (lane.pending === key && probe && active && source?.id === opened.id && phase === 'edit' && currentViewport
-        && (spectrogram ? view === repairView && (!view.treated || (currentSettings && trial === repairTrial))
+        && (spectrogram ? view === repairView && (!view.treated || staged === treatment)
           : (probe.fromPlayback ? liveAudio : currentSettings) && (!spectrum || eqAnalyzerView === spectrumView))) {
         const reading = liveAudio && !currentSettings
           ? { ...probe, dynamicEqMix: undefined, dynamicEqDetectors: undefined, spectralResponse: undefined }
@@ -1802,14 +1864,12 @@
   function replaceTreatment(settings: AudioTreatment, comparisonChanged = false) {
     if (!source || sameTreatment(settings, treatment)) return;
     clearReference();
-    if (repairTrial) {
-      repairTrial = repairTrialCache = undefined;
-      if (repairListen) repairListen = { ...repairListen, trial: undefined };
-    }
+    const releaseTrial = finishRepairTrial(true);
     treatment = settings;
     if (!hasTreatment(settings)) hearOriginal = false;
     if (levelMatch || comparisonAlternate || comparisonChanged) queueComparison(comparisonChanged ? 0 : undefined);
-    retuneListening(comparisonChanged);
+    retuneListening(comparisonChanged || releaseTrial, releaseTrial);
+    if (visibleTools.has('repair')) void refreshToolProbe(true, true);
     measureTreatment();
   }
 

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-11-28
+
+- **Dedicated spectral repair tools.** Reduce, interpolate, de-click, de-hum,
+  de-noise, de-rumble, de-plosive, de-ess, patch from a donor, or fade an edge.
+  Target the entire track, start at the playhead, or work on a selection.
+- **Preview and compare.** Hear the repaired signal, bypass the active tool, or
+  listen to its changes in isolation. Apply stages a single undoable edit and
+  redraws the spectrogram from the edited audio.
+- **Noise and hum learning.** Capture noise from a selection or the playhead.
+  Edit four frequency bands in the learned noise profile or shape it with tape
+  hiss, low rumble, and ventilation presets. De-hum has 50 Hz and 60 Hz presets.
+- **Recording overview.** Click or drag the playhead to seek, drag the visible
+  range to pan, and resize its edges to zoom. Create or move a time selection
+  from the overview. Undo and Redo are visible beside the waveform.
+
 ## [1.5.1] - 2026-11-27
 
 **Spectral Repair’s interaction and design have been rewritten.** The Repair

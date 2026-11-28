@@ -1,5 +1,6 @@
 //! Bounded, aligned source PCM for previews, analysis and renders.
 
+use super::repair_tools::{Pcm, Tools};
 use super::{
     check_cancelled, restoration::interpolated_sample, treatment::mask::RepairSpectra,
     AudioTreatment, MediaError, PreviewDecoder, Recording, RepairChannel, SeekIndex, SourceInfo,
@@ -38,17 +39,19 @@ impl RepairSource {
     pub fn open(
         source: File,
         start: u64,
+        rate: u32,
         index: Option<&SeekIndex>,
         settings: &AudioTreatment,
         cancelled: impl FnMut() -> bool,
     ) -> Result<Self, MediaError> {
-        Self::open_with(start, settings, |decode_start| {
+        Self::open_with(start, rate, settings, |decode_start| {
             PreviewDecoder::open_indexed(source, decode_start, index, cancelled)
         })
     }
 
     pub(super) fn open_with(
         start: u64,
+        rate: u32,
         settings: &AudioTreatment,
         open: impl FnOnce(u64) -> Result<PreviewDecoder, MediaError>,
     ) -> Result<Self, MediaError> {
@@ -64,6 +67,19 @@ impl RepairSource {
         } else {
             start
         };
+        // Seek context is independent of decoder packet sizes. Only edits
+        // intersecting the first output block can need earlier source samples.
+        let tool_context = settings
+            .tool_repairs()
+            .filter(|edit| edit.end_frame > start)
+            .filter_map(|edit| {
+                let context = edit.tool.as_ref()?.context(rate, edit.start_frame);
+                let ahead = edit.start_frame.saturating_sub(start + MAX_MASK_WINDOW);
+                Some(context.saturating_sub(ahead))
+            })
+            .max()
+            .unwrap_or_default();
+        let decode_start = decode_start.min(start.saturating_sub(tool_context));
         let decoder = open(decode_start)?;
         Self::new(decoder, start, decode_start, settings)
     }
@@ -94,20 +110,23 @@ impl RepairSource {
         settings: &AudioTreatment,
     ) -> Result<Self, MediaError> {
         let clicks: Vec<_> = settings.click_repairs().cloned().collect();
-        let repairs = if settings.mask_repairs().next().is_none() && clicks.is_empty() {
-            None
-        } else {
-            let info = decoder.source_info();
-            settings.output_info_with_frames(info, None)?;
-            let processor = RepairSpectra::new(info, settings.mask_repairs().cloned());
-            Some(BufferedRepairs::new(
-                processor,
-                clicks,
-                usize::from(info.channels),
-                start,
-                decode_start,
-            ))
-        };
+        let tools: Vec<_> = settings.tool_repairs().cloned().collect();
+        let repairs =
+            if settings.mask_repairs().next().is_none() && clicks.is_empty() && tools.is_empty() {
+                None
+            } else {
+                let info = decoder.source_info();
+                settings.output_info_with_frames(info, None)?;
+                let processor = RepairSpectra::new(info, settings.mask_repairs().cloned());
+                Some(BufferedRepairs::new(
+                    processor,
+                    clicks,
+                    Tools::new(tools),
+                    usize::from(info.channels),
+                    start,
+                    decode_start,
+                ))
+            };
         Ok(Self {
             decoder,
             repairs,
@@ -298,6 +317,7 @@ impl SelectionPcm {
 struct BufferedRepairs {
     spectra: RepairSpectra,
     clicks: Vec<SpectralRepair>,
+    tools: Tools,
     stock: Vec<i32>,
     stock_start: u64,
     channels: usize,
@@ -312,6 +332,7 @@ impl BufferedRepairs {
     fn new(
         spectra: RepairSpectra,
         clicks: Vec<SpectralRepair>,
+        tools: Tools,
         channels: usize,
         start: u64,
         decode_start: u64,
@@ -321,6 +342,7 @@ impl BufferedRepairs {
         Self {
             spectra,
             clicks,
+            tools,
             stock: Vec::new(),
             stock_start: decode_start,
             channels,
@@ -353,16 +375,20 @@ impl BufferedRepairs {
             .filter(|edit| edit.start_frame < boundary && edit.end_frame > position)
             .map(|edit| edit.end_frame + 2)
             .max();
+        let rate = decoder.source_info().sample_rate;
+        let tool_context = self.tools.context(rate, position, boundary);
+        let tools_active = self.tools.active(position, boundary);
         let next_stock_frame = if spectral {
             boundary + 3 * hop
         } else {
             boundary
         }
-        .max(click_context_end.unwrap_or_default());
-        let retain_from = position.saturating_sub(size);
+        .max(click_context_end.unwrap_or_default())
+        .max(boundary + if tools_active { tool_context } else { 0 });
+        let retain_from = position.saturating_sub(size.max(tool_context));
         let removable = (retain_from.saturating_sub(self.stock_start) as usize * self.channels)
             .min(self.stock.len());
-        if removable >= COMPACT_AT {
+        if removable >= COMPACT_AT.max(tool_context as usize * self.channels) {
             self.stock.drain(..removable);
             self.stock_start += (removable / self.channels) as u64;
         }
@@ -409,7 +435,8 @@ impl BufferedRepairs {
         let lo = (position - self.stock_start) as usize * self.channels;
         let hi = (end - self.stock_start) as usize * self.channels;
         let dry = &self.stock[lo..hi];
-        if click_context_end.is_none()
+        if !tools_active
+            && click_context_end.is_none()
             && self.windows.is_empty()
             && !self.spectra.has_broadband(position..end)
         {
@@ -438,6 +465,19 @@ impl BufferedRepairs {
                 .sum();
             self.repaired
                 .push(self.spectra.render_sample(frame, channel, sample, delta));
+        }
+        if tools_active {
+            self.tools.apply(
+                Pcm {
+                    samples: &self.stock,
+                    first: self.stock_start,
+                    channels: self.channels,
+                    rate,
+                },
+                position,
+                &mut self.repaired,
+                cancelled,
+            )?;
         }
         Ok(Some(RepairBlock {
             dry,
@@ -639,7 +679,7 @@ mod tests {
             file.seek(std::io::SeekFrom::Start(44 + start * 8)).unwrap();
             file.write_all(&i32::MAX.to_le_bytes()).unwrap();
             file.rewind().unwrap();
-            let mut source = RepairSource::open(file, at, None, &settings, || false).unwrap();
+            let mut source = RepairSource::open(file, at, RATE, None, &settings, || false).unwrap();
             let mut dry = Vec::new();
             let mut repaired = Vec::new();
             while let Some(block) = source.next_block(|| false).unwrap() {
@@ -669,7 +709,7 @@ mod tests {
 
     fn read_pcm(settings: &AudioTreatment, start: u64) -> (Vec<i32>, Vec<i32>) {
         let mut source =
-            RepairSource::open(signal_file(), start, None, settings, || false).unwrap();
+            RepairSource::open(signal_file(), start, RATE, None, settings, || false).unwrap();
         let mut dry = Vec::new();
         let mut repaired = Vec::new();
         while let Some(block) = source.next_block(|| false).unwrap() {
@@ -879,6 +919,119 @@ mod tests {
     }
 
     #[test]
+    fn module_donor_preview_export_and_fade_share_the_timeline() {
+        use crate::{FadeDirection, RepairTool};
+        let start = frame(420) + 19;
+        let end = start + frame(96);
+        let fade = SpectralRepair {
+            start_frame: start,
+            end_frame: end,
+            low_hz: 0,
+            high_hz: RATE / 2,
+            amount_db: 1,
+            channel: Some(RepairChannel::Left),
+            tool: Some(
+                RepairTool::Fade {
+                    fade_ms: 12,
+                    direction: FadeDirection::Both,
+                }
+                .into(),
+            ),
+            ..SpectralRepair::default()
+        };
+        let donor = SpectralRepair {
+            start_frame: start - 5,
+            end_frame: end + 5,
+            tool: Some(
+                RepairTool::Donor {
+                    donor_frame: frame(142) + 7,
+                    fade_ms: 2,
+                }
+                .into(),
+            ),
+            ..fade.clone()
+        };
+        let mut repairs = [const { None }; MAX_SPECTRAL_REPAIRS];
+        repairs[0] = Some(fade);
+        repairs[1] = Some(donor);
+        let settings = AudioTreatment {
+            spectral_repairs: Some(repairs),
+            ..AudioTreatment::default()
+        };
+        let (dry, wet) = read_pcm(&settings, 0);
+        assert_eq!(wet[start as usize * 2], 0);
+        assert_eq!(wet[(end as usize - 1) * 2], 0);
+        assert!(dry.iter().zip(&wet).skip(1).step_by(2).all(|(a, b)| a == b));
+        assert_eq!(
+            &wet[..(start as usize - 5) * 2],
+            &dry[..(start as usize - 5) * 2]
+        );
+        assert_eq!(
+            &wet[(end as usize + 5) * 2..],
+            &dry[(end as usize + 5) * 2..]
+        );
+        let at = start - frame(40);
+        let (_, seek) = read_pcm(&settings, at);
+        assert_eq!(seek, wet[at as usize * 2..]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor-and-fade.flac");
+        let prepared = PreparedTreatment::preview(settings, SOURCE).unwrap();
+        render_treated_file(
+            signal_file(),
+            &[RenderSegment {
+                range: FrameRange { start, end },
+                output: path.clone(),
+            }],
+            OutputFormat::Flac,
+            prepared,
+            || false,
+            |_| {},
+            |path| OpenOptions::new().write(true).create_new(true).open(path),
+        )
+        .unwrap();
+        let mut decoder = PreviewDecoder::open(File::open(path).unwrap(), 0, || false).unwrap();
+        let mut exported = Vec::new();
+        while let Some(block) = decoder.next_block(|| false).unwrap() {
+            exported.extend_from_slice(block);
+        }
+        let expected = &wet[start as usize * 2..end as usize * 2];
+        assert_eq!(exported.len(), expected.len());
+        assert!(exported
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.abs_diff(*b) <= 255));
+    }
+
+    #[test]
+    fn overlapping_source_subtractions_reject_inversion_and_allow_opposite_lanes() {
+        use crate::RepairTool;
+        let rumble = SpectralRepair {
+            start_frame: frame(100),
+            end_frame: frame(700),
+            low_hz: 0,
+            high_hz: RATE / 2,
+            amount_db: 24,
+            channel: Some(RepairChannel::Left),
+            tool: Some(RepairTool::DeRumble { cutoff_hz: 70 }.into()),
+            ..SpectralRepair::default()
+        };
+        let mut repairs = [const { None }; MAX_SPECTRAL_REPAIRS];
+        repairs[0] = Some(rumble.clone());
+        repairs[1] = Some(rumble);
+        let mut settings = AudioTreatment {
+            spectral_repairs: Some(repairs),
+            ..AudioTreatment::default()
+        };
+        assert!(settings.output_info(SOURCE).is_err());
+        settings.spectral_repairs.as_mut().unwrap()[1]
+            .as_mut()
+            .unwrap()
+            .channel = Some(RepairChannel::Right);
+        assert!(settings.output_info(SOURCE).is_ok());
+    }
+
+    #[test]
     fn bypass_preserves_entire_source_without_a_mask_reader() {
         let mut settings = recipe(
             vec![rectangle(MaskOperation::Add, 170, 820, 800, 1200)],
@@ -895,7 +1048,8 @@ mod tests {
         repair.bypassed = true;
         repair.name = Some("Quiet whistle".into());
         assert!(!settings.is_active());
-        let mut source = RepairSource::open(signal_file(), 0, None, &settings, || false).unwrap();
+        let mut source =
+            RepairSource::open(signal_file(), 0, RATE, None, &settings, || false).unwrap();
         assert!(source
             .next_block(|| false)
             .unwrap()

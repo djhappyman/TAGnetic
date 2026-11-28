@@ -9,9 +9,9 @@ use std::sync::{
 use tagrex_commands::audio_studio::{
     AudioTreatment, CueEncoding, DiscogsProposal, DraftSegment, EqBand, ExportResult, ImportedCue,
     OpenedRecording, PreviewComparison, PreviewMonitor, Progress, ProviderAnchor,
-    RecordingProgress, RestoreResult, Review, ReviewRequest, SpectralRepair, SpectrogramChannel,
-    SpectrogramDetail, SpectrogramFocus, SpectrumView, Studio, StudioError, TreatmentAnalysis,
-    TreatmentProbe, TreatmentProbeOptions,
+    RecordingProgress, RepairChannel, RepairLearnKind, RepairLearning, RestoreResult, Review,
+    ReviewRequest, SpectralRepair, SpectrogramChannel, SpectrogramDetail, SpectrogramFocus,
+    SpectrumView, Studio, StudioError, TreatmentAnalysis, TreatmentProbe, TreatmentProbeOptions,
 };
 use tagrex_commands::ErrorDto;
 use tauri::{
@@ -315,6 +315,8 @@ static SPECTROGRAM: blocking::Queue = blocking::Queue::new();
 static LATEST_SPECTROGRAM: blocking::Latest = blocking::Latest::new();
 static EQ_MATCH: blocking::Queue = blocking::Queue::new();
 static LATEST_EQ_MATCH: blocking::Latest = blocking::Latest::new();
+static REPAIR_LEARN: blocking::Queue = blocking::Queue::new();
+static LATEST_REPAIR_LEARN: blocking::Latest = blocking::Latest::new();
 static EQ_LEARN: blocking::Queue = blocking::Queue::new();
 static LATEST_EQ_LEARN: blocking::Latest = blocking::Latest::new();
 static REVIEW: blocking::Queue = blocking::Queue::new();
@@ -515,6 +517,35 @@ pub(super) async fn audio_split_compare_levels(
                 .map_err(shell_error)
         })
         .await
+}
+
+#[tauri::command]
+pub(super) async fn audio_split_repair_learn(
+    window: WebviewWindow,
+    studio: State<'_, StudioState>,
+    id: String,
+    range: tagrex_commands::audio_studio::FrameRange,
+    kind: RepairLearnKind,
+    channel: Option<RepairChannel>,
+) -> Result<RepairLearning, ErrorDto> {
+    if window.label() != AudioToolKind::Repair.label() {
+        return Err(shell_error("Choose the noise sample in Spectral Repair."));
+    }
+    let studio = studio.inner().clone();
+    REPAIR_LEARN
+        .run_latest(&LATEST_REPAIR_LEARN, move |cancel| {
+            studio
+                .learn_repair(&id, range, kind, channel, || cancel.cancelled())
+                .map_err(shell_error)
+        })
+        .await
+}
+
+#[tauri::command]
+pub(super) fn audio_split_cancel_repair_learn(window: WebviewWindow) {
+    if window.label() == AudioToolKind::Repair.label() {
+        LATEST_REPAIR_LEARN.cancel();
+    }
 }
 
 #[tauri::command]
