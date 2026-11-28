@@ -155,9 +155,17 @@ pub struct AudioTreatment {
     pub gain_db: i8,
     pub compressor_input_db: i8,
     pub compressor_db: i8,
-    pub compressor_ratio: u8,
-    pub compressor_attack_ms: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressor_enabled: Option<bool>,
+    pub compressor_ratio: f32,
+    pub compressor_attack_ms: f32,
     pub compressor_release_ms: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressor_mix: Option<u8>,
+    pub compressor_makeup_db: f32,
+    /// Zero leaves gain reduction uncapped.
+    pub compressor_range_db: u8,
+    pub compressor_sidechain_hz: u16,
     pub compressor_knee_db: u8,
     pub gate_db: i8,
     pub gate_reduction_db: u8,
@@ -178,7 +186,8 @@ impl AudioTreatment {
             || self.mono != MonoMode::Off
             || self.has_filter()
             || self.active_repairs().next().is_some()
-            || self.has_dynamics()
+            || self.gate_db != 0
+            || self.compressor_affects_audio()
             || self.has_stereo_repair()
             || self.eq_input_db != 0.0
             || self.eq_output_db != 0.0
@@ -247,8 +256,35 @@ impl AudioTreatment {
             .filter(|repair| repair.mask.is_none() && !repair.interpolate && repair.tool.is_none())
     }
 
+    pub(super) fn compressor_active(&self) -> bool {
+        self.compressor_enabled.unwrap_or(self.compressor_db != 0)
+    }
+
+    fn compressor_affects_audio(&self) -> bool {
+        self.compressor_active()
+            && self.compressor_mix != Some(0)
+            && (self.compressor_ratio != 1.0 || self.compressor_makeup_db != 0.0)
+    }
+
+    pub(super) fn compressor_warmup_frames(&self, rate: u64) -> u64 {
+        if !self.compressor_affects_audio() {
+            return 0;
+        }
+        let release_ms = if self.compressor_release_ms == 0 {
+            160
+        } else {
+            self.compressor_release_ms
+        };
+        // Warm enough to get below the soft-knee entry even with input and EQ boosts.
+        let target_db = f64::from(self.compressor_input_db) - f64::from(self.compressor_db)
+            + 0.5 * f64::from(self.compressor_knee_db)
+            + 30.0;
+        let decay_constants = (target_db * std::f64::consts::LN_10 / 20.0).max(5.0);
+        (rate as f64 * f64::from(release_ms) * decay_constants / 1000.0).ceil() as u64
+    }
+
     fn has_dynamics(&self) -> bool {
-        self.compressor_db != 0 || self.gate_db != 0
+        self.compressor_active() || self.gate_db != 0
     }
 
     fn level_gain_db(&self) -> f64 {
@@ -268,7 +304,8 @@ impl AudioTreatment {
     pub fn needs_measurement(&self) -> bool {
         self.normalize
             || self.has_filter()
-            || self.has_dynamics()
+            || self.gate_db != 0
+            || self.compressor_affects_audio()
             || self.eq_input_db > 0.0
             || self.eq_output_db > 0.0
             || self.gain_db > 0
@@ -334,6 +371,29 @@ impl AudioTreatment {
                 "Choose an EQ output between −24 and +12 dB",
             ));
         }
+        let ratio_floor = if self.compressor_enabled.is_some() {
+            1.0
+        } else {
+            2.0
+        };
+        if self.compressor_ratio != 0.0 && !(ratio_floor..=20.0).contains(&self.compressor_ratio) {
+            return Err(MediaError::Unsupported(
+                "Choose a compression ratio between 1:1 and 20:1",
+            ));
+        }
+        if self.compressor_attack_ms != 0.0 && !(0.05..=250.0).contains(&self.compressor_attack_ms)
+        {
+            return Err(MediaError::Unsupported(
+                "Choose an attack between 0.05 and 250 ms",
+            ));
+        }
+        if !(-24.0..=24.0).contains(&self.compressor_makeup_db)
+            || self.compressor_mix.is_some_and(|mix| mix > 100)
+        {
+            return Err(MediaError::Unsupported(
+                "Choose compressor makeup between −24 and +24 dB and mix between 0 and 100%",
+            ));
+        }
         for (value, min, max, error) in [
             (
                 i32::from(self.normalize_target_db),
@@ -397,27 +457,27 @@ impl AudioTreatment {
             ),
             (
                 i32::from(self.compressor_db),
-                -36,
-                -6,
-                "Choose a compression threshold between −36 and −6 dBFS",
-            ),
-            (
-                i32::from(self.compressor_ratio),
-                2,
-                6,
-                "Choose a compression ratio between 2:1 and 6:1",
-            ),
-            (
-                i32::from(self.compressor_attack_ms),
-                1,
-                100,
-                "Choose an attack between 1 and 100 ms",
+                -60,
+                0,
+                "Choose a compression threshold between −60 and 0 dBFS",
             ),
             (
                 i32::from(self.compressor_release_ms),
+                5,
+                2_000,
+                "Choose a release between 5 and 2000 ms",
+            ),
+            (
+                i32::from(self.compressor_range_db),
+                1,
+                60,
+                "Choose a maximum compression reduction between 1 and 60 dB",
+            ),
+            (
+                i32::from(self.compressor_sidechain_hz),
                 20,
-                1_000,
-                "Choose a release between 20 and 1000 ms",
+                500,
+                "Choose a detector high-pass between 20 and 500 Hz",
             ),
             (
                 i32::from(self.compressor_knee_db),
@@ -626,7 +686,8 @@ impl AudioTreatment {
         if self.normalize
             || self.has_filter()
             || self.active_repairs().next().is_some()
-            || self.has_dynamics()
+            || self.gate_db != 0
+            || self.compressor_affects_audio()
             || self.mono == MonoMode::Mix
             || self.eq_input_db != 0.0
             || self.eq_output_db != 0.0
@@ -657,6 +718,7 @@ pub enum PreviewMonitor {
         channel: EqChannel,
     },
     CompressorDifference,
+    CompressorDetector,
     Channel {
         channel: EqChannel,
     },
@@ -905,11 +967,43 @@ impl PreparedTreatment {
     }
 
     pub fn can_stream_eq(&self) -> bool {
+        self.can_stream_retune() && !self.settings.has_dynamics()
+    }
+
+    /// Treat the same decoded PCM with new control settings in the live worker.
+    pub fn can_stream_retune(&self) -> bool {
         self.monitor == PreviewMonitor::Normal
             && self.preview_selection.is_none()
             && !self.settings.normalize
-            && !self.settings.has_dynamics()
             && self.settings.active_repairs().next().is_none()
+    }
+
+    pub fn can_retune_dynamics(&self, next: &Self) -> bool {
+        if !self.can_stream_retune() || !next.can_stream_retune() {
+            return false;
+        }
+
+        fn without_dynamics(settings: &AudioTreatment) -> AudioTreatment {
+            AudioTreatment {
+                gain_db: 0,
+                compressor_input_db: 0,
+                compressor_db: 0,
+                compressor_enabled: None,
+                compressor_ratio: 0.0,
+                compressor_attack_ms: 0.0,
+                compressor_release_ms: 0,
+                compressor_mix: None,
+                compressor_makeup_db: 0.0,
+                compressor_range_db: 0,
+                compressor_sidechain_hz: 0,
+                compressor_knee_db: 0,
+                gate_db: 0,
+                gate_reduction_db: 0,
+                ..settings.clone()
+            }
+        }
+
+        without_dynamics(&self.settings) == without_dynamics(&next.settings)
     }
 
     /// Prime stateful effects before a seek so they approach their settled
@@ -938,7 +1032,7 @@ impl PreparedTreatment {
             return decode_start;
         }
         let rate = u64::from(rate);
-        let mut frames = (rate * 2).max(rate * u64::from(settings.compressor_release_ms) / 200);
+        let mut frames = (rate * 2).max(settings.compressor_warmup_frames(rate));
         if settings.eq_enabled(settings.notch_hz != 0, BYPASS_NOTCH) {
             // A notch very close to Nyquist settles more slowly. Budget for
             // the narrower side of the available band at unusual sample rates.
@@ -1251,7 +1345,7 @@ impl TreatmentProcessor {
             band_repairs,
             channel_repairs,
             next_frame: first_frame,
-            dynamics: Dynamics::new(settings, rate),
+            dynamics: Dynamics::new(settings, rate, channels),
             frame: vec![0.0; channels],
             eq_sidechain: vec![0.0; channels],
             width: 1.0 + f64::from(settings.stereo_width) * 0.01,
@@ -1337,6 +1431,9 @@ impl TreatmentProcessor {
     }
 
     pub fn carry_eq_state(&mut self, previous: &Self) {
+        if let (Some(next), Some(previous)) = (&mut self.dynamics, &previous.dynamics) {
+            next.carry_detectors(previous);
+        }
         if let (Some(next), Some(previous)) = (&mut self.preview_guard, &previous.preview_guard) {
             next.carry_state(previous);
         }
@@ -1589,14 +1686,21 @@ impl TreatmentProcessor {
             if let Some(spectral) = &mut self.spectral_eq {
                 spectral.apply(&mut self.frame, &self.eq_sidechain);
             }
-            let dynamics_gain = if self.prepared.monitor == PreviewMonitor::CompressorDifference {
-                self.dynamics.as_mut().map_or(0.0, |dynamics| {
-                    dynamics.difference_gain(frame_peak(&self.frame))
-                })
-            } else {
-                self.dynamics
+            let dynamics_gain = match self.prepared.monitor {
+                PreviewMonitor::CompressorDifference => self
+                    .dynamics
                     .as_mut()
-                    .map_or(1.0, |dynamics| dynamics.gain(frame_peak(&self.frame)))
+                    .map_or(0.0, |dynamics| dynamics.difference_gain(&self.frame)),
+                PreviewMonitor::CompressorDetector => {
+                    if let Some(dynamics) = &mut self.dynamics {
+                        dynamics.listen_detector(&mut self.frame);
+                    }
+                    1.0
+                }
+                _ => self
+                    .dynamics
+                    .as_mut()
+                    .map_or(1.0, |dynamics| dynamics.gain(&self.frame)),
             };
             let gain = self.level_gain * dynamics_gain;
             for sample in &mut self.frame {
@@ -1862,7 +1966,7 @@ mod tests {
             presence_hz: 2500,
             presence_q: 125,
             treble_hz: 5000,
-            compressor_ratio: 4,
+            compressor_ratio: 4.0,
             gate_reduction_db: 18,
             ..settings
         };
@@ -1896,7 +2000,7 @@ mod tests {
             },
             AudioTreatment {
                 compressor_db: -20,
-                compressor_ratio: 1,
+                compressor_ratio: 1.0,
                 ..AudioTreatment::default()
             },
             AudioTreatment {
@@ -2207,7 +2311,7 @@ mod tests {
         let source = info(1);
         let settings = AudioTreatment {
             compressor_db: -20,
-            compressor_ratio: 2,
+            compressor_ratio: 2.0,
             ..AudioTreatment::default()
         };
         let measure = |settings| {
@@ -2843,7 +2947,7 @@ mod tests {
     fn dynamics_attenuate_both_channels_and_preview_ceiling_preserves_balance() {
         let compressor = AudioTreatment {
             compressor_db: -18,
-            compressor_ratio: 4,
+            compressor_ratio: 4.0,
             ..AudioTreatment::default()
         };
         let loud = [pcm(0.6), pcm(0.3)].repeat(RATE as usize);

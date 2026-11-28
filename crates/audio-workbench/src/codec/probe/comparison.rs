@@ -34,15 +34,17 @@ impl Variant {
         span: FrameRange,
     ) -> Result<Self, MediaError> {
         let recipe = settings.settings();
-        let start = if recipe.compressor_db != 0 || recipe.gate_db != 0 {
+        let start = if recipe.compressor_active() || recipe.gate_db != 0 {
             span.start
                 .min(frame.saturating_sub(u64::from(info.sample_rate) * 3 / 4))
         } else {
             span.start
         };
+        let rate = u64::from(info.sample_rate);
+        let preroll_budget = (rate * 5).max(recipe.compressor_warmup_frames(rate));
         let start = settings
             .preview_start(start, info.sample_rate)
-            .max(start.saturating_sub(u64::from(info.sample_rate) * 5));
+            .max(start.saturating_sub(preroll_budget));
         Ok(Self {
             start,
             processor: settings.processor_at(info, start)?,

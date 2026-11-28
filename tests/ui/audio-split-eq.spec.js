@@ -48,6 +48,10 @@ test.beforeEach(async ({ page }) => {
         state = { ...state, original };
         publish();
       },
+      setReference(reference) {
+        state = { ...state, reference };
+        publish();
+      },
       probe(original, treated, peaks = {}) {
         handlers.get('tagnetic:audio-tools-probe')?.({
           payload: { sourceId: state.sourceId, probe: {
@@ -803,6 +807,11 @@ test('the gain range reframes bands and the ruler zooms around the pointer, pans
   await expect(range).toHaveText('±6 dB');
   expect((await band.boundingBox()).y).toBeLessThan(origin.y - 30);
   expect((await settingsOf(page)).eqBands[0].gainDb).toBe(3);
+  const medium = await band.boundingBox();
+  await range.click();
+  await page.getByRole('option', { name: '±3 dB', exact: true }).click();
+  expect((await band.boundingBox()).y).toBeLessThan(medium.y - 30);
+  expect((await settingsOf(page)).eqBands[0].gainDb).toBe(3);
   const box = await ruler.boundingBox();
   const anchorX = origin.x + origin.width / 2;
   const rulerY = box.y + box.height / 2;
@@ -820,7 +829,47 @@ test('the gain range reframes bands and the ruler zooms around the pointer, pans
   await ruler.dblclick();
   await expect(outer).toBeVisible();
   expect((await band.boundingBox()).x).toBeCloseTo(origin.x, 0);
-  await expect(range).toHaveText('±6 dB');
+  await expect(range).toHaveText('±3 dB');
+});
+
+test('musical note display preserves a band until note snapping is used to move it', async ({ page }) => {
+  await page.evaluate(() => window.eqFixture.setBands([{ id: 1, kind: 'bell', hz: 441, gainDb: 0, q: 80 }]));
+  const graph = page.getByRole('group', { name: 'Frequency response and spectrum' });
+  const band = graph.getByRole('button', { name: 'Bell 1', exact: true });
+  const ruler = graph.getByRole('button', { name: 'Zoom or pan frequencies' });
+  const scale = graph.getByRole('combobox', { name: 'Frequency ruler display' });
+  await scale.click();
+  await page.getByRole('option', { name: 'Musical notes', exact: true }).click();
+  await expect(ruler).toHaveAccessibleDescription(/Musical note ruler/);
+  await expect(band).toHaveAccessibleDescription(/441 Hz · A4/);
+  expect((await settingsOf(page)).eqBands[0].hz).toBe(441);
+
+  await scale.click();
+  await page.getByRole('option', { name: 'Musical notes and snap' }).click();
+  await band.press('ArrowUp');
+  await expect.poll(async () => (await settingsOf(page)).eqBands[0].gainDb).toBe(0.5);
+  expect((await settingsOf(page)).eqBands[0].hz).toBe(441);
+  await band.press('ArrowLeft');
+  await expect.poll(async () => (await settingsOf(page)).eqBands[0].hz).toBe(440);
+  await band.press('ArrowRight');
+  await expect.poll(async () => (await settingsOf(page)).eqBands[0].hz).toBe(466);
+  await expect(band).toHaveAccessibleDescription(/466 Hz · A♯4/);
+
+  const before = await band.boundingBox();
+  const axis = await ruler.boundingBox();
+  const semitone = axis.width * Math.log(2) / (12 * Math.log(1000));
+  const center = { x: before.x + before.width / 2, y: before.y + before.height / 2 };
+  await page.mouse.move(center.x, center.y);
+  await page.mouse.down();
+  await page.mouse.move(center.x + semitone * 1.2, center.y, { steps: 3 });
+  await page.mouse.up();
+  await expect.poll(async () => (await settingsOf(page)).eqBands[0].hz).toBe(494);
+
+  await scale.click();
+  await page.getByRole('option', { name: 'Frequencies (Hz)' }).click();
+  await expect(ruler).not.toHaveAccessibleDescription(/Musical note ruler/);
+  await band.press('ArrowRight');
+  await expect.poll(async () => (await settingsOf(page)).eqBands[0].hz).toBe(543);
 });
 
 test('frozen peaks can be cut by dragging and Escape removes the audition cut', async ({ page }) => {
@@ -903,6 +952,83 @@ test('grabbing an after-only peak works while auditioning Original', async ({ pa
   await page.getByRole('option', { name: 'Before', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Freeze spectrum' })).toBeDisabled();
   await expect.poll(() => page.evaluate(() => window.eqFixture.requests.findLast(request => request.action === 'analyzer')?.view)).toBe('before');
+});
+
+test('spectrum options affect the graph without editing the draft or interfering with manual freeze', async ({ page }) => {
+  const graph = page.getByRole('group', { name: 'Frequency response and spectrum' });
+  const peak = graph.getByRole('button', { name: 'Grab spectrum peak at 2000 Hz' });
+  const settings = page.getByRole('button', { name: 'Analyzer settings', exact: true });
+  const freeze = page.getByRole('button', { name: 'Freeze spectrum', exact: true });
+  await page.evaluate(() => {
+    const levels = [-84, -56, -20, -56, -70];
+    window.eqFixture.probe(levels, levels, { frequencies: [20, 1000, 2000, 4000, 8000] });
+  });
+  await freeze.click();
+  await expect(peak).toBeVisible();
+  const start = await peak.boundingBox();
+  const calls = () => page.evaluate(() => window.eqFixture.requests.filter(request => request.action === 'edit' || request.action === 'analyzer').length);
+  const before = await calls();
+
+  await settings.click();
+  await page.getByRole('combobox', { name: 'Spectrum tilt' }).click();
+  await page.getByRole('option', { name: '6 dB/oct', exact: true }).click();
+  await expect(page.getByRole('combobox', { name: 'Spectrum tilt' })).toHaveText('6 dB/oct');
+  await expect.poll(async () => (await peak.boundingBox()).y).toBeLessThan(start.y - 8);
+  await page.getByRole('combobox', { name: 'Spectrum range' }).click();
+  await page.getByRole('option', { name: '48 dB', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Spectrum release' }).click();
+  await page.getByRole('option', { name: 'Slow', exact: true }).click();
+  await page.getByRole('button', { name: 'Fill After trace' }).click();
+  await expect(page.getByRole('button', { name: 'Fill After trace' })).toHaveAttribute('aria-pressed', 'false');
+  await page.getByRole('button', { name: 'Fill Before trace' }).click();
+  await expect(page.getByRole('button', { name: 'Fill Before trace' })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Auto Grab' }).click();
+  await expect(page.getByRole('button', { name: 'Auto Grab' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(peak).toBeVisible();
+  expect(await calls()).toBe(before);
+  expect((await settingsOf(page)).eqBands).toBeNull();
+  await page.keyboard.press('Escape');
+  await expect(settings).toBeFocused();
+  const edited = await peak.boundingBox();
+  await page.getByRole('button', { name: 'Resume spectrum', exact: true }).click();
+
+  await page.clock.install();
+  await page.evaluate(() => window.eqFixture.setPlaying(true));
+  await page.mouse.move(edited.x + edited.width / 2, edited.y + edited.height / 2);
+  await page.clock.runFor(450);
+  await expect(graph).not.toHaveClass(/spectrum-grab/);
+  await freeze.click();
+  await expect(peak).toBeVisible();
+
+  await page.reload();
+  await settings.click();
+  await expect(page.getByRole('combobox', { name: 'Spectrum release' })).toHaveText('Slow');
+  await expect(page.getByRole('button', { name: 'Auto Grab' })).toHaveAttribute('aria-pressed', 'false');
+  await page.getByRole('button', { name: 'Reset', exact: true }).click();
+  await expect(page.getByRole('combobox', { name: 'Spectrum release' })).toHaveText('Balanced');
+  await expect(page.getByRole('button', { name: 'Auto Grab' })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('the reference panel exposes detail and a level-matched tonal comparison', async ({ page }) => {
+  await page.evaluate(() => window.eqFixture.setReference({
+    status: 'ready', name: 'Reference.wav', generation: 3, detail: 'balanced', count: 2,
+    options: [{ detail: 'broad', count: 1 }, { detail: 'balanced', count: 2 }, { detail: 'detailed', count: 4 }],
+    curve: [{ hz: 1250, db: -2.2 }, { hz: 10_000, db: 3.5 }],
+  }));
+  const reference = page.getByRole('group', { name: 'Reference EQ' });
+  await reference.getByRole('combobox', { name: 'Match detail' }).click();
+  await page.getByRole('option', { name: 'Detailed · 4 bands' }).click();
+  await expect.poll(() => page.evaluate(() => window.eqFixture.requests.findLast(request => request.action === 'reference-detail')))
+    .toMatchObject({ generation: 3, detail: 'detailed' });
+  await reference.getByRole('button', { name: 'Tonal difference' }).click();
+  const comparison = page.getByRole('dialog', { name: 'Tonal difference' });
+  await expect(comparison.getByText('10 kHz', { exact: true })).toBeVisible();
+  await expect(comparison.getByText('+3.5 dB')).toBeVisible();
+  await expect(comparison.getByText('-2.2 dB')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(reference.getByRole('button', { name: 'Tonal difference' })).toBeFocused();
+  await expect(reference.getByRole('button', { name: 'Preview match' })).toBeEnabled();
+  expect((await settingsOf(page)).eqBands).toBeNull();
 });
 
 test('the EQ A/B toggle remembers both edited curves and keeps the selected one when ended', async ({ page }) => {

@@ -611,11 +611,15 @@ impl Lease {
             return Ok(());
         };
         if target.range.is_none()
-            && self
+            && (self
                 .geometry
                 .treatment
                 .can_retune_eq(&target.treatment, self.geometry.sample_rate)
-            && self.voice.retune_eq(target.treatment.clone())
+                || self
+                    .geometry
+                    .treatment
+                    .can_retune_dynamics(&target.treatment))
+            && self.voice.retune_in_stream(target.treatment.clone())
         {
             self.file = target.file;
             self.geometry.treatment = target.treatment;

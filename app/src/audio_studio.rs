@@ -7,11 +7,12 @@ use std::sync::{
     Arc, Mutex,
 };
 use tagrex_commands::audio_studio::{
-    AudioTreatment, CueEncoding, DiscogsProposal, DraftSegment, EqBand, ExportResult, ImportedCue,
-    OpenedRecording, PreviewComparison, PreviewMonitor, Progress, ProviderAnchor,
-    RecordingProgress, RepairChannel, RepairLearnKind, RepairLearning, RestoreResult, Review,
-    ReviewRequest, SpectralRepair, SpectrogramChannel, SpectrogramDetail, SpectrogramFocus,
-    SpectrumView, Studio, StudioError, TreatmentAnalysis, TreatmentProbe, TreatmentProbeOptions,
+    AudioTreatment, CueEncoding, DiscogsProposal, DraftSegment, EqBand, EqReferenceMatch,
+    ExportResult, ImportedCue, OpenedRecording, PreviewComparison, PreviewMonitor, Progress,
+    ProviderAnchor, RecordingProgress, RepairChannel, RepairLearnKind, RepairLearning,
+    RestoreResult, Review, ReviewRequest, SpectralRepair, SpectrogramChannel, SpectrogramDetail,
+    SpectrogramFocus, SpectrumView, Studio, StudioError, TreatmentAnalysis, TreatmentProbe,
+    TreatmentProbeOptions,
 };
 use tagrex_commands::ErrorDto;
 use tauri::{
@@ -577,18 +578,31 @@ pub(super) async fn audio_split_eq_match(
     id: String,
     range: tagrex_commands::audio_studio::FrameRange,
     reference: String,
-) -> Result<Vec<EqBand>, ErrorDto> {
+    include_details: Option<bool>,
+) -> Result<EqMatchReply, ErrorDto> {
     if window.label() != "main" {
         return Err(shell_error("Choose the reference from Split Studio."));
     }
     let studio = studio.inner().clone();
     EQ_MATCH
         .run_latest(&LATEST_EQ_MATCH, move |cancel| {
-            studio
-                .match_reference(&id, range, Path::new(&reference), || cancel.cancelled())
-                .map_err(shell_error)
+            let result = studio
+                .match_reference_details(&id, range, Path::new(&reference), || cancel.cancelled())
+                .map_err(shell_error)?;
+            Ok(if include_details == Some(true) {
+                EqMatchReply::Details(result)
+            } else {
+                EqMatchReply::Bands(result.balanced)
+            })
         })
         .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum EqMatchReply {
+    Bands(Vec<EqBand>),
+    Details(EqReferenceMatch),
 }
 
 #[tauri::command]

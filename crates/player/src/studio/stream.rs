@@ -340,7 +340,7 @@ impl Voice {
     pub(super) fn ended(&self) -> bool {
         self.shared.ended.load(Ordering::Acquire)
     }
-    pub(super) fn retune_eq(&self, target: PreparedTreatment) -> bool {
+    pub(super) fn retune_in_stream(&self, target: PreparedTreatment) -> bool {
         self.shared.retune.submit(target)
     }
 
@@ -599,7 +599,7 @@ impl Job {
             return Err("The recording sample rate changed".into());
         }
         let mut failure = None;
-        let retunable = self.decode.loop_start.is_none() && treatment.can_stream_eq();
+        let retunable = self.decode.loop_start.is_none() && treatment.can_stream_retune();
         let processor = LiveProcessor::new(
             processor,
             treatment.clone(),

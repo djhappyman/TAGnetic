@@ -1,4 +1,4 @@
-//! An EQ parameter edit can reuse the decoder and its dry history. It is
+//! EQ and Dynamics parameter edits can reuse the decoder and its dry history. Each edit is
 //! applied by the producer before the next packet reaches the speaker.
 use std::{collections::VecDeque, sync::Mutex};
 use tagrex_audio_workbench::{
@@ -237,6 +237,52 @@ mod tests {
         assert!(live.previous.is_none());
         live.retune(&slot, source, input.len() as u64, true);
         assert!(!slot.submit(before));
+    }
+
+    #[test]
+    fn compressor_edits_keep_a_single_stream_and_report_reduction_before_the_next_edit() {
+        let source = SourceInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 96_000,
+            bits_per_sample: Some(16),
+        };
+        let prepare = |threshold| {
+            PreparedTreatment::preview(
+                AudioTreatment {
+                    compressor_enabled: Some(threshold != 0),
+                    compressor_db: threshold,
+                    compressor_ratio: 4.0,
+                    compressor_attack_ms: 0.1,
+                    ..AudioTreatment::default()
+                },
+                source,
+            )
+            .unwrap()
+        };
+        let before = prepare(0);
+        let compressed = prepare(-24);
+        assert!(before.can_stream_retune());
+        assert!(before.can_retune_dynamics(&compressed));
+        assert!(compressed.can_retune_dynamics(&prepare(-36)));
+        let slot = RetuneSlot::default();
+        slot.enable();
+        let mut live = LiveProcessor::new(before.processor(source).unwrap(), before, source, true);
+        let input = vec![1_000_000_000; 4096];
+        let mut output = Vec::new();
+        live.process(&input, &mut output, true);
+        assert_eq!(output, input);
+        assert!(slot.submit(compressed));
+        live.retune(&slot, source, 2048, false);
+        let readings = live.process(&input, &mut output, true).unwrap();
+        assert_eq!(output.len(), input.len());
+        assert!(output[0] > 990_000_000);
+        assert!(output.last().unwrap() < &500_000_000);
+        assert!(readings.reduction < -6.0);
+        assert!(slot.submit(prepare(-36)));
+        live.retune(&slot, source, 4096, false);
+        let stronger = live.process(&input, &mut output, true).unwrap();
+        assert!(stronger.reduction < readings.reduction - 8.0);
     }
 
     #[test]

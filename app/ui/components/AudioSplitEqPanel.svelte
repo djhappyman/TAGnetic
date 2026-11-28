@@ -4,7 +4,7 @@
   import { cubicOut } from 'svelte/easing';
   import { fade } from 'svelte/transition';
   import { devicePixelRatio } from 'svelte/reactivity/window';
-  import { Activity, AudioLines, Check, ChevronRight, Headphones, Power, SlidersHorizontal, Snowflake, WandSparkles } from '@lucide/svelte';
+  import { Activity, AudioLines, Check, ChevronRight, Headphones, Power, Settings2, SlidersHorizontal, Snowflake, WandSparkles } from '@lucide/svelte';
   import { Button as GraphButton } from '@ui-sdk/svelte/button';
   import type { ChangeDetails } from '@ui-sdk/core';
   import { createMenuController, Menu, MenuCheckboxItem, MenuContent, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuShortcut, MenuSub, MenuSubContent, MenuSubTrigger, type MenuOpenChangeReason } from '@ui-sdk/svelte/menu';
@@ -12,7 +12,9 @@
   import { createSelectController, Select, SelectContent, SelectItem, SelectTrigger } from '@ui-sdk/svelte/select';
   import Button from './AudioSplitButton.svelte';
   import EqDial from './AudioSplitEqDial.svelte';
+  import { analyzerRanges, analyzerReleaseLabels, analyzerTilts, defaultAnalyzerSettings, readAnalyzerSettings, saveAnalyzerSettings, type AnalyzerSettings } from '../js/audio-eq-analyzer';
   import { eqGainLimit, eqGainStep, eqSpectralShape, roundEqDb } from '../js/audio-eq-range.js';
+  import { eqNoteReadout, snapEqNote } from '../js/audio-eq-notes';
   import { maxEqBands, noTreatment, treatmentNumbers, type AudioTreatment, type EqChannel } from '../js/audio-treatment';
   import {
     eqBandPatch, eqFrequencyRange, eqSoloRange, eqWidthRange, findEqNode,
@@ -24,15 +26,16 @@
     type AnalyzerView, type EqChannelDomain, type EqView, type PlotBounds, type TreatmentProbe,
   } from '../js/audio-treatment-plot';
   import type { FrameRange } from '../js/audio-split';
-  import type { PreviewBand, ToolAction, ToolSnapshot } from '../js/audio-tools-window';
+  import type { EqMatchDetail, PreviewBand, ToolAction, ToolSnapshot } from '../js/audio-tools-window';
 
-  let { snapshot, probe, mode, onmode, onedit, onaction, onanalyzer, onlearn }: {
+  let { snapshot, probe, mode, onmode, onedit, onaction, onanalyzer, onlearn, onmatchdetail }: {
     snapshot: ToolSnapshot | null;
     probe: TreatmentProbe | null;
     mode: string | null;
     onmode: (mode: string | null) => void;
     onanalyzer: (view: AnalyzerView) => void;
     onlearn: (index: number) => void;
+    onmatchdetail: (detail: EqMatchDetail) => void;
     onedit: (patch: Partial<AudioTreatment>, gesture?: string) => void;
     onaction: (action: ToolAction, range?: FrameRange, band?: PreviewBand) => void;
   } = $props();
@@ -80,19 +83,20 @@
   const bandMenu = createMenuController();
   const outputSpec = treatmentNumbers.eqOutputDb;
   const strengthSpec = treatmentNumbers.eqStrength;
-  const spectrum = createSpectrumMotion();
   const shapes = Object.keys(legacyEqBands) as EqShape[];
   const channels = { stereo: 'Stereo', left: 'Left only', right: 'Right only', mid: 'Centre', side: 'Sides' } satisfies Record<EqChannel, string>;
   const curveLabels = { stereo: 'Stereo', left: 'Left', right: 'Right', mid: 'Centre', side: 'Sides' } satisfies Record<EqChannel, string>;
   const channelDomains = { 'left-right': 'Left / Right', 'centre-sides': 'Centre / Sides' };
   const analyzerViews = { before: 'Before', after: 'After', both: 'Both', off: 'Off' };
+  const matchDetails = { broad: 'Broad', balanced: 'Balanced', detailed: 'Detailed' } satisfies Record<EqMatchDetail, string>;
   const meterTicks = [0, -12, -24, -36, -48, -60];
   const meterFloor = -60;
   const editorGap = 8;
   const neutralClickRadius = 4;
   const addClickRadius = 26;
   const nodeHitRadius = 19;
-  const gainRanges = [6, 12, 24] as const;
+  const gainRanges = [3, 6, 12, 24] as const;
+  const frequencyScales = { hz: 'Hz', notes: 'Notes', snap: 'Notes + snap' };
   let root: HTMLElement;
   let width = $state(0);
   let height = $state(0);
@@ -102,6 +106,8 @@
   let box = $state.raw<SelectionBox>();
   let group = $state.raw<{ sourceId: string; primary: string; keys: string[] }>();
   let analyzer = $state<AnalyzerView>('both');
+  let analyzerSettings = $state.raw(readAnalyzerSettings());
+  const spectrum = createSpectrumMotion(() => analyzerSettings.release);
   let frozenReadings = $state.raw<{ sourceId: string; probe: TreatmentProbe; automatic?: boolean }>();
   let plottedSpectrum: TreatmentProbe | null = null;
   let grabHover: { x: number; y: number; probe: TreatmentProbe; timer: ReturnType<typeof setTimeout> } | undefined;
@@ -125,10 +131,13 @@
   let dynamicsGesture = $state.raw<{ key: string; handle: boolean; amount: number }>();
   let editorWidth = $state(0);
   const analyzerControl = createSelectController();
+  const analyzerOptionsControl = createPopoverController();
   const gainRangeControl = createSelectController();
+  const frequencyScaleControl = createSelectController();
   const curveViewControl = createSelectController();
   let curveView = $state.raw<{ sourceId: string; band: string | null; domain: EqChannelDomain }>();
   let view = $state.raw<EqView>({ start: 0, end: 1, gainRange: 24 });
+  let frequencyScale = $state<keyof typeof frequencyScales>('hz');
   let rulerDrag: RulerDrag | undefined;
   let rulerFrame = 0;
   let pendingView: EqView | undefined;
@@ -198,9 +207,10 @@
       if (db > -80 && db > levels[start - 1] && db > levels[end + 1]) {
         const hz = Math.sqrt(frozen.frequencies[start] * frozen.frequencies[end]);
         const x = frequencyX(hz, bounds, rate);
-        if (x >= bounds.left && x <= bounds.right) {
+        const y = spectrumY(db, bounds, analyzerSettings, hz);
+        if (x >= bounds.left && x <= bounds.right && y < bounds.bottom) {
           const q = spectrumPeakQ(levels, frozen.frequencies, start, end);
-          candidates.push({ hz, db, x, y: spectrumY(db, bounds), q });
+          candidates.push({ hz, db, x, y, q });
         }
       }
       start = end + 1;
@@ -271,7 +281,7 @@
     const live = liveTreatment;
     const measured = graphProbe;
     const eqOpacity = grabMotion.current;
-    const options = { eqOpacity, analyzer, selectedBand, bands, ghostBand, view, appearance, bandSelection: highlighted.size > 0, channelDomain: curveDomain };
+    const options = { eqOpacity, analyzer, analyzerSettings, selectedBand, bands, ghostBand, view, appearance, bandSelection: highlighted.size > 0, channelDomain: curveDomain };
     // Drag edits are already paced by the display. Deferring again leaves the curve a frame behind the node.
     return spectrum(measured, playing && !frozen && !prefersReducedMotion.current, reading => {
       plottedSpectrum = reading;
@@ -303,13 +313,13 @@
     return { x: frequencyX(hz, bounds, rate), y: gainY(db, bounds) };
   }
 
-  function movingNode(node: EqNode, x: number, y: number, geometry = bounds) {
+  function movingNode(node: EqNode, hz: number, y: number, geometry = bounds) {
     let gainDb = node.gainDb;
     if (supportsGain(node)) {
       const initialY = gainY(node.gainDb, geometry);
       gainDb = roundEqDb(node.gainDb + yGain(y, geometry, false) - yGain(initialY, geometry));
     }
-    return { ...node, hz: xFrequency(x, geometry, rate), gainDb };
+    return { ...node, hz, gainDb };
   }
 
   function plotCandidate(x: number, y: number): EqNode | undefined {
@@ -321,7 +331,20 @@
     const highEdge = Math.min(12000, xFrequency(bounds.right, plotBounds(width, height), rate) * 0.8);
     const shape = hz <= 60 ? (neutral ? 'low' : 'bass') : hz >= highEdge ? (neutral ? 'high' : 'treble') : 'bell';
     const gainDb = neutral ? 0 : roundEqDb(yGain(y, bounds));
-    return { ...legacyEqNode(noTreatment, shape), hz, gainDb, adaptiveQ: shape === 'bell', extra: {} };
+    return { ...legacyEqNode(noTreatment, shape), hz: newBandFrequency(hz), gainDb, adaptiveQ: shape === 'bell', extra: {} };
+  }
+
+  function newBandFrequency(hz: number) {
+    return frequencyScale === 'snap'
+      ? snapEqNote(hz, xFrequency(bounds.left, bounds, rate), xFrequency(bounds.right, bounds, rate)) ?? hz
+      : hz;
+  }
+
+  function setFrequencyScale(value: string | null) {
+    if (value !== 'hz' && value !== 'notes' && value !== 'snap') return;
+    frequencyScale = value;
+    view = { ...view, notes: value !== 'hz' };
+    ghost = undefined;
   }
 
   function clickPlot(event: MouseEvent) {
@@ -671,13 +694,13 @@
   function hoverSpectrum(event: PointerEvent) {
     const sourceId = snapshot?.sourceId;
     const reading = plottedSpectrum;
-    if (!sourceId || !reading || !playing || frozen || !canAdd || soloed || rulerDrag
+    if (!analyzerSettings.autoGrab || !sourceId || !reading || !playing || frozen || !canAdd || soloed || rulerDrag
       || event.pointerType !== 'mouse' || event.buttons || !hasAnalyzerTrace(reading, analyzer)) {
       clearGrabHover();
       return;
     }
     const { offsetX: x, offsetY: y } = event;
-    if (!spectrumTraceNear(x, y, bounds, rate, reading.frequencies, grabLevels(reading))) {
+    if (!spectrumTraceNear(x, y, bounds, rate, reading.frequencies, grabLevels(reading), analyzerSettings)) {
       clearGrabHover();
       return;
     }
@@ -689,7 +712,7 @@
     const timer = setTimeout(() => {
       const candidate = grabHover?.probe;
       grabHover = undefined;
-      if (!candidate || !playing || frozen || drag || soloed || marquee || rulerDrag || peakDrag
+      if (!analyzerSettings.autoGrab || !candidate || !playing || frozen || drag || soloed || marquee || rulerDrag || peakDrag
         || sourceId !== snapshot?.sourceId || !canAdd || !hasAnalyzerTrace(candidate, analyzer)) return;
       frozenReadings = { sourceId, probe: candidate, automatic: true };
       ghost = undefined;
@@ -703,6 +726,26 @@
     const next = view as AnalyzerView;
     if (frozen && !hasAnalyzerTrace(frozen, next)) freezeSpectrum();
     analyzer = next;
+  }
+
+  function changeAnalyzerSettings(patch: Partial<AnalyzerSettings>) {
+    resumeGrab();
+    analyzerSettings = { ...analyzerSettings, ...patch };
+    saveAnalyzerSettings(analyzerSettings);
+  }
+
+  function chooseSpectrumRange(value: string | null) {
+    const range = analyzerRanges.find(range => String(range) === value);
+    if (range !== undefined) changeAnalyzerSettings({ range });
+  }
+
+  function chooseSpectrumTilt(value: string | null) {
+    const tilt = analyzerTilts.find(tilt => String(tilt) === value);
+    if (tilt !== undefined) changeAnalyzerSettings({ tilt });
+  }
+
+  function chooseSpectrumRelease(value: string | null) {
+    if (value === 'fast' || value === 'balanced' || value === 'slow') changeAnalyzerSettings({ release: value });
   }
 
   function freezeSpectrum() {
@@ -901,7 +944,7 @@
     return current.moved && (dx !== 0 || dy !== 0);
   }
 
-  function moveGroup(members: EqNode[], ratio: number, gainDelta: number, anchorGain: number) {
+  function groupLimits(members: EqNode[]) {
     let minimumRatio = 0;
     let maximumRatio = Infinity;
     let largestGain = 0;
@@ -911,6 +954,18 @@
       maximumRatio = Math.min(maximumRatio, max / member.hz);
       if (supportsGain(member)) largestGain = Math.max(largestGain, Math.abs(member.gainDb));
     }
+    return { minimumRatio, maximumRatio, largestGain };
+  }
+
+  function snappedAnchor(node: EqNode, members: EqNode[], hz: number, direction?: -1 | 1, geometry?: PlotBounds) {
+    const { minimumRatio, maximumRatio } = groupLimits(members);
+    const minimum = Math.max(minimumRatio * node.hz, geometry ? xFrequency(geometry.left, geometry, rate) : 0);
+    const maximum = Math.min(maximumRatio * node.hz, geometry ? xFrequency(geometry.right, geometry, rate) : Infinity);
+    return snapEqNote(hz, minimum, maximum, direction) ?? node.hz;
+  }
+
+  function moveGroup(members: EqNode[], ratio: number, gainDelta: number, anchorGain: number) {
+    const { minimumRatio, maximumRatio, largestGain } = groupLimits(members);
     const scale = Math.max(minimumRatio, Math.min(maximumRatio, ratio));
     const amplitude = largestGain ? Math.max(0, Math.min(eqGainLimit / largestGain, 1 + gainDelta / (anchorGain || largestGain))) : 1;
     return members.map(member => ({ ...member, hz: member.hz * scale,
@@ -921,16 +976,21 @@
     if (current.sourceId !== snapshot?.sourceId) return;
     const { node, members, bounds: geometry } = current;
     const origin = gainY(supportsGain(node) ? node.gainDb : 0, geometry);
+    let hz = xFrequency(current.targetX, geometry, rate);
+    if (frequencyScale === 'snap') {
+      const movedHorizontally = current.targetX !== frequencyX(node.hz, geometry, rate);
+      hz = movedHorizontally ? snappedAnchor(node, members, hz, undefined, geometry) : node.hz;
+    }
     let changed: EqNode[];
     if (current.kind === 'dynamic') {
       const change = node.dynamic ? yGain(origin, geometry) - yGain(current.targetY, geometry, false) : (current.targetY - origin) / 4;
-      const moved = node.dynamic ? moveGroup(members, xFrequency(current.targetX, geometry, rate) / node.hz, 0, node.gainDb) : members;
+      const moved = node.dynamic ? moveGroup(members, hz / node.hz, 0, node.gainDb) : members;
       changed = moved.map(member => member.key === node.key
         ? dynamicRange(member, (node.dynamic?.amountDb ?? 0) + change) : member);
     } else if (members.length > 1) {
       const gain = yGain(current.targetY, geometry, false) - yGain(origin, geometry);
-      changed = moveGroup(members, xFrequency(current.targetX, geometry, rate) / node.hz, gain, yGain(origin, geometry));
-    } else changed = [movingNode(node, current.targetX, current.targetY, geometry)];
+      changed = moveGroup(members, hz / node.hz, gain, yGain(origin, geometry));
+    } else changed = [movingNode(node, hz, current.targetY, geometry)];
     if (!sendBands(changed, current.gesture)) return;
     current.applied = true;
     if (mode !== node.key) selectGroup(current.kind === 'dynamic' && selectedKeys.has(node.key)
@@ -1057,12 +1117,14 @@
     const direction = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? 1 : -1;
     const vertical = event.key === 'ArrowUp' || event.key === 'ArrowDown';
     const members = selectedKeys.has(node.key) ? nodes.filter(item => selectedKeys.has(item.key)) : [node];
+    const ratio = frequencyScale === 'snap' ? snappedAnchor(node, members, node.hz, direction) / node.hz
+      : (event.shiftKey ? 1.015 : 1.1) ** direction;
     if (members.length > 1) {
-      sendBands(moveGroup(members, vertical ? 1 : (event.shiftKey ? 1.015 : 1.1) ** direction,
+      sendBands(moveGroup(members, vertical ? 1 : ratio,
         vertical ? direction * (event.shiftKey ? eqGainStep : 0.5) : 0, node.gainDb));
     } else if (supportsGain(node) && vertical) {
       sendBand({ ...node, gainDb: node.gainDb + direction * (event.shiftKey ? eqGainStep : 0.5) });
-    } else sendBand({ ...node, hz: node.hz * (event.shiftKey ? 1.015 : 1.1) ** direction });
+    } else if (ratio !== 1) sendBand({ ...node, hz: node.hz * ratio });
   }
 
   function adjustWheel(event: WheelEvent, node: EqNode, current?: Drag) {
@@ -1285,12 +1347,15 @@
         {@const spot = position(node)}
         {@const gesture = dynamicsGesture?.key === node.key ? dynamicsGesture : undefined}
         {@const showDynamicsIcon = supportsDynamics(node.shape) && (gesture ? !gesture.handle : !node.dynamic)}
+        {@const noteId = id + '-pitch-' + node.key}
         <div class="node-anchor" class:flip={spot.x > width - 44} class:has-dynamics={showDynamicsIcon} class:selected={highlighted.has(node.key)}
           class:soloed={node.key === soloed} style:--node-x={spot.x + 'px'} style:--node-y={spot.y + 'px'} style:--band-color={bandColor(node)}>
+          {#if view.notes}<span id={noteId} class="sr-only">{Math.round(node.hz)} Hz · {eqNoteReadout(node.hz)}</span>{/if}
           <GraphButton type="button" data-eq-key={node.key} disabled={!canAdjust}
             class={['marker', { active: node.stored && !node.bypassed, bypassed: node.bypassed }]}
-            aria-label={node.name} aria-description={node.bypassed ? 'Bypassed' : node.stored ? 'Active' : 'Inactive'} aria-describedby={id + '-node-help'}
-            aria-pressed={highlighted.has(node.key)} title={node.name + ' · ' + Math.round(node.hz) + ' Hz' + (node.bypassed ? ' · Bypassed' : '') + ' · Enter to edit'}
+            aria-label={node.name} aria-description={node.bypassed ? 'Bypassed' : node.stored ? 'Active' : 'Inactive'}
+            aria-describedby={view.notes ? noteId + ' ' + id + '-node-help' : id + '-node-help'}
+            aria-pressed={highlighted.has(node.key)} title={node.name + ' · ' + Math.round(node.hz) + ' Hz' + (view.notes ? ' · ' + eqNoteReadout(node.hz) : '') + (node.bypassed ? ' · Bypassed' : '') + ' · Enter to edit'}
             onclick={event => { if (event.detail === 0) selectNode(node, false, event); }} ondblclick={event => doubleClickNode(event, node)}
             onpointerenter={() => ghost = undefined}
             onpointerdown={event => startDrag(event, node)} onpointermove={move}
@@ -1335,17 +1400,18 @@
         <span class="drag-readout" aria-hidden="true" style:left={Math.max(80, Math.min(width - 80, spot.x)) + 'px'}
           style:top={spot.y < bounds.top + 26 ? spot.y + 22 + 'px' : spot.y - 40 + 'px'}>
           {Math.round(dragReadout.hz).toLocaleString()} Hz
+          {#if view.notes}{' · '}{eqNoteReadout(dragReadout.hz)}{/if}
           {#if dynamicsGesture}{' · '}{roundEqDb(-(dragReadout.dynamic?.amountDb ?? 0))} dB range
           {:else if supportsGain(dragReadout)}{' · '}{dragReadout.gainDb > 0 ? '+' : ''}{roundEqDb(dragReadout.gainDb)} dB{/if}
         </span>
       {/if}
       <GraphButton type="button" class="frequency-ruler" aria-label="Zoom or pan frequencies"
-        aria-description="Drag up to zoom, sideways to pan, or double-click to reset."
+        aria-description={(view.notes ? 'Musical note ruler. ' : '') + 'Drag up to zoom, sideways to pan, or double-click to reset.'}
         title="Drag vertically to zoom · Drag sideways to pan · Double-click to reset"
         style={'left:' + bounds.left + 'px;right:' + (width - bounds.right) + 'px;top:' + bounds.bottom + 'px'}
         disabled={!snapshot} onpointerdown={startRuler} onpointermove={moveRuler} onpointerup={finishRuler}
         onpointercancel={finishRuler} onlostpointercapture={finishRuler} ondblclick={resetRuler} onkeydown={rulerKeys}/>
-      <div class="gain-range" style:left={bounds.left + 'px'}>
+      <div class="graph-view-controls" style:left={bounds.left + 'px'}>
         <Select controller={gainRangeControl} value={String(view.gainRange)} onValueChange={value => {
           const gainRange = gainRanges.find(range => String(range) === value);
           if (gainRange) view = { ...view, gainRange };
@@ -1355,6 +1421,14 @@
             {#each gainRanges as range (range)}
               <SelectItem value={String(range)} label={'±' + range + ' dB'} data-slot="select-item">±{range} dB</SelectItem>
             {/each}
+          </SelectContent>
+        </Select>
+        <Select controller={frequencyScaleControl} value={frequencyScale} onValueChange={setFrequencyScale}>
+          <SelectTrigger class="range-trigger" aria-label="Frequency ruler display" title="Frequency ruler display">{frequencyScales[frequencyScale]}</SelectTrigger>
+          <SelectContent class="app-select-menu audio-tool-popup" align="start" sideOffset={4}>
+            <SelectItem value="hz" label="Frequencies (Hz)" data-slot="select-item">Frequencies (Hz)</SelectItem>
+            <SelectItem value="notes" label="Musical notes" data-slot="select-item">Musical notes</SelectItem>
+            <SelectItem value="snap" label="Musical notes and snap" data-slot="select-item">Musical notes and snap</SelectItem>
           </SelectContent>
         </Select>
       </div>
@@ -1509,7 +1583,7 @@
         <MenuItem destructive disabled={!node.stored} onSelect={() => { menuEditsValue = true; void removeBands([node]); }}>Remove band <MenuShortcut class="menu-trailing">Del</MenuShortcut></MenuItem>
       {:else}
         {#each shapes as shape (shape)}
-          <MenuItem disabled={!canAdd} onSelect={() => { menuEditsValue = true; add(shape, menuPoint ? xFrequency(menuPoint.x, bounds, rate) : undefined); }}>
+          <MenuItem disabled={!canAdd} onSelect={() => { menuEditsValue = true; add(shape, menuPoint ? newBandFrequency(xFrequency(menuPoint.x, bounds, rate)) : undefined); }}>
             Add {legacyEqBands[shape].name.toLowerCase()}
           </MenuItem>
         {/each}
@@ -1555,6 +1629,65 @@
           {/each}
         </SelectContent>
       </Select>
+      <Popover controller={analyzerOptionsControl}>
+        <PopoverTrigger class="analyzer-options-trigger" title="Analyzer settings" aria-label="Analyzer settings">
+          <Settings2 size={15} aria-hidden="true"/>
+        </PopoverTrigger>
+        <PopoverContent class="app-select-menu audio-tool-popup eq-analyzer-popup" side="top" align="end"
+          sideOffset={6} collisionPadding={10} aria-label="Analyzer settings">
+          <div class="analyzer-options">
+            <div class="analyzer-option">
+              <span>Range</span>
+              <Select value={String(analyzerSettings.range)} onValueChange={chooseSpectrumRange}>
+                <SelectTrigger class="analyzer-value" aria-label="Spectrum range">{analyzerSettings.range} dB</SelectTrigger>
+                <SelectContent class="app-select-menu audio-tool-popup" align="end" sideOffset={4}>
+                  {#each analyzerRanges as range (range)}
+                    <SelectItem value={String(range)} label={range + ' dB'} data-slot="select-item">{range} dB</SelectItem>
+                  {/each}
+                </SelectContent>
+              </Select>
+            </div>
+            <div class="analyzer-option">
+              <span>Tilt</span>
+              <Select value={String(analyzerSettings.tilt)} onValueChange={chooseSpectrumTilt}>
+                <SelectTrigger class="analyzer-value" aria-label="Spectrum tilt">{analyzerSettings.tilt} dB/oct</SelectTrigger>
+                <SelectContent class="app-select-menu audio-tool-popup" align="end" sideOffset={4}>
+                  {#each analyzerTilts as tilt (tilt)}
+                    <SelectItem value={String(tilt)} label={tilt + ' dB/oct'} data-slot="select-item">{tilt} dB/oct</SelectItem>
+                  {/each}
+                </SelectContent>
+              </Select>
+            </div>
+            <div class="analyzer-option">
+              <span>Release</span>
+              <Select value={analyzerSettings.release} onValueChange={chooseSpectrumRelease}>
+                <SelectTrigger class="analyzer-value" aria-label="Spectrum release">{analyzerReleaseLabels[analyzerSettings.release]}</SelectTrigger>
+                <SelectContent class="app-select-menu audio-tool-popup" align="end" sideOffset={4}>
+                  {#each Object.entries(analyzerReleaseLabels) as [value, label] (value)}
+                    <SelectItem {value} {label} data-slot="select-item">{label}</SelectItem>
+                  {/each}
+                </SelectContent>
+              </Select>
+            </div>
+            <div class="analyzer-option">
+              <span>Fill</span>
+              <div class="analyzer-chips" role="group" aria-label="Spectrum fills">
+                <Button variant="ghost" size="sm" aria-label="Fill Before trace" aria-pressed={analyzerSettings.fillBefore}
+                  onclick={() => changeAnalyzerSettings({ fillBefore: !analyzerSettings.fillBefore })}>Before</Button>
+                <Button variant="ghost" size="sm" aria-label="Fill After trace" aria-pressed={analyzerSettings.fillAfter}
+                  onclick={() => changeAnalyzerSettings({ fillAfter: !analyzerSettings.fillAfter })}>After</Button>
+              </div>
+            </div>
+            <div class="analyzer-option">
+              <Button variant="ghost" size="sm" class="analyzer-grab" aria-pressed={analyzerSettings.autoGrab}
+                title="Offer a peak to adjust when the pointer rests over the live spectrum"
+                onclick={() => changeAnalyzerSettings({ autoGrab: !analyzerSettings.autoGrab })}>Auto Grab</Button>
+              <Button variant="ghost" size="sm" title="Reset analyzer settings"
+                onclick={() => changeAnalyzerSettings(defaultAnalyzerSettings)}>Reset</Button>
+            </div>
+          </div>
+        </PopoverContent>
+      </Popover>
       <Button variant="ghost" size="icon-sm" aria-label={frozen ? 'Resume spectrum' : 'Freeze spectrum'}
         title={frozen ? 'Resume spectrum' : 'Freeze spectrum'} aria-pressed={Boolean(frozen)}
         disabled={!frozen && (!probe || !hasAnalyzerTrace(probe, analyzer))}
@@ -1574,6 +1707,42 @@
       {/if}
       <div class="reference-actions">
         {#if reference.status === 'ready'}
+          {#if reference.detail && reference.options && reference.options.length > 1}
+            <Select value={reference.detail} onValueChange={value => {
+              if (value === 'broad' || value === 'balanced' || value === 'detailed') onmatchdetail(value);
+            }}>
+              <SelectTrigger class="match-detail" aria-label="Match detail">{matchDetails[reference.detail]}</SelectTrigger>
+              <SelectContent class="app-select-menu audio-tool-popup" align="end" sideOffset={4}>
+                {#each reference.options as { detail, count } (detail)}
+                  {@const label = matchDetails[detail] + ' · ' + count + (count === 1 ? ' band' : ' bands')}
+                  <SelectItem value={detail} {label} data-slot="select-item">{label}</SelectItem>
+                {/each}
+              </SelectContent>
+            </Select>
+          {/if}
+          {#if reference.curve?.length}
+            <Popover>
+              <PopoverTrigger class="match-curve" aria-label="Tonal difference" title="Show tonal difference from the reference">
+                <Activity size={15} aria-hidden="true"/>
+              </PopoverTrigger>
+              <PopoverContent class="app-select-menu audio-tool-popup" side="top" align="end" sideOffset={6} collisionPadding={10}
+                aria-label="Tonal difference">
+                <div class="reference-curve">
+                  <strong>Reference − source</strong>
+                  <p>Level-matched difference, shown within ±8 dB</p>
+                  {#each reference.curve as { hz, db } (hz)}
+                    <div class="reference-point">
+                      <span>{hz >= 1000 ? hz / 1000 + ' kHz' : hz + ' Hz'}</span>
+                      <div class="reference-bar" aria-hidden="true" style:--amount={Math.min(8, Math.abs(db)) / 8 * 50 + '%'}>
+                        <span class:down={db < 0}></span>
+                      </div>
+                      <span>{db > 0 ? '+' : ''}{db.toFixed(1)} dB</span>
+                    </div>
+                  {/each}
+                </div>
+              </PopoverContent>
+            </Popover>
+          {/if}
           <Button size="sm" variant="ghost" aria-pressed={reference.preview ?? false}
             title="Hear and edit the suggested curve before keeping it"
             onclick={() => onaction('reference-preview')}>Preview match</Button>
@@ -1672,12 +1841,12 @@
   }
   .plot :global(.frequency-ruler:active) { cursor:grabbing; }
   .plot :global(.frequency-ruler:focus-visible) { outline:none; background:var(--sel-tint); }
-  .gain-range { position:absolute; z-index:2; top:0; }
-  .gain-range :global(.range-trigger) {
+  .graph-view-controls { position:absolute; z-index:2; top:0; display:flex; gap:var(--sp-1); }
+  .graph-view-controls :global(.range-trigger) {
     display:block; padding:0 6px; height:23px; border:0; border-radius:var(--r-compact);
     background:transparent; color:var(--muted); font:10px var(--font-literal);
   }
-  .gain-range :global(.range-trigger:is(:hover,:focus-visible,[aria-expanded=true])) { background:var(--sel-tint); color:var(--text); }
+  .graph-view-controls :global(.range-trigger:is(:hover,:focus-visible,[aria-expanded=true])) { background:var(--sel-tint); color:var(--text); }
   .plot :global(.frozen-peak) {
     position:absolute; z-index:1; transform:translate(-50%, -50%); display:grid; place-items:center;
     width:25px; height:25px; border:0; border-radius:50%; padding:0;
@@ -1691,13 +1860,13 @@
     background:var(--sel-tint); outline:none;
   }
   .plot :global(.frozen-peak[data-grabbed=true]) { cursor:grabbing; }
-  .curve-key, .gain-range, .band-editor { transition:opacity 180ms ease-out; }
-  .plot.spectrum-grab :is(.node-anchor, .band-editor, .curve-key, .gain-range) {
+  .curve-key, .graph-view-controls, .band-editor { transition:opacity 180ms ease-out; }
+  .plot.spectrum-grab :is(.node-anchor, .band-editor, .curve-key, .graph-view-controls) {
     opacity:.13; pointer-events:none;
   }
   .plot.spectrum-grab :global(.frozen-peak) { z-index:8; }
   @media (prefers-reduced-motion: reduce) {
-    .plot :is(.node-anchor, .band-editor, .curve-key, .gain-range) { transition:none; }
+    .plot :is(.node-anchor, .band-editor, .curve-key, .graph-view-controls) { transition:none; }
   }
   .node-anchor {
     position:absolute; inset:0 auto auto 0; z-index:3;
@@ -1801,8 +1970,17 @@
   .band-editor :global(.spectral-mode[aria-pressed=true]) { background:var(--sel-tint); color:var(--accent-ink); }
   .reference { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:var(--sp-1) var(--sp-2); font-size:var(--text-xs); color:var(--muted); }
   .reference > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
-  .reference-actions { display:flex; align-items:center; gap:var(--sp-1); }
+  .reference-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-1); }
   .reference-actions :global([aria-pressed=true]) { background:var(--sel-tint); color:var(--accent-ink); }
+  .reference-actions :global(.match-curve) { inline-size:28px; block-size:28px; display:grid; place-items:center; border:0; border-radius:var(--r-compact); background:transparent; color:var(--muted); }
+  .reference-curve { min-width:220px; padding:var(--sp-1); font-size:var(--text-xs); }
+  .reference-curve p { margin:0 0 var(--sp-1); color:var(--muted); }
+  .reference-point { display:grid; grid-template-columns:6ch minmax(76px, 1fr) 7ch; align-items:center; gap:var(--sp-2); min-height:18px; font-variant-numeric:tabular-nums; }
+  .reference-point > :last-child { text-align:right; }
+  .reference-bar { position:relative; height:6px; border-radius:var(--r-pill); background:var(--row-hover); }
+  .reference-bar::before { content:''; position:absolute; inset-block:0; inset-inline-start:50%; width:1px; background:var(--muted); }
+  .reference-bar span { position:absolute; inset-block:0; inset-inline-start:50%; inline-size:var(--amount); background:var(--accent); border-radius:var(--r-pill); }
+  .reference-bar span.down { inset-inline-start:auto; inset-inline-end:50%; background:var(--muted); }
   .eq-footer { min-height:28px; display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-1) var(--sp-3); }
   .eq-actions { display:flex; align-items:center; gap:var(--sp-1); }
   .monitor-actions { margin-inline-start:auto; }
@@ -1817,6 +1995,12 @@
     color:var(--accent-ink); background:var(--sel-tint);
   }
   .eq-actions > :global(button:focus-visible) { outline:2px solid var(--accent); outline-offset:1px; }
+  .analyzer-options { min-width:200px; display:grid; gap:var(--sp-1); padding:var(--sp-1); color:var(--muted); font-size:var(--text-xs); }
+  .analyzer-option { display:flex; justify-content:space-between; align-items:center; gap:var(--sp-3); }
+  .analyzer-option :global(button) { min-height:28px; border-radius:var(--r-compact); }
+  .analyzer-option :global(.analyzer-value) { min-width:96px; justify-content:space-between; }
+  .analyzer-chips { display:flex; gap:var(--sp-1); }
+  .analyzer-option :global([aria-pressed=true]) { background:var(--sel-tint); color:var(--accent-ink); }
   @media (max-width:460px) {
     .band-editor { --eq-dial-size:30px; --eq-dial-width:49px; padding:var(--sp-1); padding-inline-start:28px; }
     .gain-stack { --eq-dial-width:60px; --eq-gain-disc:36px; --eq-range-disc:52px; }

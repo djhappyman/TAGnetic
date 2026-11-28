@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { noTreatment, readTreatment, sameTreatment } from '../../app/ui/js/audio-treatment.ts';
+import { defaultAnalyzerSettings } from '../../app/ui/js/audio-eq-analyzer.ts';
 import {
-  createSpectrumMotion, eqResponse, frequencyX, gainY, levelX, levelY, plotBounds, xFrequency, xLevel, yGain, yLevel,
+  createSpectrumMotion, eqResponse, frequencyX, gainY, levelX, levelY, plotBounds, spectrumTraceNear, spectrumY, xFrequency, xLevel, yGain, yLevel,
 } from '../../app/ui/js/audio-treatment-plot.ts';
 
 function closeTo(actual, expected, tolerance = 0.0001) {
@@ -138,6 +139,19 @@ test('pointer transforms match the rendered scales on desktop and compact plots'
 });
 
 
+test('spectrum range and tilt share their display geometry with pointer hit testing', () => {
+  const bounds = plotBounds(650, 350, 'eq');
+  const settings = { ...defaultAnalyzerSettings, tilt: 6, range: 48 };
+  const frequencies = [250, 1000, 2000, 4000];
+  const levels = [-32, -32, -32, -32];
+  closeTo(spectrumY(-32, bounds, settings, 2000), spectrumY(-26, bounds, { ...settings, tilt: 0 }));
+  closeTo(spectrumY(-32, bounds, settings, 1000), spectrumY(-32, bounds, { ...settings, tilt: 0 }));
+  closeTo(spectrumY(-48, bounds, settings), bounds.bottom);
+  const x = frequencyX(2000, bounds, rate);
+  assert.equal(spectrumTraceNear(x, spectrumY(-32, bounds, settings, 2000), bounds, rate, frequencies, levels, settings), true);
+  assert.equal(spectrumTraceNear(x, spectrumY(-32, bounds), bounds, rate, frequencies, levels, settings), false);
+});
+
 test('EQ spectrum moves between measured playback snapshots and stays still when paused', t => {
   let time = 100;
   let nextFrame = 1;
@@ -193,5 +207,15 @@ test('EQ spectrum moves between measured playback snapshots and stays still when
   const otherGrid = { ...next, frequencies: [20, 100] };
   motion(otherGrid, true, paint);
   assert.equal(shown, otherGrid);
+  assert.equal(frames.size, 0);
+
+  const slow = createSpectrumMotion(() => 'slow');
+  slow(initial, true, paint);
+  slow(next, true, paint);
+  advance(43);
+  assert.equal(shown.original[0], next.original[0]);
+  assert.ok(shown.original[1] > next.original[1] && shown.original[1] < initial.original[1]);
+  advance(137);
+  assert.equal(shown, next);
   assert.equal(frames.size, 0);
 });

@@ -1,9 +1,11 @@
 import { bellQuality, eqFrequencyLimit, eqGainLimit, eqSpectralShape } from './audio-eq-range.js';
-import type { AudioTreatment, EqBand, EqChannel } from './audio-treatment';
-import type { DynamicsMode, DynamicsPlotOptions } from './audio-dynamics';
+import { defaultAnalyzerSettings, type AnalyzerSettings } from './audio-eq-analyzer.ts';
+import { eqNoteHz, eqNoteName, eqPitch } from './audio-eq-notes.ts';
+import { compressorActive, type AudioTreatment, type EqBand, type EqChannel } from './audio-treatment.ts';
+import { dynamicsHistorySeconds, dynamicsTraceOpacity, type DynamicsMode, type DynamicsPlotOptions } from './audio-dynamics.ts';
 
 export type TreatmentPlotMode = 'eq' | 'dynamics' | 'repair';
-export type EqView = { start: number; end: number; gainRange: 6 | 12 | 24 };
+export type EqView = { start: number; end: number; gainRange: 3 | 6 | 12 | 24; notes?: boolean };
 export type PlotBounds = { left: number; right: number; top: number; bottom: number; eq?: EqView };
 export type SpectrogramFocus = { lowHz: number; highHz: number };
 type SpectralResponse = {
@@ -25,6 +27,11 @@ export type TreatmentProbe = {
   outputPeak?: number;
   outputOverload?: boolean;
   fromPlayback?: boolean;
+  playbackFrame?: number;
+  playbackSequence?: number;
+  playbackMonitor?: string;
+  playbackOriginal?: boolean;
+  outputChannelPeaks?: readonly [number, number];
   detector?: number;
   gateReduction?: readonly number[];
   dynamicEqMix?: readonly number[];
@@ -54,11 +61,12 @@ export type TreatmentProbe = {
 
 type ProbeTween = (progress: number) => TreatmentProbe;
 
-function createProbeMotion(duration: number, prepare: (from: TreatmentProbe, to: TreatmentProbe) => ProbeTween | undefined) {
+function createProbeMotion(timing: number | (() => number), prepare: (from: TreatmentProbe, to: TreatmentProbe, duration: number) => ProbeTween | undefined) {
   let target: TreatmentProbe | null = null;
   let shown: TreatmentProbe | null = null;
   let tween: ProbeTween | undefined;
   let start = 0;
+  let duration = 0;
   return (measured: TreatmentProbe | null, animate: boolean, paint: (probe: TreatmentProbe | null) => void, defer = false) => {
     if (!measured || !animate) {
       shown = target = measured;
@@ -72,7 +80,8 @@ function createProbeMotion(duration: number, prepare: (from: TreatmentProbe, to:
     }
     const now = performance.now();
     if (measured !== target) {
-      tween = shown ? prepare(shown, measured) : undefined;
+      duration = typeof timing === 'function' ? timing() : timing;
+      tween = shown ? prepare(shown, measured, duration) : undefined;
       target = measured;
       start = now;
     }
@@ -132,8 +141,11 @@ export function createMeterMotion() {
   });
 }
 
-export function createSpectrumMotion() {
-  return createProbeMotion(43, (from, to) => {
+export function createSpectrumMotion(release = () => defaultAnalyzerSettings.release) {
+  const attackMs = 43;
+  const releaseMs = { fast: 18, balanced: attackMs, slow: 180 };
+  const eased = (progress: number) => 1 - (1 - Math.min(1, progress)) ** 2;
+  return createProbeMotion(() => Math.max(attackMs, releaseMs[release()]), (from, to, duration) => {
     const bins = to.frequencies.length;
     const comparable = bins > 0 && from.frequencies.length === bins &&
       to.frequencies.every((hz, index) => hz === from.frequencies[index]);
@@ -151,13 +163,23 @@ export function createSpectrumMotion() {
     const dynamicEqMix = mixesChanged ? new Array<number>(nextMix.length) : undefined;
     const view = { ...to, original: original ?? to.original, treated: treated ?? to.treated,
       dynamicEqMix: dynamicEqMix ?? to.dynamicEqMix };
+    const fallMs = releaseMs[release()];
     return progress => {
-      const weight = 1 - (1 - progress) ** 2;
-      if (original) for (let index = 0; index < bins; index++) original[index] = blendLevel(from.original[index], to.original[index], weight);
-      if (treated) for (let index = 0; index < bins; index++) treated[index] = blendLevel(from.treated[index], to.treated[index], weight);
+      const rise = eased(progress * duration / attackMs);
+      const fall = eased(progress * duration / fallMs);
+      if (original) for (let index = 0; index < bins; index++) {
+        const previous = from.original[index];
+        const next = to.original[index];
+        original[index] = blendLevel(previous, next, next < previous ? fall : rise);
+      }
+      if (treated) for (let index = 0; index < bins; index++) {
+        const previous = from.treated[index];
+        const next = to.treated[index];
+        treated[index] = blendLevel(previous, next, next < previous ? fall : rise);
+      }
       if (dynamicEqMix) {
         for (let index = 0; index < nextMix.length; index++) {
-          dynamicEqMix[index] = blendLevel(lastMix[index] ?? 0, nextMix[index], weight);
+          dynamicEqMix[index] = blendLevel(lastMix[index] ?? 0, nextMix[index], rise);
         }
       }
       return view;
@@ -169,7 +191,7 @@ type Coefficients = { numerator: readonly [number, number, number]; denominator:
 export type AnalyzerView = 'before' | 'after' | 'both' | 'off';
 type ColoredEqBand = { band: EqBand; color: string; selected: boolean };
 export type EqChannelDomain = 'left-right' | 'centre-sides';
-type EqPlotOptions = { eqOpacity?: number; appearance?: object; analyzer?: AnalyzerView; selectedBand?: EqBand; bands?: readonly ColoredEqBand[]; ghostBand?: EqBand; dynamicMix?: readonly number[]; spectralResponse?: readonly SpectralResponse[]; view?: EqView; bandSelection?: boolean; channelDomain?: EqChannelDomain };
+type EqPlotOptions = { eqOpacity?: number; appearance?: object; analyzer?: AnalyzerView; analyzerSettings?: AnalyzerSettings; selectedBand?: EqBand; bands?: readonly ColoredEqBand[]; ghostBand?: EqBand; dynamicMix?: readonly number[]; spectralResponse?: readonly SpectralResponse[]; view?: EqView; bandSelection?: boolean; channelDomain?: EqChannelDomain };
 
 export function eqChannelDomain(channel?: EqChannel): EqChannelDomain | undefined {
   if (channel === 'left' || channel === 'right') return 'left-right';
@@ -185,7 +207,7 @@ export function eqResponseChannels(bands: readonly EqBand[], selected?: EqChanne
   return selected === pair[1] ? [pair[1], pair[0]] : pair;
 }
 
-type CanvasPalette = { muted: string; grid: string; accent: string; ink: string };
+type CanvasPalette = { muted: string; grid: string; accent: string; ink: string; destructive: string };
 const hzMin = 20;
 const eqMax = eqGainLimit;
 const levelMin = -60;
@@ -229,8 +251,10 @@ export function yGain(y: number, bounds: PlotBounds, limit = true): number {
   return -range + (limit ? clamp(fraction, 0, 1) : fraction) * 2 * range;
 }
 
-export function spectrumY(db: number, bounds: PlotBounds): number {
-  return bounds.bottom - dbFraction(db, fftFloor, 0) * heightOf(bounds);
+export function spectrumY(db: number, bounds: PlotBounds, settings = defaultAnalyzerSettings, hz = 1000): number {
+  if (db <= fftFloor) return bounds.bottom;
+  const tiltedDb = settings.tilt ? db + settings.tilt * Math.log2(hz / 1000) : db;
+  return bounds.bottom - dbFraction(tiltedDb, -settings.range, 0) * heightOf(bounds);
 }
 
 export function moveEqView(view: EqView, anchor: number, scale: number, pan: number): EqView {
@@ -256,8 +280,9 @@ function compressorExcess(input: number, threshold: number, knee: number): numbe
 }
 
 /** Transfer function matching the native compressor for settled input. */
-export function compressorOutput(input: number, threshold: number, ratio: number, knee: number): number {
-  return input - (1 - 1 / ratio) * compressorExcess(input, threshold, knee);
+export function compressorOutput(input: number, threshold: number, ratio: number, knee: number, range = 0): number {
+  const reduction = (1 - 1 / ratio) * compressorExcess(input, threshold, knee);
+  return input - (range ? Math.min(range, reduction) : reduction);
 }
 
 export function compressionRatioAt(input: number, output: number, threshold: number, knee: number): number {
@@ -466,7 +491,7 @@ function spectrumPath(points: SpectrumPoint[]) {
 }
 
 export function spectrumTraceNear(x: number, y: number, bounds: PlotBounds, rate: number,
-  frequencies: readonly number[], levels: readonly number[]) {
+  frequencies: readonly number[], levels: readonly number[], settings = defaultAnalyzerSettings) {
   if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom || levels.length < 2) return false;
   const hz = xFrequency(x, bounds, rate);
   let low = 0;
@@ -480,10 +505,11 @@ export function spectrumTraceNear(x: number, y: number, bounds: PlotBounds, rate
     || frequencies[high] > frequencyLimit(rate)) return false;
   const fraction = Math.log(hz / frequencies[low]) / Math.log(frequencies[high] / frequencies[low]);
   const db = blendLevel(levels[low], levels[high], fraction);
-  return db > -80 && Math.abs(spectrumY(db, bounds) - y) <= 14;
+  const traceY = spectrumY(db, bounds, settings, hz);
+  return db > -80 && traceY < bounds.bottom && Math.abs(traceY - y) <= 14;
 }
 
-function drawSpectrum(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: number, probe: TreatmentProbe, palette: CanvasPalette, view: AnalyzerView) {
+function drawSpectrum(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: number, probe: TreatmentProbe, palette: CanvasPalette, view: AnalyzerView, settings: AnalyzerSettings) {
   const topHz = frequencyLimit(rate);
   const points = (levels: readonly number[]) => {
     const trace: SpectrumPoint[] = [];
@@ -493,46 +519,45 @@ function drawSpectrum(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: n
       if (!Number.isFinite(hz) || hz < hzMin || hz > topHz || !Number.isFinite(level)) continue;
       const x = frequencyX(hz, bounds, rate);
       if (trace.length && x <= trace[trace.length - 1].x) continue;
-      trace.push({ x, y: spectrumY(level, bounds) });
+      trace.push({ x, y: spectrumY(level, bounds, settings, hz) });
     }
     return trace;
   };
 
-  const after = view === 'before' ? [] : points(probe.treated);
-  if (after.length > 1) {
-    const treated = spectrumPath(after);
-    const area = new Path2D(treated);
-    area.lineTo(after[after.length - 1].x, bounds.bottom);
-    area.lineTo(after[0].x, bounds.bottom);
-    area.closePath();
-    const fill = ctx.createLinearGradient(0, bounds.top, 0, bounds.bottom);
-    fill.addColorStop(0, palette.accent);
-    fill.addColorStop(1, 'transparent');
-    ctx.fillStyle = fill;
-    ctx.globalAlpha = 0.20;
-    ctx.fill(area);
-    ctx.strokeStyle = palette.ink;
-    ctx.globalAlpha = 0.46;
-    ctx.stroke(treated);
+  function drawTrace(trace: SpectrumPoint[], fill: boolean, color: string, strokeColor: string, alpha: number) {
+    if (trace.length < 2) return;
+    const line = spectrumPath(trace);
+    if (fill) {
+      const area = new Path2D(line);
+      area.lineTo(trace[trace.length - 1].x, bounds.bottom);
+      area.lineTo(trace[0].x, bounds.bottom);
+      area.closePath();
+      const wash = ctx.createLinearGradient(0, bounds.top, 0, bounds.bottom);
+      wash.addColorStop(0, color);
+      wash.addColorStop(1, 'transparent');
+      ctx.fillStyle = wash;
+      ctx.globalAlpha = 0.20;
+      ctx.fill(area);
+    }
+    ctx.strokeStyle = strokeColor;
+    ctx.globalAlpha = alpha;
+    ctx.stroke(line);
   }
-  const before = view === 'after' ? [] : points(probe.original);
-  if (before.length > 1) {
-    ctx.strokeStyle = palette.muted;
-    ctx.globalAlpha = 0.55;
-    ctx.stroke(spectrumPath(before));
-  }
+  if (view !== 'before') drawTrace(points(probe.treated), settings.fillAfter, palette.accent, palette.ink, 0.46);
+  if (view !== 'after') drawTrace(points(probe.original), settings.fillBefore, palette.muted, palette.muted, 0.55);
   ctx.globalAlpha = 1;
 }
 
-function drawEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: number, palette: CanvasPalette) {
+function drawEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: number, palette: CanvasPalette, settings: AnalyzerSettings) {
   ctx.strokeStyle = palette.grid;
   ctx.fillStyle = palette.muted;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'right';
   const gainRange = bounds.eq?.gainRange ?? eqMax;
-  const intervals = heightOf(bounds) < 160 ? 4 : 8;
+  const intervals = gainRange === 3 ? (heightOf(bounds) < 160 ? 2 : 6) : heightOf(bounds) < 160 ? 4 : 8;
   const gainTicks = Array.from({ length: intervals + 1 }, (_, i) => gainRange * (1 - 2 * i / intervals));
-  for (const db of gainTicks) {
+  for (const tick of gainTicks) {
+    const db = Number(tick.toFixed(2));
     const row = gainY(db, bounds);
     if (db === 0) {
       ctx.save();
@@ -551,8 +576,9 @@ function drawEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: num
     ctx.fillText(db > 0 ? `+${db}` : String(db), bounds.left - 7, row);
   }
   ctx.textAlign = 'left';
-  for (const db of [0, -24, -48, -72, -96]) {
-    const row = spectrumY(db, bounds);
+  for (let tick = 0; tick <= 4; tick++) {
+    const db = -settings.range * tick / 4;
+    const row = spectrumY(db, bounds, settings);
     ctx.fillText(String(db), bounds.right + 7, row);
   }
   const lowHz = xFrequency(bounds.left, bounds, rate);
@@ -571,7 +597,7 @@ function drawEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: num
     const labelled = frequencyLabels.includes(hz);
     ctx.globalAlpha = labelled ? 0.39 : 0.18;
     stroke(ctx, x, bounds.top, x, bounds.bottom);
-    if (labelled && x >= lastLabel + 37 && x <= bounds.right - 37) {
+    if (!bounds.eq?.notes && labelled && x >= lastLabel + 37 && x <= bounds.right - 37) {
       ctx.globalAlpha = 1;
       ctx.fillText(formatHz(hz), x, bottom);
       lastLabel = x;
@@ -580,11 +606,40 @@ function drawEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: num
   ctx.globalAlpha = 0.39;
   stroke(ctx, bounds.right, bounds.top, bounds.right, bounds.bottom);
   ctx.globalAlpha = 1;
-  ctx.textAlign = 'right';
-  ctx.fillText(formatHz(topHz), bounds.right, bottom);
+  if (bounds.eq?.notes) drawNoteRuler(ctx, bounds, rate, lowHz, topHz, palette);
+  else {
+    ctx.textAlign = 'right';
+    ctx.fillText(formatHz(topHz), bounds.right, bottom);
+  }
   ctx.textAlign = 'left';
   ctx.fillText('EQ dB', 4, bottom);
   ctx.fillText('dBFS', bounds.right + 7, bottom);
+}
+
+function drawNoteRuler(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: number, low: number, high: number, palette: CanvasPalette) {
+  const top = bounds.bottom + 3;
+  const first = Math.floor(eqPitch(low) + 0.5);
+  const last = Math.ceil(eqPitch(high) - 0.5);
+  const spacing = widthOf(bounds) / Math.max(1, eqPitch(high) - eqPitch(low));
+  let lastLabel = -Infinity;
+  ctx.textAlign = 'center';
+  for (let pitch = first; pitch <= last; pitch++) {
+    const left = Math.max(bounds.left, frequencyX(eqNoteHz(pitch - 0.5), bounds, rate));
+    const right = Math.min(bounds.right, frequencyX(eqNoteHz(pitch + 0.5), bounds, rate));
+    const x = frequencyX(eqNoteHz(pitch), bounds, rate);
+    const octave = pitch % 12 === 0;
+    const sharp = eqNoteName(pitch).includes('♯');
+    ctx.fillStyle = octave ? palette.accent : palette.muted;
+    ctx.globalAlpha = octave ? 0.34 : sharp ? 0.08 : 0.19;
+    ctx.fillRect(left, top, Math.max(0, right - left - 1), sharp ? 5 : 8);
+    if ((octave || spacing >= 28) && x >= Math.max(bounds.left + 12, lastLabel + 26) && x <= bounds.right - 12) {
+      ctx.globalAlpha = 1;
+      ctx.fillText(eqNoteName(pitch), x, top + 15);
+      lastLabel = x;
+    }
+  }
+  ctx.fillStyle = palette.muted;
+  ctx.globalAlpha = 1;
 }
 
 function frequencyRulerTicks(low: number, high: number) {
@@ -600,10 +655,10 @@ type GridLayer = { key: string; image: HTMLCanvasElement };
 const eqGrids = new WeakMap<CanvasRenderingContext2D, GridLayer>();
 const cachedAppearance = new WeakMap<HTMLCanvasElement, { theme: object; palette: CanvasPalette; font: string }>();
 
-function drawCachedEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: number, palette: CanvasPalette, scale: number) {
+function drawCachedEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: number, palette: CanvasPalette, scale: number, settings: AnalyzerSettings) {
   const { width, height } = ctx.canvas;
-  const key = [width, height, scale, rate, bounds.eq?.start, bounds.eq?.end, bounds.eq?.gainRange, ctx.font,
-    palette.muted, palette.grid, palette.accent, palette.ink].join(',');
+  const key = [width, height, scale, rate, bounds.eq?.start, bounds.eq?.end, bounds.eq?.gainRange, bounds.eq?.notes, ctx.font,
+    palette.muted, palette.grid, palette.accent, palette.ink, settings.range].join(',');
   let grid = eqGrids.get(ctx);
   if (!grid || grid.key !== key) {
     const image = grid?.image ?? ctx.canvas.ownerDocument.createElement('canvas');
@@ -611,12 +666,12 @@ function drawCachedEqGrid(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rat
     image.height = height;
     const layer = image.getContext('2d');
     if (!layer) {
-      drawEqGrid(ctx, bounds, rate, palette);
+      drawEqGrid(ctx, bounds, rate, palette, settings);
       return;
     }
     layer.setTransform(scale, 0, 0, scale, 0, 0);
     layer.font = ctx.font;
-    drawEqGrid(layer, bounds, rate, palette);
+    drawEqGrid(layer, bounds, rate, palette, settings);
     grid = { key, image };
     eqGrids.set(ctx, grid);
   }
@@ -812,12 +867,13 @@ function eqBandDrawing(ctx: CanvasRenderingContext2D, bounds: PlotBounds, rate: 
 
 function drawEq(ctx: CanvasRenderingContext2D, bounds: PlotBounds, settings: AudioTreatment, rate: number, probe: TreatmentProbe | null | undefined, palette: CanvasPalette, options: EqPlotOptions, scale: number) {
   const opacity = options.eqOpacity ?? 1;
+  const analyzerSettings = options.analyzerSettings ?? defaultAnalyzerSettings;
   ctx.globalAlpha = opacity;
-  drawCachedEqGrid(ctx, bounds, rate, palette, scale);
+  drawCachedEqGrid(ctx, bounds, rate, palette, scale, analyzerSettings);
   ctx.globalAlpha = 1;
   ctx.save();
   clipPlot(ctx, bounds);
-  if (probe && options.analyzer !== 'off') drawSpectrum(ctx, bounds, rate, probe, palette, options.analyzer ?? 'both');
+  if (probe && options.analyzer !== 'off') drawSpectrum(ctx, bounds, rate, probe, palette, options.analyzer ?? 'both', analyzerSettings);
 
   const previous = bandDrawings.get(ctx);
   const current = new Map<string, BandDrawing>();
@@ -879,6 +935,19 @@ function drawEq(ctx: CanvasRenderingContext2D, bounds: PlotBounds, settings: Aud
   bandDrawings.set(ctx, current);
 
   ctx.restore();
+  if (bounds.eq?.notes) {
+    const noteY = bounds.bottom + 7;
+    for (const { band, color, selected } of options.bands ?? []) {
+      const x = frequencyX(band.hz, bounds, rate);
+      if (band.bypassed || x < bounds.left || x > bounds.right) continue;
+      ctx.fillStyle = color;
+      ctx.globalAlpha = opacity * (selected ? 1 : 0.65);
+      ctx.beginPath();
+      ctx.arc(x, noteY, selected ? 3 : 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
 }
 
 function meterText(db: number | undefined, unit: 'dBFS' | 'dB' | 'LUFS', precision = 0) {
@@ -996,21 +1065,185 @@ function drawDynamicsLevels(ctx: CanvasRenderingContext2D, bounds: PlotBounds, s
   drawMeterLabel(ctx, left, right, start + 2 * gap, 'Output headroom', meterText(outputPeak === undefined ? undefined : Math.max(0, -outputPeak), 'dB', 1), palette);
 }
 
+function drawDynamicsHistory(ctx: CanvasRenderingContext2D, bounds: PlotBounds, probe: TreatmentProbe | null | undefined, palette: CanvasPalette, options: DynamicsPlotOptions) {
+  const chart = { ...bounds, top: bounds.top + 17, right: bounds.right - 86, bottom: bounds.bottom - 9 };
+  const left = chart.left;
+  const right = chart.right;
+  if (right <= left) return;
+  const height = heightOf(chart);
+  const history = options.history ?? [];
+  const latest = history.at(-1)?.time ?? 0;
+  const start = latest - dynamicsHistorySeconds;
+  const x = (time: number) => left + (time - start) / dynamicsHistorySeconds * (right - left);
+  const y = (db: number, floor: number) => chart.top + height * (1 - dbFraction(db, floor, 0));
+
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = palette.muted;
+  ctx.textAlign = 'right';
+  ctx.fillText('dBFS', left - 5, chart.top - 13);
+  for (let step = 0; step <= 5; step++) {
+    const line = chart.top + height * step / 5;
+    ctx.strokeStyle = palette.grid;
+    stroke(ctx, left, line, right, line);
+    ctx.fillText(String(-step * 12), left - 5, line);
+  }
+
+  ctx.textAlign = 'center';
+  for (let second = dynamicsHistorySeconds; second >= 0; second -= 2) {
+    const position = x(latest - second);
+    ctx.strokeStyle = palette.grid;
+    stroke(ctx, position, chart.top, position, chart.bottom);
+    ctx.fillText(second ? '−' + second + ' s' : 'Now', position, chart.bottom + 13);
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, chart.top, right - left, height);
+  ctx.clip();
+  const signal = new Path2D();
+  const retained = new Path2D();
+  const reductionLine = new Path2D();
+  const reduced = new Path2D();
+  const retainedY = (point: (typeof history)[number]) => y(point.input + Math.min(0, point.reduction), -60);
+  let hasReduction = false;
+
+  for (let first = 0; first < history.length;) {
+    let end = first + 1;
+    while (end < history.length && !history[end].discontinuity) end++;
+    if (end - first > 1) {
+      const startX = x(history[first].time);
+      const startY = y(history[first].input, -60);
+      signal.moveTo(startX, startY);
+      reduced.moveTo(startX, startY);
+      retained.moveTo(startX, chart.bottom);
+      let previousX = startX;
+      let previousY = startY;
+      let previouslyReduced = false;
+      let drawingReduction = false;
+      for (let index = first; index < end; index++) {
+        const point = history[index];
+        const px = x(point.time);
+        const inputY = y(point.input, -60);
+        const wetY = retainedY(point);
+        signal.lineTo(px, inputY);
+        reduced.lineTo(px, inputY);
+        retained.lineTo(px, wetY);
+        const isReduced = wetY > inputY;
+        if (index > first && (isReduced || previouslyReduced)) {
+          if (!drawingReduction) reductionLine.moveTo(previousX, previousY);
+          reductionLine.lineTo(px, wetY);
+          drawingReduction = true;
+          hasReduction = true;
+        } else drawingReduction = false;
+        previousX = px;
+        previousY = wetY;
+        previouslyReduced = isReduced;
+      }
+      retained.lineTo(x(history[end - 1].time), chart.bottom);
+      retained.closePath();
+      for (let index = end - 1; index >= first; index--) {
+        const point = history[index];
+        reduced.lineTo(x(point.time), retainedY(point));
+      }
+      reduced.closePath();
+    }
+    first = end;
+  }
+  ctx.fillStyle = palette.ink;
+  ctx.globalAlpha = 0.12;
+  ctx.fill(retained);
+  if (hasReduction) {
+    ctx.fillStyle = palette.destructive;
+    ctx.globalAlpha = 0.19;
+    ctx.fill(reduced);
+  }
+  if (options.historyThreshold !== undefined) {
+    const guide = y(options.historyThreshold, -60);
+    ctx.strokeStyle = palette.muted;
+    ctx.globalAlpha = 0.52;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 4]);
+    stroke(ctx, left, guide, right, guide);
+    ctx.setLineDash([]);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = palette.muted;
+    ctx.globalAlpha = 1;
+    ctx.fillText('Threshold ' + String(options.historyThreshold).replace('-', '−') + ' dBFS',
+      right - 7, guide < chart.top + 18 ? guide + 11 : guide - 9);
+  }
+  if (hasReduction) {
+    ctx.strokeStyle = palette.destructive;
+    ctx.globalAlpha = dynamicsTraceOpacity.reduction;
+    ctx.lineWidth = 2.2;
+    ctx.stroke(reductionLine);
+  }
+  ctx.strokeStyle = palette.ink;
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 2;
+  ctx.stroke(signal);
+  ctx.restore();
+  const colors = { output: palette.ink, reduction: palette.destructive };
+  const output = probe?.outputChannelPeaks;
+  // The detector links both channels, so the same applied reduction is shown on L and R.
+  const reduction = { value: probe ? probe.reduction.at(-1) ?? 0 : undefined, peak: undefined };
+  const meterGroups = [
+    { label: 'GR', trace: 'reduction', floor: -30,
+      lanes: options.outputStereo ? [reduction, reduction] : [reduction] },
+    { label: 'Out', trace: 'output', floor: -60,
+      lanes: options.outputStereo
+        ? [{ value: output?.[0], peak: options.channelPeakHold?.[0] }, { value: output?.[1], peak: options.channelPeakHold?.[1] }]
+        : [{ value: probe?.outputPeak ?? probe?.output, peak: options.outputPeakHold }] },
+  ] as const;
+  for (const [index, group] of meterGroups.entries()) {
+    const middle = right + 43 + index * 37;
+    const { trace, floor, lanes } = group;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = palette.muted;
+    ctx.fillText(group.label, middle, chart.top - 20);
+    for (const [lane, reading] of lanes.entries()) {
+      const center = middle + (lanes.length === 1 ? 0 : lane === 0 ? -8 : 8);
+      const value = reading.value;
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = palette.grid;
+      stroke(ctx, center, chart.top, center, chart.bottom);
+      ctx.globalAlpha = dynamicsTraceOpacity[trace];
+      ctx.strokeStyle = colors[trace];
+      if (value !== undefined && Number.isFinite(value)) {
+        const level = y(value, floor);
+        stroke(ctx, center, trace === 'reduction' ? chart.top : chart.bottom, center, level);
+      }
+      if (reading.peak !== undefined) {
+        ctx.lineWidth = 1.5;
+        const level = y(reading.peak, floor);
+        stroke(ctx, center - 5, level, center + 5, level);
+      }
+      ctx.globalAlpha = 1;
+      if (lanes.length === 2) ctx.fillText(lane === 0 ? 'L' : 'R', center, chart.top - 8);
+      ctx.fillText(value === undefined ? '—' : String(Math.round(value)), center, chart.bottom + 13);
+    }
+  }
+  ctx.lineWidth = 1;
+}
+
 function drawDynamics(ctx: CanvasRenderingContext2D, bounds: PlotBounds, settings: AudioTreatment, probe: TreatmentProbe | null | undefined, palette: CanvasPalette, options: DynamicsPlotOptions) {
   if (options.mode === 'gain' || options.mode === 'normalise') {
     drawDynamicsLevels(ctx, bounds, settings, probe, palette, options);
     return;
   }
+  if (options.mode === 'compressor' && options.history !== undefined) {
+    drawDynamicsHistory(ctx, bounds, probe, palette, options);
+    return;
+  }
   const chart = dynamicsBounds(bounds);
   const gate = options.mode === 'gate';
   const floor = dynamicsLevelFloor(options.mode);
-  const active = gate ? Boolean(settings.gateDb) : Boolean(settings.compressorDb);
-  const threshold = gate ? settings.gateDb || -48 : settings.compressorDb || -18;
+  const active = gate ? Boolean(settings.gateDb) : compressorActive(settings);
+  const threshold = gate ? settings.gateDb || -48 : settings.compressorEnabled === null ? settings.compressorDb || -18 : settings.compressorDb;
   const ratio = settings.compressorRatio || 2;
   const knee = settings.compressorKneeDb || 0;
   const depth = settings.gateReductionDb || 12;
   const output = (input: number) => !active ? input : gate
-    ? gateOutput(input, threshold, depth) : compressorOutput(input, threshold, ratio, knee);
+    ? gateOutput(input, threshold, depth) : compressorOutput(input, threshold, ratio, knee, settings.compressorRangeDb);
   ctx.strokeStyle = palette.grid;
   ctx.fillStyle = palette.muted;
   ctx.textBaseline = 'middle';
@@ -1110,7 +1343,7 @@ export function drawTreatmentPlot(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   const cache = cachedAppearance.get(canvas);
-  const theme = eq.appearance;
+  const theme = mode === 'eq' ? eq.appearance : dynamics.appearance;
   let palette: CanvasPalette;
   let font: string;
   if (cache && cache.theme === theme) {
@@ -1123,6 +1356,7 @@ export function drawTreatmentPlot(
       grid: color('--border', '#3d435b'),
       accent: color('--accent', '#86a7ff'),
       ink: color('--accent-ink', '#a9c0ff'),
+      destructive: color('--del', '#fa9e9e'),
     };
     font = `10px ${color('--font-literal', 'monospace')}`;
     if (theme) cachedAppearance.set(canvas, { theme, palette, font });

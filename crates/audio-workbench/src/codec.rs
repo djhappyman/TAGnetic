@@ -21,10 +21,11 @@ use decode::Recording;
 use peaks::PeakBins;
 pub use peaks::{Peak, WaveformIndex, WaveformPeaks};
 pub use probe::{
-    compare_preview_levels, learn_eq_threshold, match_reference, probe_treatment,
-    probe_treatment_with_options, PlaybackHistory, PlaybackProbeWindow, PlaybackReadings,
-    PreviewComparison, SpectralEqResponse, SpectrogramChannel, SpectrogramDetail, SpectrogramFocus,
-    SpectrumView, TreatmentProbe, TreatmentProbeOptions,
+    compare_preview_levels, learn_eq_threshold, match_reference, match_reference_details,
+    probe_treatment, probe_treatment_with_options, EqReferenceMatch, PlaybackHistory,
+    PlaybackProbeWindow, PlaybackReadings, PreviewComparison, SpectralEqResponse,
+    SpectrogramChannel, SpectrogramDetail, SpectrogramFocus, SpectrumView, TreatmentProbe,
+    TreatmentProbeOptions,
 };
 pub use repair_source::{RepairBlock, RepairSource, SelectionPcm};
 pub use repair_tools::{

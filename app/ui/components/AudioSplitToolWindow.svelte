@@ -17,10 +17,10 @@
   import { noTreatment, readTreatment, sameTreatment, treatmentNumbers, type AudioTreatment, type SpectralRepair } from '../js/audio-treatment';
   import type { AnalyzerView, TreatmentPlotMode, TreatmentProbe } from '../js/audio-treatment-plot';
   import { readEqPresets, saveEqPresets, treatmentForRecording, type SavedEqPreset } from '../js/audio-treatment-recipes';
-  import { toolPatch, type PreviewBand, type RepairListenCommand, type RepairMeterUpdate, type SpectrogramViewOptions, type ToolAction, type ToolSnapshot } from '../js/audio-tools-window';
+  import { toolPatch, type EqMatchDetail, type PreviewBand, type RepairListenCommand, type RepairMeterUpdate, type SpectrogramViewOptions, type ToolAction, type ToolSnapshot } from '../js/audio-tools-window';
   import { projectRepairFrame, repairClockHorizon } from '../js/audio-repair-clock';
 
-  let { kind, snapshot, probe, notice, meter, onedit, onaction, onviewport, onanalyzer, onlearn, onlisten }: {
+  let { kind, snapshot, probe, notice, meter, onedit, onaction, onviewport, onanalyzer, onlearn, onmatchdetail, onlisten }: {
     kind: TreatmentPlotMode;
     snapshot: ToolSnapshot | null;
     probe: TreatmentProbe | null;
@@ -28,6 +28,7 @@
     meter?: RepairMeterUpdate;
     onanalyzer: (view: AnalyzerView) => void;
     onlearn: (index: number) => void;
+    onmatchdetail: (detail: EqMatchDetail) => void;
     onlisten: (command: RepairListenCommand) => void;
     onedit: (patch: Partial<AudioTreatment>, gesture?: string, compareEq?: Partial<AudioTreatment> | null) => void;
     onaction: (action: ToolAction, range?: FrameRange, band?: PreviewBand) => void;
@@ -465,15 +466,23 @@
     </div>
 {/snippet}
 
-<section class={['tool-window', { eq: kind === 'eq', repair: kind === 'repair' }]} aria-label={title[kind]}>
+<section class={['tool-window', { eq: kind === 'eq', dynamics: kind === 'dynamics', repair: kind === 'repair' }]} aria-label={title[kind]}>
   {#if kind !== 'repair'}
-    <header class={['tool-header', { 'tool-chrome': kind === 'eq' }]}>
+    <header class="tool-header tool-chrome">
       {@render transportControls()}
+      {#if kind === 'dynamics'}
+        <div class="transport" role="group" aria-label="Dynamics history">
+          <Button variant="ghost" size="icon-sm" aria-label="Undo" title={snapshot?.undoLabel ?? 'Undo'}
+            disabled={!snapshot?.undoLabel} onclick={() => onaction('undo')}><Undo2 size={15} aria-hidden="true"/></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="Redo" title={snapshot?.redoLabel ?? 'Redo'}
+            disabled={!snapshot?.redoLabel} onclick={() => onaction('redo')}><Redo2 size={15} aria-hidden="true"/></Button>
+        </div>
+      {/if}
       {@render windowControls()}
     </header>
   {/if}
   {#if kind === 'eq'}
-    <AudioSplitEqPanel {snapshot} {probe} {mode} onmode={setMode} {onedit} {onaction} {onanalyzer} {onlearn}/>
+    <AudioSplitEqPanel {snapshot} {probe} {mode} onmode={setMode} {onedit} {onaction} {onanalyzer} {onlearn} {onmatchdetail}/>
   {:else if kind === 'dynamics'}
     <AudioSplitDynamicsPanel {snapshot} {probe} mode={mode ?? 'compressor'} {onedit} {onaction}/>
   {:else}
@@ -582,7 +591,7 @@
     grid-template-columns:minmax(0,1fr) auto; grid-template-rows:auto 1fr auto;
     gap:var(--sp-2,8px); padding:var(--sp-3,12px); background:var(--panel); color:var(--text); font-family:var(--font-ui,system-ui);
   }
-  .tool-window:is(.eq,.repair)::after {
+  .tool-window:is(.eq,.dynamics,.repair)::after {
     content:''; position:absolute; inset:1px; border:1px solid var(--border);
     border-radius:var(--r-dialog); pointer-events:none;
   }
@@ -633,7 +642,7 @@
     display:grid; inline-size:104px; padding-inline:4px; font-size:var(--text-xs); color:var(--text);
   }
   :global(.tool-window .compact-presets) span { max-inline-size:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .eq .tool-header { flex-wrap:wrap; gap:var(--sp-1) var(--sp-3); }
+  :is(.eq,.dynamics) .tool-header { flex-wrap:wrap; gap:var(--sp-1) var(--sp-3); }
   .tool-chrome .transport :global(button) {
     border:0; box-shadow:none; background:transparent; color:var(--muted);
   }
@@ -646,7 +655,7 @@
     color:color-mix(in srgb,var(--del) 78%,var(--muted));
     background:color-mix(in srgb,var(--del) 14%,transparent);
   }
-  .eq .preset-controls { margin-inline-start:auto; }
+  :is(.eq,.dynamics) .preset-controls { margin-inline-start:auto; }
   .eq .preset-controls :global(.compact-presets) { color:var(--text); font-weight:var(--fw-medium,500); }
   :global(.tool-window .tool-menu:hover) { color:var(--text); }
   :global(.tool-window .tool-menu:focus-visible) { outline:2px solid var(--accent); }

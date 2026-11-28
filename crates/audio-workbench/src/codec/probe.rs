@@ -5,7 +5,7 @@ mod playback;
 mod reference;
 pub use eq_threshold::learn_eq_threshold;
 pub use playback::{PlaybackHistory, PlaybackProbeWindow, PlaybackReadings};
-pub use reference::match_reference;
+pub use reference::{match_reference, match_reference_details, EqReferenceMatch};
 
 use super::restoration::suggest_clicks;
 use super::treatment::dry_monitor_sample;
@@ -130,6 +130,10 @@ pub struct TreatmentProbe {
     pub output_overload: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub from_playback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_frame: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_channel_peaks: Option<[f32; 2]>,
     /// Linked compressor detector level at the requested frame, in dBFS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detector: Option<f32>,
@@ -442,7 +446,7 @@ fn probe_window(
         prepared
     };
     let active = prepared.settings().is_active();
-    let track_compressor = !options.spectrogram_only() && prepared.settings().compressor_db != 0;
+    let track_compressor = !options.spectrogram_only() && prepared.settings().compressor_active();
     let track_gate = !options.spectrogram_only() && prepared.settings().gate_db != 0;
     let track_dynamics = track_compressor || track_gate;
     let track_eq = !options.spectrogram_only()
@@ -476,9 +480,10 @@ fn probe_window(
     } else {
         keep_wet.end
     };
+    let preroll_budget = (rate * 5).max(prepared.settings().compressor_warmup_frames(rate));
     let warmup = prepared
         .preview_start(treatment_start, info.sample_rate)
-        .max(treatment_start.saturating_sub(rate * 5));
+        .max(treatment_start.saturating_sub(preroll_budget));
     let (mut cursor, end) = if options.dry_spectrogram() {
         (keep_raw.start, keep_raw.end)
     } else {
@@ -785,6 +790,8 @@ fn probe_window(
         output_peak,
         output_overload: unclipped_peak > 1.0,
         from_playback: false,
+        playback_frame: None,
+        output_channel_peaks: None,
         detector,
         gate_reduction,
         dynamic_eq_mix,
@@ -1232,7 +1239,7 @@ mod tests {
         let settings = AudioTreatment {
             high_cut_hz: 6_000,
             compressor_db: -24,
-            compressor_ratio: 4,
+            compressor_ratio: 4.0,
             ..AudioTreatment::default()
         };
         let prepared = PreparedTreatment::preview(settings, INFO).unwrap();
@@ -1472,7 +1479,7 @@ mod tests {
     fn meter_only_preserves_levels_and_dry_spectrogram_is_independent_of_treatment() {
         let settings = AudioTreatment {
             compressor_db: -24,
-            compressor_ratio: 4,
+            compressor_ratio: 4.0,
             ..AudioTreatment::default()
         };
         let prepared = PreparedTreatment::preview(settings, INFO).unwrap();

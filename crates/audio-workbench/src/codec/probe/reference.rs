@@ -1,4 +1,5 @@
 //! Estimate a bounded static EQ from short excerpts of two recordings.
+use serde::Serialize;
 use std::{
     fs::File,
     time::{Duration, Instant},
@@ -11,14 +12,42 @@ use crate::{codec::treatment::biquad::Biquad, EqBand, EqBandKind};
 
 const SECONDS: u64 = 8;
 const CENTRES: [u16; 8] = [80, 160, 315, 630, 1_250, 2_500, 5_000, 10_000];
+const DETAIL_CENTRES: [u16; 15] = [
+    80, 113, 160, 224, 315, 446, 630, 891, 1_250, 1_770, 2_500, 3_535, 5_000, 7_071, 10_000,
+];
+
+#[derive(Debug, Serialize)]
+pub struct EqReferenceMatch {
+    pub broad: Vec<EqBand>,
+    pub balanced: Vec<EqBand>,
+    pub detailed: Vec<EqBand>,
+    pub curve: Vec<EqMatchPoint>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EqMatchPoint {
+    pub hz: u16,
+    pub db: f64,
+}
 
 pub fn match_reference(
     source: File,
     range: FrameRange,
     index: Option<&SeekIndex>,
     reference: File,
-    mut cancelled: impl FnMut() -> bool,
+    cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<EqBand>, MediaError> {
+    Ok(match_reference_details(source, range, index, reference, cancelled)?.balanced)
+}
+
+/// Analyse each excerpt once and fit three correction curves to the measurements.
+pub fn match_reference_details(
+    source: File,
+    range: FrameRange,
+    index: Option<&SeekIndex>,
+    reference: File,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<EqReferenceMatch, MediaError> {
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut stop = || cancelled() || Instant::now() >= deadline;
     let mut input = PreviewDecoder::open_indexed(source, range.start, index, &mut stop)?;
@@ -27,13 +56,38 @@ pub fn match_reference(
     let limit = f64::from(rate.min(target.source_info().sample_rate)) * 0.45;
     let a = average(&mut input, range.end.saturating_sub(range.start), &mut stop)?;
     let b = average(&mut target, u64::MAX, &mut stop)?;
-    let frequencies: Vec<_> = CENTRES
-        .into_iter()
-        .filter(|hz| f64::from(*hz) <= limit)
+    let source_centres = |centres: &[u16]| {
+        centres
+            .iter()
+            .copied()
+            .take_while(|&hz| f64::from(hz) <= limit)
+            .collect::<Vec<_>>()
+    };
+    let centres = source_centres(&CENTRES);
+    let detail_centres = source_centres(&DETAIL_CENTRES);
+    let width = 2.0_f32.sqrt();
+    let levels_a = centre_levels(&a, &centres, width);
+    let levels_b = centre_levels(&b, &centres, width);
+    let differences = tonal_differences(&levels_a, &levels_b)?;
+    let detail_width = 2.0_f32.sqrt().sqrt();
+    let detail_a = centre_levels(&a, &detail_centres, detail_width);
+    let detail_b = centre_levels(&b, &detail_centres, detail_width);
+    let broad = fit(&centres, differences.clone(), rate, 80, 3);
+    let detailed = tonal_differences(&detail_a, &detail_b)
+        .map(|differences| fit(&detail_centres, differences, rate, 225, 10))
+        .unwrap_or_default();
+    let curve = centres
+        .iter()
+        .zip(&differences)
+        .filter_map(|(&hz, &db)| db.map(|db| EqMatchPoint { hz, db }))
         .collect();
-    let levels_a = centre_levels(&a, &frequencies);
-    let levels_b = centre_levels(&b, &frequencies);
-    fit(&frequencies, &levels_a, &levels_b, rate)
+    let balanced = fit(&centres, differences, rate, 140, CENTRES.len());
+    Ok(EqReferenceMatch {
+        broad,
+        balanced,
+        detailed,
+        curve,
+    })
 }
 
 struct Average {
@@ -98,12 +152,11 @@ fn average(
     })
 }
 
-fn centre_levels(average: &Average, centres: &[u16]) -> Vec<f64> {
+fn centre_levels(average: &Average, centres: &[u16], width: f32) -> Vec<f64> {
     centres
         .iter()
         .map(|&centre| {
             let centre = f32::from(centre);
-            let width = 2.0_f32.sqrt();
             let power: f64 = average
                 .frequencies
                 .iter()
@@ -116,12 +169,7 @@ fn centre_levels(average: &Average, centres: &[u16]) -> Vec<f64> {
         .collect()
 }
 
-fn fit(
-    centres: &[u16],
-    input: &[f64],
-    target: &[f64],
-    rate: u32,
-) -> Result<Vec<EqBand>, MediaError> {
+fn tonal_differences(input: &[f64], target: &[f64]) -> Result<Vec<Option<f64>>, MediaError> {
     let peak = |levels: &[f64]| levels.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let (peak_a, peak_b) = (peak(input), peak(target));
     let mut differences: Vec<Option<f64>> = input
@@ -143,15 +191,28 @@ fn fit(
     for difference in differences.iter_mut().flatten() {
         *difference = (*difference - midpoint).clamp(-8.0, 8.0);
     }
+    Ok(differences)
+}
+
+fn fit(
+    centres: &[u16],
+    mut differences: Vec<Option<f64>>,
+    rate: u32,
+    q: u16,
+    max_bands: usize,
+) -> Vec<EqBand> {
     // Fit strong differences first and subtract the neighbouring effect before
     // choosing the next band. This limits accidental stacking between centres.
     let mut bands = Vec::new();
-    while let Some((index, difference)) = differences
-        .iter()
-        .enumerate()
-        .filter_map(|(index, difference)| difference.map(|db| (index, db)))
-        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
-    {
+    for _ in 0..max_bands {
+        let Some((index, difference)) = differences
+            .iter()
+            .enumerate()
+            .filter_map(|(index, difference)| difference.map(|db| (index, db)))
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        else {
+            break;
+        };
         if difference.abs() < 1.0 {
             break;
         }
@@ -163,10 +224,10 @@ fn fit(
             kind: EqBandKind::Bell,
             hz,
             gain_db,
-            q: 140,
+            q,
             ..EqBand::default()
         };
-        let filter = Biquad::peak(f64::from(rate), hz, gain_db, 1.4);
+        let filter = Biquad::peak(f64::from(rate), hz, gain_db, f64::from(q) / 100.0);
         for (&hz, residual) in centres.iter().zip(&mut differences) {
             if let Some(residual) = residual {
                 *residual -= filter.response_db(f64::from(rate), f64::from(hz));
@@ -175,7 +236,7 @@ fn fit(
         bands.push(band);
     }
     bands.sort_by_key(|band| band.hz);
-    Ok(bands)
+    bands
 }
 
 #[cfg(test)]
@@ -186,15 +247,41 @@ mod tests {
     fn matching_ignores_uniform_loudness_and_fits_tonal_difference() {
         let input = [-40.0, -31.0, -31.0, -30.0, -21.0, -25.0, -30.0, -40.0];
         let mut target = input.map(|db| db + 9.0);
-        assert!(fit(&CENTRES, &input, &target, 48000).unwrap().is_empty());
+        let fit_balance = |target: &[f64]| {
+            fit(
+                &CENTRES,
+                tonal_differences(&input, target).unwrap(),
+                48000,
+                140,
+                CENTRES.len(),
+            )
+        };
+        assert!(fit_balance(&target).is_empty());
         target[1] -= 5.0;
         target[6] += 4.0;
-        let bands = fit(&CENTRES, &input, &target, 48000).unwrap();
+        let bands = fit_balance(&target);
         assert!(bands
             .iter()
             .any(|band| band.hz == CENTRES[1] && band.gain_db < -3.0));
         assert!(bands
             .iter()
             .any(|band| band.hz == CENTRES[6] && band.gain_db > 2.0));
+    }
+
+    #[test]
+    fn detail_modes_fit_different_widths_with_bounded_gain_from_the_same_levels() {
+        let input = [-35.0; CENTRES.len()];
+        let target = [-41.0, -39.0, -32.0, -31.0, -41.0, -40.0, -31.0, -20.0];
+        let differences = tonal_differences(&input, &target).unwrap();
+        let broad = fit(&CENTRES, differences.clone(), 48000, 80, 3);
+        let balanced = fit(&CENTRES, differences, 48000, 140, CENTRES.len());
+        assert_eq!(broad.len(), 3);
+        assert!(balanced.len() > broad.len());
+        assert!(broad
+            .iter()
+            .all(|band| band.q == 80 && band.gain_db.abs() <= 6.0));
+        assert!(balanced
+            .iter()
+            .all(|band| band.q == 140 && band.gain_db.abs() <= 6.0));
     }
 }

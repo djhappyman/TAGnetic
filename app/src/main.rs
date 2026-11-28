@@ -2851,6 +2851,17 @@ async fn save_settings_at(
     Ok(document_revision)
 }
 
+const QUIT_REQUEST_EVENT: &str = "tagnetic:quit-requested";
+
+#[tauri::command]
+fn confirm_app_quit(window: tauri::WebviewWindow) -> Result<(), &'static str> {
+    if window.label() != "main" {
+        return Err("Only the main window can confirm closing TAGnetic.");
+    }
+    window.app_handle().exit(0);
+    Ok(())
+}
+
 fn main() {
     // MCP stdio is a connector to the desktop owner. It must exit before a
     // WebView, single-instance handover or GUI logging can touch stdout.
@@ -3099,32 +3110,40 @@ fn main() {
             preview_transform_over_plan,
             player_status,
             media_session_update,
-            take_launch_paths
+            take_launch_paths,
+            confirm_app_quit
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
-            if matches!(&_event, tauri::RunEvent::ExitRequested { .. })
-                || matches!(
-                    &_event,
-                    tauri::RunEvent::WindowEvent {
-                        label,
-                        event: tauri::WindowEvent::CloseRequested { .. },
-                        ..
-                    } if label == "main"
-                )
-            {
-                audio_studio::save_tool_window_preferences(_app);
-            }
-            if matches!(
-                &_event,
+            match &_event {
+                tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::CloseRequested { api, .. },
+                    ..
+                } if label == "main" => {
+                    api.prevent_close();
+                    let _ = _app.emit_to("main", QUIT_REQUEST_EVENT, ());
+                }
+                tauri::RunEvent::ExitRequested { code: None, api, .. }
+                    if _app.get_webview_window("main").is_some() =>
+                {
+                    api.prevent_exit();
+                    if let Some(main) = _app.get_webview_window("main") {
+                        let _ = main.show();
+                        let _ = main.set_focus();
+                    }
+                    let _ = _app.emit_to("main", QUIT_REQUEST_EVENT, ());
+                }
+                tauri::RunEvent::ExitRequested { .. } => {
+                    audio_studio::save_tool_window_preferences(_app);
+                }
                 tauri::RunEvent::WindowEvent {
                     label,
                     event: tauri::WindowEvent::Destroyed,
                     ..
-                } if label == "main"
-            ) {
-                audio_studio::destroy_tool_windows(_app);
+                } if label == "main" => audio_studio::destroy_tool_windows(_app),
+                _ => {}
             }
             // macOS does not pass an opened folder as an argument. A double
             // click, an "Open With", a folder dropped on the Dock icon and a

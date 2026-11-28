@@ -2,17 +2,39 @@ import type { AudioTreatment } from './audio-treatment';
 
 export type DynamicsMode = 'compressor' | 'gate' | 'gain' | 'normalise';
 
+export const dynamicsHistorySeconds = 6;
+export const dynamicsTraceOpacity = { output: 0.55, reduction: 0.76 } as const;
+
+export type DynamicsHistoryPoint = {
+  time: number;
+  input: number;
+  reduction: number;
+  discontinuity: boolean;
+};
+
 export type DynamicsPlotOptions = {
   mode: DynamicsMode;
+  history?: readonly DynamicsHistoryPoint[];
+  historyThreshold?: number;
+  outputStereo?: boolean;
+  channelPeakHold?: readonly [number, number];
+  appearance?: object;
   inputPeakHold?: number;
   outputPeakHold?: number;
   normalisation?: { gainDb: number; loudnessLufs: number | null };
 };
 
+const compressorPreset = {
+  compressorEnabled: true, compressorInputDb: 0, compressorMakeupDb: 0, compressorKneeDb: 0,
+  compressorRangeDb: 0, compressorSidechainHz: 0, compressorMix: 100,
+};
+
 export const dynamicsPresets = {
   compressor: [
-    { label: 'Tame loud peaks', patch: { compressorDb: -18, compressorRatio: 2, compressorAttackMs: 3, compressorReleaseMs: 100, compressorKneeDb: 6 } },
-    { label: 'Even out speech', patch: { compressorDb: -24, compressorRatio: 3, compressorAttackMs: 15, compressorReleaseMs: 220, compressorKneeDb: 10 } },
+    { label: 'Tame loud peaks', patch: { ...compressorPreset, compressorDb: -18, compressorRatio: 4, compressorAttackMs: 0.5, compressorReleaseMs: 100, compressorKneeDb: 6 } },
+    { label: 'Even out speech', patch: { ...compressorPreset, compressorDb: -24, compressorRatio: 3, compressorAttackMs: 15, compressorReleaseMs: 220, compressorKneeDb: 10 } },
+    { label: 'Gentle mix glue', patch: { ...compressorPreset, compressorDb: -16, compressorRatio: 1.5, compressorAttackMs: 30, compressorReleaseMs: 180, compressorKneeDb: 8, compressorRangeDb: 4 } },
+    { label: 'Parallel punch', patch: { ...compressorPreset, compressorDb: -28, compressorRatio: 8, compressorAttackMs: 10, compressorReleaseMs: 120, compressorMix: 30 } },
   ],
   gate: [
     { label: 'Quiet gaps, keep room tone', patch: { gateDb: -52, gateReductionDb: 8 } },

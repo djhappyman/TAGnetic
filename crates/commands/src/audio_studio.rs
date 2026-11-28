@@ -21,9 +21,9 @@ use tagrex_audio_workbench::{
     RenderSegment,
 };
 pub use tagrex_audio_workbench::{
-    AudioTreatment, EqBand, FrameRange, PreviewComparison, PreviewMonitor, RepairChannel,
-    RepairLearnKind, RepairLearning, SpectralRepair, SpectrogramChannel, SpectrogramDetail,
-    SpectrogramFocus, SpectrumView, TreatmentProbe, TreatmentProbeOptions,
+    AudioTreatment, EqBand, EqReferenceMatch, FrameRange, PreviewComparison, PreviewMonitor,
+    RepairChannel, RepairLearnKind, RepairLearning, SpectralRepair, SpectrogramChannel,
+    SpectrogramDetail, SpectrogramFocus, SpectrumView, TreatmentProbe, TreatmentProbeOptions,
 };
 use tagrex_core::mask::{portable_file_name, Mask};
 use tagrex_core::model::{
@@ -1112,12 +1112,24 @@ impl Studio {
         reference: &Path,
         cancelled: impl FnMut() -> bool,
     ) -> Result<Vec<EqBand>> {
+        Ok(self
+            .match_reference_details(id, range, reference, cancelled)?
+            .balanced)
+    }
+
+    pub fn match_reference_details(
+        &self,
+        id: &str,
+        range: FrameRange,
+        reference: &Path,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<EqReferenceMatch> {
         let source = self.source(id)?;
         if range.start >= range.end || range.end > source.info.frames {
             return Err(StudioError::new("Choose an excerpt inside the recording"));
         }
         let target = File::open(reference).map_err(StudioError::new)?;
-        let bands = audio::match_reference(
+        let result = audio::match_reference_details(
             source.open_current()?,
             range,
             source
@@ -1129,7 +1141,7 @@ impl Studio {
         )
         .map_err(StudioError::new)?;
         source.open_current()?;
-        Ok(bands)
+        Ok(result)
     }
 
     pub fn cue_geometry(&self, id: &str) -> Result<(u32, u64)> {

@@ -45,6 +45,7 @@ pub struct PlaybackHistory {
 }
 
 pub struct PlaybackProbeWindow {
+    frame: u64,
     rate: u32,
     dry_channels: usize,
     wet_channels: usize,
@@ -52,6 +53,7 @@ pub struct PlaybackProbeWindow {
     wet: Vec<i32>,
     readings: PlaybackReadings,
     output_peak: f32,
+    output_channel_peaks: Option<[f32; 2]>,
     reduction: Vec<f32>,
     gate: Option<Vec<f32>>,
 }
@@ -208,6 +210,7 @@ impl PlaybackHistory {
         let mut overload = false;
         let mut eq_input_peak = None::<f32>;
         let mut output_peak = 0_u32;
+        let mut stereo_peaks = [0_u32; 2];
         for packet in &self.packets {
             if let Some(part) = overlap(packet.start, packet.end, span) {
                 dry.extend_from_slice(&packet.dry[interleaved(part, packet.start, dry_channels)]);
@@ -220,15 +223,23 @@ impl PlaybackHistory {
                             Some(eq_input_peak.map_or(peak, |previous| previous.max(peak)));
                     }
                 }
-                for sample in &packet.wet[interleaved(part, packet.start, wet_channels)] {
-                    output_peak = output_peak.max(sample.unsigned_abs());
+                let samples = &packet.wet[interleaved(part, packet.start, wet_channels)];
+                if wet_channels == 2 {
+                    for &[left, right] in samples.as_chunks::<2>().0 {
+                        stereo_peaks[0] = stereo_peaks[0].max(left.unsigned_abs());
+                        stereo_peaks[1] = stereo_peaks[1].max(right.unsigned_abs());
+                    }
+                } else {
+                    for sample in samples {
+                        output_peak = output_peak.max(sample.unsigned_abs());
+                    }
                 }
             }
             if packet.end > since && packet.start <= frame {
                 overload |= packet.readings.overload;
             }
             while at.min(frame) >= packet.start && at < packet.end && at <= frame {
-                if treatment.compressor_db != 0 {
+                if treatment.compressor_active() {
                     reduction.push(packet.readings.reduction);
                 }
                 if let Some(gate) = &mut gate {
@@ -239,14 +250,17 @@ impl PlaybackHistory {
         }
         readings.overload |= overload;
         readings.eq_input_peak = eq_input_peak;
+        let peak_db = |sample| super::amplitude_db(f64::from(sample) / f64::from(super::PCM_SCALE));
         Some(PlaybackProbeWindow {
+            frame,
             rate: input.sample_rate,
             dry_channels,
             wet_channels,
             dry,
             wet,
             readings,
-            output_peak: super::amplitude_db(f64::from(output_peak) / f64::from(super::PCM_SCALE)),
+            output_peak: peak_db(output_peak.max(stereo_peaks[0]).max(stereo_peaks[1])),
+            output_channel_peaks: (wet_channels == 2).then(|| stereo_peaks.map(peak_db)),
             reduction,
             gate,
         })
@@ -306,6 +320,8 @@ impl PlaybackProbeWindow {
             output_peak: self.output_peak,
             output_overload: self.readings.overload,
             from_playback: true,
+            playback_frame: Some(self.frame),
+            output_channel_peaks: self.output_channel_peaks,
             detector: self.readings.detector,
             gate_reduction: self.gate,
             dynamic_eq_mix: self.readings.mix,

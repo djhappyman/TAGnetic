@@ -83,10 +83,15 @@ export type AudioTreatment = {
   gainDb: number;
   compressorInputDb: number;
   compressorDb: number;
+  compressorEnabled: boolean | null;
   compressorRatio: number;
   compressorAttackMs: number;
   compressorReleaseMs: number;
   compressorKneeDb: number;
+  compressorMix: number;
+  compressorMakeupDb: number;
+  compressorRangeDb: number;
+  compressorSidechainHz: number;
   gateDb: number;
   gateReductionDb: number;
   balance: number;
@@ -100,7 +105,8 @@ export const noTreatment: AudioTreatment = Object.freeze({
   normalize: false, normalizeTargetDb: 0, mono: 'off', rumble: false, rumbleHz: 0, rumbleSlope: 0,
   hum: 'off', humHarmonics: 0, dcHz: 0, highCutHz: 0, highCutSlope: 0, notchHz: 0, notchQ: 0,
   bassDb: 0, bassHz: 0, presenceDb: 0, presenceHz: 0, presenceQ: 0, trebleDb: 0, trebleHz: 0, eqBypassed: 0, eqBands: null,
-  eqStrength: 100, eqInputDb: 0, eqOutputDb: 0, gainDb: 0, compressorInputDb: 0, compressorDb: 0, compressorRatio: 0, compressorAttackMs: 0, compressorReleaseMs: 0, compressorKneeDb: 0,
+  eqStrength: 100, eqInputDb: 0, eqOutputDb: 0, gainDb: 0, compressorInputDb: 0, compressorDb: 0, compressorEnabled: null, compressorRatio: 0, compressorAttackMs: 0, compressorReleaseMs: 0, compressorKneeDb: 0,
+  compressorMix: 100, compressorMakeupDb: 0, compressorRangeDb: 0, compressorSidechainHz: 0,
   gateDb: 0, gateReductionDb: 0, balance: 0, stereoWidth: 0, swapChannels: false, polarity: 'off', spectralRepairs: null,
 });
 
@@ -132,11 +138,15 @@ export const treatmentNumbers: Record<TreatmentNumber, NumberSpec> = {
   gainDb: { label: 'Gain', min: -18, max: 12, initial: 0, unit: 'dB' },
   compressorInputDb: { label: 'Input gain', min: -24, max: 24, initial: 0, unit: 'dB' },
   normalizeTargetDb: { label: 'Target loudness', min: -30, max: -8, initial: -18, unit: 'LUFS', defaultIsZero: true },
-  compressorDb: { label: 'Compression threshold', min: -36, max: -6, initial: -18, unit: 'dBFS' },
-  compressorRatio: { label: 'Compression ratio', min: 2, max: 6, initial: 2, unit: ':1', defaultIsZero: true },
-  compressorAttackMs: { label: 'Attack', min: 1, max: 100, initial: 8, unit: 'ms', defaultIsZero: true },
-  compressorReleaseMs: { label: 'Release', min: 20, max: 1000, initial: 160, unit: 'ms', defaultIsZero: true },
+  compressorDb: { label: 'Compression threshold', min: -60, max: 0, initial: -18, unit: 'dBFS' },
+  compressorRatio: { label: 'Compression ratio', min: 1, max: 20, initial: 2, unit: ':1', step: 0.1, defaultIsZero: true },
+  compressorAttackMs: { label: 'Attack', min: 0.05, max: 250, initial: 8, unit: 'ms', step: 0.05, defaultIsZero: true },
+  compressorReleaseMs: { label: 'Release', min: 5, max: 2000, initial: 160, unit: 'ms', defaultIsZero: true },
   compressorKneeDb: { label: 'Knee', min: 0, max: 24, initial: 0, unit: 'dB' },
+  compressorMix: { label: 'Mix', min: 0, max: 100, initial: 100, unit: '%' },
+  compressorMakeupDb: { label: 'Makeup', min: -24, max: 24, initial: 0, unit: 'dB', step: 0.1 },
+  compressorRangeDb: { label: 'Max reduction', min: 0, max: 60, initial: 0, unit: 'dB' },
+  compressorSidechainHz: { label: 'Detector high-pass', min: 20, max: 500, initial: 80, unit: 'Hz' },
   gateDb: { label: 'Quiet-gap threshold', min: -72, max: -30, initial: -48, unit: 'dBFS' },
   gateReductionDb: { label: 'Maximum reduction', min: 3, max: 24, initial: 12, unit: 'dB', defaultIsZero: true },
   balance: { label: 'Stereo balance', min: -100, max: 100, initial: 0, unit: '%', step: 5 },
@@ -246,6 +256,7 @@ export function readTreatment(value?: Partial<AudioTreatment> | null): AudioTrea
   const settings: AudioTreatment = {
     ...noTreatment,
     normalize: value.normalize === true,
+    compressorEnabled: typeof value.compressorEnabled === 'boolean' ? value.compressorEnabled : null,
     mono: value.mono === 'mix' || value.mono === 'left' || value.mono === 'right' ? value.mono : 'off',
     rumble: value.rumble === true,
     hum: value.hum === 'hz50' || value.hum === 'hz60' ? value.hum : 'off',
@@ -258,10 +269,15 @@ export function readTreatment(value?: Partial<AudioTreatment> | null): AudioTrea
   for (const key of numberKeys) {
     const input = value[key];
     const { min, max, initial, defaultIsZero, step } = treatmentNumbers[key];
-    const fractional = key === 'eqStrength' || step === eqGainStep;
+    const fractional = !!step && step < 1;
     if (input !== undefined && (fractional ? Number.isFinite(input) : Number.isInteger(input)) && input >= min && input <= max
       && (!(key === 'rumbleSlope' || key === 'highCutSlope') || input % 12 === 0)
-      && !(defaultIsZero && input === initial)) settings[key] = fractional && key !== 'eqStrength' ? roundEqDb(input) : input;
+      && !(key === 'compressorRatio' && input < 2 && settings.compressorEnabled === null)
+      && !(defaultIsZero && input === initial)) {
+      if (key === 'eqStrength' || !fractional) settings[key] = input;
+      else if (key === 'compressorAttackMs') settings[key] = Math.round(input * 20) / 20;
+      else settings[key] = roundEqDb(input);
+    }
   }
   return settings;
 }
@@ -324,7 +340,9 @@ export const audioEffects: readonly Effect[] = [
   { key: 'eqInputDb', category: 'Level', label: 'EQ input', description: 'Adjust the level feeding the equaliser and its dynamic bands.', numbers: ['eqInputDb'], reset: { eqInputDb: 0 } },
   { key: 'eqOutputDb', category: 'Level', label: 'EQ output', description: 'Adjust the output without moving the EQ curve.', numbers: ['eqOutputDb'], reset: { eqOutputDb: 0 } },
   { key: 'gainDb', category: 'Level', label: 'Gain', description: 'Turn the full recording up or down.', numbers: ['gainDb'], reset: { gainDb: 0 } },
-  { key: 'compressorDb', category: 'Level', label: 'Compressor', description: 'Bring louder sounds closer to the rest.', numbers: ['compressorInputDb', 'compressorDb', 'compressorRatio'], reset: { compressorInputDb: 0, compressorDb: 0, compressorRatio: 0 } },
+  { key: 'compressorDb', category: 'Level', label: 'Compressor', description: 'Bring louder sounds closer to the rest.', numbers: ['compressorInputDb', 'compressorDb', 'compressorRatio'], reset: { compressorInputDb: 0, compressorDb: 0, compressorEnabled: null, compressorRatio: 0,
+    compressorAttackMs: 0, compressorReleaseMs: 0, compressorKneeDb: 0, compressorMix: 100, compressorMakeupDb: 0,
+    compressorRangeDb: 0, compressorSidechainHz: 0 } },
   { key: 'gateDb', category: 'Level', label: 'Quiet-gap reduction', description: 'Turn down noise in the quiet parts.', numbers: ['gateDb', 'gateReductionDb'], reset: { gateDb: 0, gateReductionDb: 0 } },
   { key: 'mono', category: 'Stereo', label: 'Convert to mono', description: 'Mix both channels or keep the cleaner one.', reset: { mono: 'off' } },
   { key: 'swapChannels', category: 'Stereo', label: 'Swap left and right', description: 'Correct channels that were recorded in reverse.', reset: { swapChannels: false } },
@@ -333,13 +351,17 @@ export const audioEffects: readonly Effect[] = [
   { key: 'stereoWidth', category: 'Stereo', label: 'Stereo width', description: 'Narrow or widen the stereo image.', numbers: ['stereoWidth'], reset: { stereoWidth: 0 } },
 ];
 
+export function compressorActive(settings: AudioTreatment): boolean {
+  return settings.compressorEnabled ?? settings.compressorDb !== 0;
+}
+
 export function effectIsActive(settings: AudioTreatment, key: EffectKey): boolean {
   if (Object.prototype.hasOwnProperty.call(eqBandBypassBits, key)
     && (settings.eqBypassed & eqBandBypassBits[key as keyof typeof eqBandBypassBits])) return false;
   if (key === 'spectralRepairs') return settings.spectralRepairs?.some(repair => repair != null && !repair.bypassed) ?? false;
   if (key === 'eqBands') return !!settings.eqBands?.some(band => eqBandIsActive(band, settings.eqStrength));
   if (settings.eqStrength === 0 && (key === 'bassDb' || key === 'presenceDb' || key === 'trebleDb')) return false;
-  if (key === 'compressorDb') return !!(settings.compressorDb || settings.compressorInputDb);
+  if (key === 'compressorDb') return compressorActive(settings) || settings.compressorInputDb !== 0;
   const value = settings[key];
   return typeof value === 'string' ? value !== 'off' : !!value;
 }
