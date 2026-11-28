@@ -6,7 +6,10 @@ mod linux {
         io,
         path::{Path, PathBuf},
         process::Command,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Mutex, MutexGuard, PoisonError,
+        },
     };
     use tagrex_core::{
         media_mutation::{BoundMedia, Current, Error, Limits, Phase, Record, Store},
@@ -14,9 +17,17 @@ mod linux {
     };
 
     const MARKER: &str = "user.tagrex.media_recovery_v1";
-    struct Fixture(PathBuf);
+    struct Fixture {
+        path: PathBuf,
+        _exclusive: MutexGuard<'static, ()>,
+    }
     impl Fixture {
         fn new() -> Self {
+            // A sibling test forks this executable. Before exec closes its
+            // inherited descriptors, it can briefly hold another fixture's
+            // flock after that fixture has dropped its store.
+            static FIXTURES: Mutex<()> = Mutex::new(());
+            let exclusive = FIXTURES.lock().unwrap_or_else(PoisonError::into_inner);
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "tagrex-media-fresh-witness-{}-{}",
@@ -24,20 +35,23 @@ mod linux {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self {
+                path,
+                _exclusive: exclusive,
+            }
         }
         fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
-            let path = self.0.join(name);
+            let path = self.path.join(name);
             fs::write(&path, bytes).unwrap();
             path
         }
         fn store(&self) -> Store {
-            Store::open(&self.0.join("store"), limits(), budget()).unwrap()
+            Store::open(&self.path.join("store"), limits(), budget()).unwrap()
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
     fn budget() -> Budget {
@@ -94,11 +108,11 @@ mod linux {
         let prepared = prepare(&store, &original, b"candidate image");
         let id = prepared.record().id().to_string();
         drop(prepared.publish(&mut sink, &mut ()).unwrap());
-        let preimage = f.0.join("store").join(&id).join("preimage");
+        let preimage = f.path.join("store").join(&id).join("preimage");
         let valid = marker(&preimage);
-        let alias = f.0.join("outside-hardlink.flac");
+        let alias = f.path.join("outside-hardlink.flac");
         fs::hard_link(&preimage, &alias).unwrap();
-        let other = Store::open(&f.0.join("other-store"), limits(), budget()).unwrap();
+        let other = Store::open(&f.path.join("other-store"), limits(), budget()).unwrap();
         let mut wrong_identity = valid.clone();
         *wrong_identity.last_mut().unwrap() ^= 1;
         for malformed in [
@@ -144,7 +158,7 @@ mod linux {
         use std::os::unix::fs::symlink;
         let f = Fixture::new();
         let original = f.put("original.flac", b"original image");
-        let ancestor = f.0.join("ancestor");
+        let ancestor = f.path.join("ancestor");
         fs::create_dir(&ancestor).unwrap();
         fs::create_dir(ancestor.join("nested")).unwrap();
         let store_path = ancestor.join("nested/store");
@@ -152,11 +166,11 @@ mod linux {
         let prepared = prepare(&store, &original, b"candidate image");
         let id = prepared.record().id().to_string();
         drop(prepared.publish(&mut sink, &mut ()).unwrap());
-        let relocated = f.0.join("relocated");
+        let relocated = f.path.join("relocated");
         fs::rename(&ancestor, &relocated).unwrap();
         assert!(store.records().is_err());
         drop(store);
-        let alias = f.0.join("parent-alias");
+        let alias = f.path.join("parent-alias");
         symlink(&relocated, &alias).unwrap();
         let through_alias = alias.join("nested/store");
         let reopened = Store::open(&through_alias, limits(), budget()).unwrap();
@@ -217,11 +231,11 @@ mod linux {
             }
             assert_eq!(fs::read(&original).unwrap(), before);
             assert_eq!(
-                fs::read(f.0.join("store").join(&id).join("preimage")).unwrap(),
+                fs::read(f.path.join("store").join(&id).join("preimage")).unwrap(),
                 before
             );
             assert_eq!(
-                fs::read(f.0.join("store").join(&id).join("candidate.flac")).unwrap(),
+                fs::read(f.path.join("store").join(&id).join("candidate.flac")).unwrap(),
                 after
             );
             assert_eq!(
@@ -264,7 +278,7 @@ mod linux {
         assert!(prepared.publish(&mut acknowledger, &mut ()).is_err());
         assert_eq!(fs::read(&original).unwrap(), b"foreign!!");
         assert_eq!(
-            fs::read(f.0.join("store").join(&id).join("preimage")).unwrap(),
+            fs::read(f.path.join("store").join(&id).join("preimage")).unwrap(),
             b"old image"
         );
         assert_eq!(
@@ -313,7 +327,7 @@ mod linux {
             .unwrap();
         let id = published.record().id().to_string();
         let mut observer = Corrupt {
-            root: f.0.join("store"),
+            root: f.path.join("store"),
             id: id.clone(),
             manifests: 0,
             changed: false,
@@ -327,14 +341,14 @@ mod linux {
         assert!(result.is_err());
         assert_eq!(fs::read(&original).unwrap(), b"new image");
         assert_eq!(
-            fs::read(f.0.join("store").join(&id).join("preimage")).unwrap(),
+            fs::read(f.path.join("store").join(&id).join("preimage")).unwrap(),
             b"old image"
         );
         assert!(
             !observer.removed,
             "cleanup began using an already-corrupted durable retirement proof: {result:?}"
         );
-        assert!(f.0.join("store").join(&id).join("0-preparing").exists());
+        assert!(f.path.join("store").join(&id).join("0-preparing").exists());
     }
 
     #[test]
@@ -379,7 +393,7 @@ mod linux {
         let run = |state: &str| {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "linux::independent_lock_child", "--nocapture"])
-                .env("TAGREX_FRESH_MEDIA_LOCK_ROOT", &f.0)
+                .env("TAGREX_FRESH_MEDIA_LOCK_ROOT", &f.path)
                 .env("TAGREX_FRESH_MEDIA_LOCK_STATE", state)
                 .output()
                 .unwrap();
