@@ -32,6 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.release.outputs.publish }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -126,12 +127,14 @@ jobs:
         with:
           name: tagnetic-${{ matrix.name }}
           if-no-files-found: error
+          # Upload only the current version's installers. AppImage tooling
+          # places helper AppImages under bundle/appimage/tools/.
           path: |
-            target/**/release/bundle/**/*.dmg
-            target/**/release/bundle/**/*.exe
-            target/**/release/bundle/**/*.deb
-            target/**/release/bundle/**/*.rpm
-            target/**/release/bundle/**/*.AppImage
+            target/universal-apple-darwin/release/bundle/dmg/Tagnetic_${{ needs.plan.outputs.version }}_*.dmg
+            target/release/bundle/nsis/Tagnetic_${{ needs.plan.outputs.version }}_*.exe
+            target/release/bundle/deb/Tagnetic_${{ needs.plan.outputs.version }}_*.deb
+            target/release/bundle/rpm/Tagnetic-${{ needs.plan.outputs.version }}-*.rpm
+            target/release/bundle/appimage/Tagnetic_${{ needs.plan.outputs.version }}_*.AppImage
 
 
   publish:

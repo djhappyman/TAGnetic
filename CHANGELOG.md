@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.5.2] - 2026-11-28
+## [1.5.2] - 2026-11-29
 
+- **Join Studio.** Arrange multiple recordings in the Audio Studio timeline.
+  Reorder clips from the list or timeline, trim edges with snapping, or remove
+  silence and selected audio. Cached waveforms stay visible and move with the
+  clips as you drag.
+- **Audition joins.** Preview crossfades and per-clip gain before applying
+  them. Use the same EQ, Dynamics and Repair tools as Split Studio, then
+  export one MP3 or FLAC recording with an optional companion CUE sheet.
 - **Dedicated spectral repair tools.** Reduce, interpolate, de-click, de-hum,
   de-noise, de-rumble, de-plosive, de-ess, patch from a donor, or fade an edge.
   Target the entire track, start at the playhead, or work on a selection.
