@@ -54,7 +54,7 @@ fn joined_review_uses_one_shared_treated_output_and_keeps_the_originals() {
         .unwrap();
     assert_eq!(joined.frames, 1200);
     assert_eq!(joined.channels, 2);
-    assert!(Path::new(&joined.path).starts_with(&cache));
+    assert!(Path::new(&joined.path).starts_with(fs::canonicalize(&cache).unwrap()));
 
     let settings = AudioTreatment {
         gain_db: -6,
