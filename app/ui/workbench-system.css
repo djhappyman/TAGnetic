@@ -233,7 +233,6 @@ body .statusbar #diff-apply { gap:var(--sp-2); padding-inline:var(--sp-4); borde
   body .brand::after { display:none; }
   body .mode-tab .lbl, body.compact-tabs .mode-tab .lbl { display:inline; }
   body button[data-slot='button'].mode-tab { flex:1 1 auto; gap:4px; padding:6px 4px; font-size:var(--text-xs); }
-  body .command-toolbar { flex-wrap:wrap; gap:2px; }
   body .workarea { padding-inline:var(--sp-2); }
   body .library-header #root-field { height:36px; }
   body .library-header .path-open { height:34px; }
@@ -255,11 +254,11 @@ body.staged-view #tracks tbody tr.selected td:not(.dirty):not(.error):not(.sheet
 body.staged-view #tracks tbody tr.selected:hover td:not(.dirty):not(.error):not(.sheet-range) { background: var(--row-hover); }
 
 /* First command-ribbon group: familiar hit targets, quiet shared chrome. */
-body .command-ribbon { gap:10px; flex-wrap:nowrap; min-height:32px; }
-body .command-ribbon .ribbon-group { display:flex; align-items:center; gap:2px; }
+body .command-ribbon { flex-wrap:nowrap; min-height:32px; }
+body .command-ribbon .ribbon-group { display:flex; flex:none; align-items:center; gap:2px; }
 body .command-ribbon button.ribbon-command[data-slot='button'] { width:32px; height:32px; min-height:32px; padding:7px; border:0; border-radius:var(--r-compact); color:var(--muted); background:transparent; transition:background-color 140ms ease,color 140ms ease; }
 body .command-ribbon button.ribbon-command:hover:not(:disabled) { color:var(--text); background:var(--row-hover); }
-body .command-ribbon button.ribbon-command:focus-visible { outline:2px solid var(--accent-ink); outline-offset:2px; }
+body .command-ribbon button.ribbon-command:focus-visible { outline:2px solid var(--accent-ink); outline-offset:-2px; }
 body .command-ribbon button.ribbon-command:disabled { opacity:.35; pointer-events:auto; }
 body .command-ribbon .ribbon-command .ico { width:17px; height:17px; flex:none; }
 body .command-ribbon .ribbon-divider { display:block; flex:none; width:1px; height:18px; background:var(--workbench-seam); }
@@ -269,7 +268,6 @@ body .command-ribbon button.ribbon-menu-trigger { width:42px; gap:3px; }
 body .command-ribbon #group-btn.active { color:var(--muted); background:transparent; }
 body .command-ribbon #group-btn:is(:hover,[aria-expanded='true']) { color:var(--text); background:var(--row-hover); }
 body .command-ribbon .ribbon-chevron { flex:none; }
-@media (max-width:650px) { body .command-ribbon { gap:5px; flex-wrap:wrap; row-gap:6px; } }
 
 /* Focused command dialogs: shell, recessed form, shared footer. */
 :is(#ribbon-number-dialog,#ribbon-import-dialog,#ribbon-remove-dialog,#ribbon-format-dialog) .controller-dialog-content { width:min(520px,calc(100vw - 24px)); max-width:none; }
@@ -295,27 +293,25 @@ body .command-ribbon .ribbon-chevron { flex:none; }
 .ribbon-tool-error { margin:0; color:var(--error); font-size:var(--text-sm); overflow-wrap:anywhere; }
 .ribbon-artwork-settings-icon { position:relative; display:flex; }
 .ribbon-artwork-sliders { position:absolute; right:-3px; bottom:-2px; background:var(--panel); }
-body .command-ribbon { flex-wrap:wrap; row-gap:6px; }
 @media (max-width:440px) { .ribbon-options-grid { grid-template-columns:minmax(0,1fr); } .ribbon-tool-body.modal { padding:var(--sp-4); } }
 
 /* One global navigation row; the fixed ribbon shares the drawer's top edge. */
 body .ribbon-strip { flex:none; min-width:0; container-type:inline-size; container-name:ribbon; padding-inline:4px; margin-block-end:var(--sp-2); box-sizing:border-box; }
-body .ribbon-strip .command-ribbon { width:100%; }
 
 /* Comfortable controls use the available strip, with only a modest expansion
    after folding the sidebar. Compression is continuous rather than two jumps. */
 body .ribbon-strip .command-ribbon {
-  --ribbon-hit:clamp(28px,calc((100cqw - 104px) / 20),32px);
+  --ribbon-hit:clamp(24px,calc((100cqw - 88px) / 21),32px);
   --ribbon-glyph:clamp(17px,calc(100cqw / 36),19px);
-  --ribbon-gap:3px;
-  max-width:760px; justify-content:space-between; gap:6px var(--ribbon-gap);
+  --ribbon-gap:2px;
+  width:100%; max-width:760px; justify-content:space-between; gap:var(--ribbon-gap);
+  overflow-x:auto; scrollbar-width:thin;
 }
 body .ribbon-strip .ribbon-audio > .ribbon-divider { margin-inline-end:var(--ribbon-gap); }
 body .ribbon-strip .command-ribbon button.ribbon-command[data-slot='button'] { width:var(--ribbon-hit); padding:5px; }
 body .ribbon-strip .command-ribbon button.ribbon-menu-trigger[data-slot='button'] { width:calc(var(--ribbon-hit) + 8px); }
 body .ribbon-strip .command-ribbon .ribbon-command .ico { width:var(--ribbon-glyph); height:var(--ribbon-glyph); }
 @container ribbon (max-width:700px) { body .command-ribbon .ribbon-group { gap:0; } }
-@container ribbon (max-width:480px) { body .ribbon-strip .command-ribbon { justify-content:flex-start; } }
 
 /* Header cells stay above edited data cells on both scroll axes. Pinned file,
    artwork and selection headers retain their higher, existing layers. */

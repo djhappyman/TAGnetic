@@ -2954,6 +2954,9 @@ fn main() {
         .manage(Player::new())
         .invoke_handler(tauri::generate_handler![
             audio_studio::audio_split_open,
+            audio_studio::audio_split_join_inspect,
+            audio_studio::audio_split_join_open,
+            audio_studio::audio_split_join_trim,
             audio_studio::audio_split_loading,
             audio_studio::audio_split_cancel_open,
             audio_studio::audio_split_close,

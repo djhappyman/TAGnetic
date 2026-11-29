@@ -1,5 +1,5 @@
 export type Launch = {
-  mode: 'split' | 'convert'; paths: string[]; opener: HTMLElement | null; pendingPaths?: string[];
+  mode: 'split' | 'convert' | 'join'; paths: string[]; opener: HTMLElement | null; pendingPaths?: string[];
   refreshLibrary?: (paths: string[], replaced?: string[]) => Promise<boolean>;
   canReplace?: () => boolean;
 };
@@ -10,6 +10,7 @@ export type Source = {
   path: string;
   frames: number;
   sampleRate: number;
+  channels?: number;
   originalFormat?: Format | null;
   sourceStamp?: string;
   overview?: number[];
@@ -18,7 +19,7 @@ export type Source = {
   stereoOverviewRms?: number[];
   tags?: Tags;
 };
-export type Loading = { frames: number; sampleRate: number; scannedFrames: number; overview: number[]; stereoOverview?: number[]; overviewRms?: number[] };
+export type Loading = { frames: number; sampleRate: number; scannedFrames: number; overview: number[]; stereoOverview?: number[]; overviewRms?: number[]; stereoOverviewRms?: number[] };
 export type Track = {
   id: string;
   startFrame: number;
@@ -153,6 +154,13 @@ export async function choosePath(options: Record<string, unknown>, save = false)
   if (!dialog) throw new Error('The native file chooser is unavailable.');
   const selected = save ? await dialog.save(options) : await dialog.open({ multiple: false, ...options });
   return typeof selected === 'string' ? selected : null;
+}
+
+export async function choosePaths(options: Record<string, unknown>) {
+  const dialog = native()?.dialog;
+  if (!dialog) throw new Error('The native file chooser is unavailable.');
+  const selected = await dialog.open({ ...options, multiple: true });
+  return Array.isArray(selected) ? selected : selected ? [selected] : [];
 }
 
 export const leaf = (path: string) => path.split(/[/\\]/).at(-1) || path;

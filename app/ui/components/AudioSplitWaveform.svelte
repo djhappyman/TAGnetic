@@ -3,17 +3,19 @@
   import { Button } from '@ui-sdk/svelte/button';
   import { createMenuController, Menu, MenuContent, MenuItem } from '@ui-sdk/svelte/menu';
   import { timeLabel, type FrameRange, type PeakTile, type Track } from '../js/audio-split';
+  import { reorderJoinPeaks, type JoinWaveSlice } from '../js/audio-join';
 
   let {
     start, end, total, sampleRate, tile = null, overview, stereoOverview, overviewRms, stereoOverviewRms, stereo = false, playhead, tracks, selected,
     readonly = false, playing = false, coverage = 1, onmove, onseek, oncancel, onselect, onmarker, onviewport, onwheelzoom, ongesture, onkey,
     onplaymarker, onadd, oneditmarker, onremovemarker, ontrim, onrestoremarker, visualPlayhead,
-    loopRegion = null, loopEnabled = false, onloop, onmovetoplayhead, canmove, ontrack, trackTitle,
+    loopRegion = null, loopEnabled = false, onloop, onmovetoplayhead, canmove, ontrack, trackTitle, join, removalMotion, rebuild,
+    tabOrder, tabSelection, grabbedTabs, cachedOrder, onTabPointer, onTabMove, onTabEnd,
   }: {
     start: number; end: number; total: number; sampleRate: number;
     tile?: PeakTile | null; overview: Float32Array; stereoOverview?: Float32Array; stereo?: boolean;
     overviewRms?: Float32Array; stereoOverviewRms?: Float32Array;
-    playhead: number; visualPlayhead?: number; ontrack?: (track: Track) => void; trackTitle?: (track: Track) => string | undefined;
+    playhead: number; visualPlayhead?: number; ontrack?: (track: Track, event: MouseEvent) => void; trackTitle?: (track: Track) => string | undefined;
     tracks: Track[]; selected: string; readonly?: boolean; playing?: boolean; coverage?: number;
     onmove?: (frame: number) => void; onseek?: (frame: number) => void;
     oncancel?: (frame: number) => void; onselect?: (id: string) => void; onmarker?: (id: string, frame: number) => void;
@@ -26,6 +28,19 @@
     onrestoremarker?: (id: string) => void;
     loopRegion?: FrameRange | null; loopEnabled?: boolean; onloop?: (region: FrameRange) => void;
     onmovetoplayhead?: (id: string) => void; canmove?: (id: string) => boolean;
+    removalMotion?: { left: number; right: number } | null;
+    rebuild?: { combined?: PeakTile; stereo?: PeakTile } | null;
+    tabOrder?: Track[]; tabSelection?: readonly string[]; grabbedTabs?: readonly string[];
+    cachedOrder?: readonly JoinWaveSlice[];
+    onTabPointer?: (event: PointerEvent, id: string) => void;
+    onTabMove?: (event: PointerEvent) => void; onTabEnd?: (event: PointerEvent) => void;
+    join?: {
+      range: FrameRange | null;
+      disabled: boolean;
+      onrange: (range: FrameRange | null) => void;
+      oncut: (range: FrameRange) => void;
+      ontrim: (frame?: number) => void;
+    };
   } = $props();
 
   let surface: HTMLDivElement;
@@ -35,7 +50,7 @@
   type LoopEdge = 'start' | 'end';
   type Drag = GesturePointer & {
     prior: number; frame: number; marker?: string;
-    loop?: { anchor: number; edge?: LoopEdge };
+    loop?: { anchor: number; edge?: LoopEdge; edit?: boolean };
     min: number; max: number; first: number; range: number; initialFirst: number;
     downX: number; downY: number; x: number; moved: boolean;
   };
@@ -62,7 +77,7 @@
     return { width, height, scale: Math.min(3, window.devicePixelRatio || 1), color: getComputedStyle(canvas).color };
   }
 
-  function draw(canvas: HTMLCanvasElement, size: CanvasSize, grid: boolean, first: number, last: number, levels: PeakTile[], lanes = 1) {
+  function draw(canvas: HTMLCanvasElement, size: CanvasSize, grid: boolean, first: number, last: number, levels: PeakTile[], lanes = 1, rebuilding = false) {
     const context = canvas.getContext('2d');
     if (!context || !size.width || !size.height) return;
     const { width, height, scale, color } = size;
@@ -96,6 +111,7 @@
       const stride = level.stereo ? 4 : 2;
       const count = level.values.length / stride;
       if (!count || level.end <= level.start) continue;
+      const ghost = rebuilding && level !== fine;
       const step = (level.end - level.start) / count;
       const from = Math.max(0, Math.floor((first - level.start) / step));
       const until = Math.min(count, Math.ceil((last - level.start) / step));
@@ -149,14 +165,25 @@
         };
         const plot = (begin: number, until: number) => {
           if (begin >= until) return;
-          context.globalAlpha = wideBins ? 0.17 : 0.27;
+          context.globalAlpha = (wideBins ? 0.17 : 0.27) * (ghost ? 0.38 : 1);
           context.fill(path(begin, until, amplitude));
           if (hasRms) {
-            context.globalAlpha = wideBins ? 0.29 : 0.43;
+            context.globalAlpha = (wideBins ? 0.29 : 0.43) * (ghost ? 0.38 : 1);
             context.fill(path(begin, until, energyEdge));
           }
         };
-        if (fine && level !== fine) {
+        if (ghost && fine) {
+          // Clip the old envelope at the exact progress edge, even if a peak
+          // bin straddles it. The rebuilt signal owns the scanned prefix.
+          const edge = Math.max(0, toX(fine.end));
+          if (edge >= pixelsWide) continue;
+          context.save();
+          context.beginPath();
+          context.rect(edge, 0, pixelsWide - edge, pixelsHigh);
+          context.clip();
+          plot(Math.max(from, Math.floor((fine.end - level.start) / step)), until);
+          context.restore();
+        } else if (fine && level !== fine) {
           plot(from, Math.min(until, Math.ceil((fine.start - level.start) / step)));
           plot(Math.max(from, Math.floor((fine.end - level.start) / step)), until);
         } else plot(from, until);
@@ -168,13 +195,31 @@
   const channelCoarse = $derived(stereo && stereoOverview?.length
     ? { ...coarse, values: stereoOverview, rms: stereoOverviewRms, stereo: true }
     : coarse);
+  const cachedSlices = $derived(cachedOrder?.filter(slice => slice.start < end && slice.end > start) ?? []);
+  const miniCoarse = $derived(cachedOrder
+    ? { ...coarse, values: reorderJoinPeaks(overview, total, cachedOrder), rms: undefined }
+    : coarse);
 
   $effect(() => {
-    if (mini && miniSize) draw(mini, miniSize, false, 0, total, [coarse]);
+    if (mini && miniSize) draw(mini, miniSize, false, 0, total, rebuild?.combined ? [miniCoarse, rebuild.combined] : [miniCoarse], 1, !!rebuild);
   });
   $effect(() => {
-    if (detail && detailSize) draw(detail, detailSize, true, start, end, tile ? [channelCoarse, tile] : [channelCoarse], stereo ? 2 : 1);
+    const overlay = rebuild ? stereo ? rebuild.stereo : rebuild.combined : tile;
+    const levels = cachedOrder ? (overlay ? [overlay] : []) : overlay ? [channelCoarse, overlay] : [channelCoarse];
+    if (detail && detailSize) draw(detail, detailSize, true, start, end, levels, stereo ? 2 : 1, !!rebuild && !cachedOrder);
   });
+
+  function attachCachedSlice(canvas: HTMLCanvasElement, slice: JoinWaveSlice) {
+    const level = channelCoarse;
+    const lanes = stereo ? 2 : 1;
+    const first = slice.sourceStart + Math.max(0, start - slice.start);
+    const last = slice.sourceStart + Math.min(end, slice.end) - slice.start;
+    const paint = () => draw(canvas, measure(canvas), false, first, last, [level], lanes);
+    const observer = new ResizeObserver(paint);
+    observer.observe(canvas);
+    paint();
+    return () => observer.disconnect();
+  }
 
   function observe(node: HTMLDivElement) {
     const update = () => {
@@ -214,16 +259,20 @@
   const announceFrame = $derived(playing ? Math.min(total, Math.round(Math.floor(playhead * 10 / sampleRate) * sampleRate / 10)) : playhead);
   const visible = $derived(tracks.map((track, index) => ({ track, index }))
     .filter(({ track }) => track.startFrame >= start && track.startFrame <= end));
-  const trackHeaders = $derived(tracks.map((track, index) => ({
+  const headerTracks = $derived(tabOrder ?? tracks);
+  const trackHeaders = $derived(headerTracks.map((track, index) => ({
     track, index,
     start: drag?.marker === track.id ? drag.frame : track.startFrame,
-    end: drag?.marker && drag.marker === tracks[index + 1]?.id ? drag.frame : (tracks[index + 1]?.startFrame ?? total),
+    end: drag?.marker && drag.marker === headerTracks[index + 1]?.id ? drag.frame : (headerTracks[index + 1]?.startFrame ?? total),
   })).filter(region => region.start < end && region.end > start));
-  const selectedHeader = $derived(trackHeaders.find(region => region.track.id === selected));
+  const selectedHeader = $derived(!tabOrder ? trackHeaders.find(region => region.track.id === selected) : undefined);
   const firstTrack = $derived(tracks[0]);
   const opening = $derived(drag && drag.marker === firstTrack?.id ? drag.frame : firstTrack?.startFrame ?? 0);
   const shownPlayhead = $derived(visualPlayhead ?? playhead);
-  const shownLoop = $derived(drag?.loop ? orderedRange(drag.loop.anchor, drag.frame) : loopRegion);
+  const shownLoop = $derived(drag?.loop && !drag.loop.edit ? orderedRange(drag.loop.anchor, drag.frame) : loopRegion);
+  const shownSelection = $derived(drag?.loop?.edit ? orderedRange(drag.loop.anchor, drag.frame) : join?.range);
+  let keyboardAnchor: number | undefined;
+  let keyboardEnd: number | undefined;
 
   function orderedRange(first: number, last: number): FrameRange {
     return { start: Math.min(first, last), end: Math.max(first, last) };
@@ -248,7 +297,8 @@
     const { left, width } = axis.getBoundingClientRect();
     const at = Math.round(first + range * pointerFraction(event.clientX, { left, width }));
     const loop = edge && loopRegion ? { anchor: edge === 'start' ? loopRegion.end : loopRegion.start, edge }
-      : event.shiftKey && axis === surface ? { anchor: at } : undefined;
+      : event.shiftKey && axis === surface ? { anchor: at, edit: !!join } : undefined;
+    keyboardAnchor = keyboardEnd = undefined;
     if (loop) marker = undefined;
     const frame = edge && loopRegion ? loopRegion[edge] : marker?.startFrame ?? Math.min(loop ? total : total - 1, at);
     const index = marker ? tracks.indexOf(marker) : -1;
@@ -276,6 +326,7 @@
 
   let pointerTarget = 0;
   function movePlayheadOrMarker(event: PointerEvent, active: Drag) {
+    if (join && active.marker) return;
     if ((active.marker || active.loop) && !active.moved) {
       const distance = active.loop ? Math.abs(event.clientX - active.downX) : Math.hypot(event.clientX - active.downX, event.clientY - active.downY);
       if (distance < 4) return;
@@ -361,17 +412,26 @@
     endGesture(true);
   }
 
-  function endGesture(canceled: boolean) {
+  export function resetJoinInteractions() {
+    endGesture(true, false);
+    cancelAnimationFrame(viewFrame);
+    viewFrame = 0;
+    pendingView = null;
+    keyboardAnchor = keyboardEnd = undefined;
+    if (menuOpen) menuController.close();
+  }
+
+  function endGesture(canceled: boolean, restore = true) {
     const active = drag || panDrag;
     if (!active) return;
     releasedPointer = active.pointer;
-    if (drag) endDrag(canceled);
-    else finishPan(canceled);
+    if (drag) endDrag(canceled, restore);
+    else finishPan(canceled && restore);
     if (active.control.hasPointerCapture(active.pointer)) active.control.releasePointerCapture(active.pointer);
     ongesture?.(false);
   }
 
-  function endDrag(canceled: boolean) {
+  function endDrag(canceled: boolean, restore: boolean) {
     if (!drag) return;
     const { marker, loop, prior, moved, first, initialFirst, range } = drag;
     const frame = moveFrame ? pointerTarget : drag.frame;
@@ -381,12 +441,18 @@
     edgeFrame = 0;
     drag = null;
     if (canceled) {
-      if (first !== initialFirst) onviewport?.(initialFirst, range);
-      if (!marker && !loop) oncancel?.(prior);
+      if (restore) {
+        if (first !== initialFirst) onviewport?.(initialFirst, range);
+        if (!marker && !loop) oncancel?.(prior);
+      }
       return;
     }
     if (loop) {
-      if (moved && frame !== loop.anchor && (!loop.edge || frame !== prior)) onloop?.(orderedRange(loop.anchor, frame));
+      if (moved && frame !== loop.anchor && (!loop.edge || frame !== prior)) {
+        const range = orderedRange(loop.anchor, frame);
+        if (loop.edit) join?.onrange(range);
+        else onloop?.(range);
+      }
     } else if (marker) {
       if (!moved) onplaymarker?.(marker, prior);
       else if (frame !== prior) onmarker?.(marker, frame);
@@ -404,6 +470,15 @@
 
   function sliderKeys(event: KeyboardEvent) {
     if (cancelByKey(event) || openMenuFromKey(event)) return;
+    if (join && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+      event.preventDefault();
+      if (!join.range || keyboardAnchor === undefined) keyboardAnchor = keyboardEnd = playhead;
+      keyboardEnd = Math.min(total, Math.max(0, (keyboardEnd ?? playhead)
+        + (event.key === 'ArrowLeft' ? -1 : 1) * Math.max(1, Math.round(sampleRate / 100))));
+      join.onrange(orderedRange(keyboardAnchor, keyboardEnd));
+      return;
+    }
+    keyboardAnchor = keyboardEnd = undefined;
     const delta = event.shiftKey ? 10 * sampleRate : sampleRate;
     const frames: Record<string, number> = {
       ArrowLeft: playhead - delta, ArrowDown: playhead - delta,
@@ -420,7 +495,7 @@
     if (cancelByKey(event) || openMenuFromKey(event)) return;
     // Native button activation handles Enter and Space. Keep Shift+Space for looping.
     if (event.key === 'Enter' || (event.key === ' ' && !event.shiftKey)) return;
-    if (!event.altKey && !event.ctrlKey && !event.metaKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    if (!join && !event.altKey && !event.ctrlKey && !event.metaKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
       event.preventDefault();
       const step = event.shiftKey ? Math.max(1, Math.round(sampleRate / 100)) : 1;
       onmarker?.(track.id, track.startFrame + (event.key === 'ArrowLeft' ? -step : step));
@@ -576,16 +651,22 @@
 </script>
 
 <div class="audio-split-wave" {@attach observe}>
-  {#if !readonly && trackHeaders.length}
-    <div class="track-headers" aria-label="Timeline tracks" role="group">
+  {#if trackHeaders.length}
+    <div class="track-headers" aria-label="Timeline tracks" role="group" data-reordering={!!tabOrder} data-join={!!join}
+      onpointermove={onTabMove} onpointerup={onTabEnd} onpointercancel={onTabEnd} onlostpointercapture={onTabEnd}>
       {#each trackHeaders as region (region.track.id)}
         {@const title = trackTitle?.(region.track) || ''}
-        <Button type="button" class="track-header" aria-pressed={region.track.id === selected}
-          aria-label={title ? `Go to track ${region.index + 1}, ${title}` : `Go to track ${region.index + 1}`}
-          title={title || `Track ${region.index + 1}`}
+        {@const duration = timeLabel(region.end - region.start, sampleRate, 0)}
+        <Button type="button" class="track-header" aria-pressed={tabSelection?.includes(region.track.id) ?? (region.track.id === selected)}
+          disabled={readonly && !onTabPointer} data-muted={!!grabbedTabs && !grabbedTabs.includes(region.track.id)}
+          data-grabbed={grabbedTabs?.includes(region.track.id) || undefined}
+          aria-label={`Go to track ${region.index + 1}${title ? ', ' + title : ''}, duration ${duration}`}
+          title={join ? undefined : `${title || 'Track ' + (region.index + 1)} · ${duration}`}
           style={`left:${Math.max(0, percent(region.start))}%;right:${Math.max(0, 100 - percent(region.end))}%`}
-          onclick={() => ontrack?.(region.track)}>
-          <span>{String(region.index + 1).padStart(2, '0')}</span>{#if title}<span>{title}</span>{/if}
+          onpointerdown={event => onTabPointer?.(event, region.track.id)}
+          onclick={event => ontrack?.(region.track, event)}>
+          <span class="tab-number">{String(region.index + 1).padStart(2, '0')}</span>
+          <span class="tab-title">{title}</span><span class="tab-duration">{duration}</span>
         </Button>
       {/each}
     </div>
@@ -600,6 +681,22 @@
               style:right={`${Math.max(0, 100 - percent(selectedHeader.end))}%`} aria-hidden="true"></div>
           {/if}
           <canvas bind:this={detail} aria-hidden="true"></canvas>
+          {#if cachedOrder}
+            {@const built = stereo ? rebuild?.stereo?.end : rebuild?.combined?.end}
+            <div class="cached-waves" data-ghost={!!rebuild} aria-hidden="true"
+              style:clip-path={`inset(0 0 0 ${Math.max(0, Math.min(100, percent(built ?? 0)))}%)`}>
+              {#each cachedSlices as slice (slice.id)}
+                <div class="cached-wave" data-muted={!!grabbedTabs && !grabbedTabs.includes(slice.id)}
+                  data-grabbed={grabbedTabs?.includes(slice.id) || undefined}
+                  style:left={`${Math.max(0, percent(slice.start))}%`} style:right={`${Math.max(0, 100 - percent(slice.end))}%`}>
+                  <canvas {@attach node => attachCachedSlice(node, slice)}></canvas>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if removalMotion}
+            <div class="removed-region" style:left={`${removalMotion.left}%`} style:right={`${removalMotion.right}%`} aria-hidden="true"></div>
+          {/if}
           {#if stereo}
             <div class="channel-label left">Left</div>
             <div class="channel-label right">Right</div>
@@ -612,18 +709,22 @@
             <div class="trimmed-opening" style:width={`${Math.min(100, percent(opening))}%`} aria-hidden="true"></div>
           {/if}
           {#if shownLoop && shownLoop.start < shownLoop.end && shownLoop.start < end && shownLoop.end > start}
-            <div class="loop-region" data-active={loopEnabled || !!drag?.loop}
+            <div class="loop-region" data-active={loopEnabled || (!!drag?.loop && !drag.loop.edit)}
               style:left={`${Math.max(0, percent(shownLoop.start))}%`} style:right={`${Math.max(0, 100 - percent(shownLoop.end))}%`} aria-hidden="true">
               {#if percent(shownLoop.end) - percent(shownLoop.start) > 8}<span>Loop</span>{/if}
             </div>
           {/if}
+          {#if join && shownSelection && shownSelection.start < shownSelection.end && shownSelection.start < end && shownSelection.end > start}
+            <div class="join-selection" style:left={`${Math.max(0, percent(shownSelection.start))}%`}
+              style:right={`${Math.max(0, 100 - percent(shownSelection.end))}%`} aria-hidden="true"></div>
+          {/if}
           {#each visible as { track, index } (track.id)}
             {@const position = drag?.marker === track.id ? drag.frame : track.startFrame}
             {@const sourceEdge = position === 0 ? 'start' : position === total ? 'end' : undefined}
-            <Button class={['marker', { selected: track.id === selected }]} type="button"
+            <Button class={['marker', { selected: track.id === selected }]} type="button" disabled={readonly}
               style={`left:${percent(position)}%`}
               data-cut-id={track.id} data-dragging={drag?.marker === track.id} data-source-edge={sourceEdge}
-              aria-label={`${index === 0 ? 'Start of Track 1' : 'Cut'} at ${timeLabel(track.startFrame, sampleRate)}`} aria-pressed={track.id === selected}
+              aria-label={`${join ? index === 0 ? 'Start of clip 1' : 'Join' : index === 0 ? 'Start of Track 1' : 'Cut'} at ${timeLabel(track.startFrame, sampleRate)}`} aria-pressed={track.id === selected}
               aria-haspopup="menu"
               onclick={event => { if (event.detail === 0) onplaymarker?.(track.id, track.startFrame); }}
               onkeydown={event => markerKeys(event, track)}
@@ -655,7 +756,17 @@
     <MenuContent class="app-select-menu studio-wave-context" finalFocus="none" aria-label="Waveform commands" onkeydowncapture={menuKeys}>
       {#if menuTarget}
         {@const target = menuTarget}
-        {#if target.marker}
+        {#if join}
+          {@const range = join.range}
+          <MenuItem disabled={join.disabled || !range || range.start >= range.end || range.end - range.start >= total}
+            onSelect={() => { if (range) join?.oncut(range); }}>Cut selected range</MenuItem>
+          <MenuItem disabled={join.disabled} onSelect={() => join?.ontrim(target.frame)}>Remove edge silence from clip</MenuItem>
+          <MenuItem disabled={join.disabled} onSelect={() => join?.ontrim()}>Remove edge silence from all clips</MenuItem>
+          {#if range && range.start < range.end}
+            <MenuItem onSelect={() => onloop?.(range)}>Loop selected range</MenuItem>
+            <MenuItem onSelect={() => join?.onrange(null)}>Clear selection</MenuItem>
+          {/if}
+        {:else if target.marker}
           {@const id = target.marker}
           {#if id === firstTrack?.id}
             <MenuItem onSelect={() => { editingFromMenu = true; oneditmarker?.(id); }}>Edit start time</MenuItem>
@@ -688,6 +799,12 @@
   <div class="overview">
     <canvas bind:this={mini} aria-hidden="true"></canvas>
     <div class="window" style:left={`${start / Math.max(1,total) * 100}%`} style:width={`${span / Math.max(1,total) * 100}%`}></div>
+    {#if rebuild}
+      <div class="rebuild-progress" role="progressbar" aria-label="Updating waveform" aria-valuemin={0} aria-valuemax={total}
+        aria-valuenow={rebuild.combined?.end}>
+        <span style:width={`${(rebuild.combined?.end ?? 0) / Math.max(1, total) * 100}%`}></span>
+      </div>
+    {/if}
     {#if !readonly}<div class="overview-pan" role="slider" tabindex="0" aria-label="Waveform overview"
       title="Drag to move the visible range" aria-valuemin={0} aria-valuemax={Math.max(0,total - span)} aria-valuenow={start}
       aria-valuetext={`View centred at ${timeLabel(center, sampleRate)}`}
@@ -699,9 +816,22 @@
 <style>
   .audio-split-wave { position:relative; display:grid; gap:var(--sp-1); }
   .track-headers { position:relative; height:28px; overflow:hidden; background:var(--panel); border-radius:var(--r-media) var(--r-media) 0 0; margin-bottom:calc(-1 * var(--sp-1)); }
-  .track-headers :global(.track-header) { position:absolute; inset-block:0; display:flex; align-items:center; gap:var(--sp-1); overflow:hidden; padding:0; border:0; border-radius:0; font-size:var(--text-xs); color:var(--muted); background:transparent; white-space:nowrap; }
-  .track-headers :global(.track-header span:first-child) { margin-inline-start:var(--sp-2); font-family:var(--font-literal); }
-  .track-headers :global(.track-header span:last-child) { overflow:hidden; text-overflow:ellipsis; }
+  .track-headers :global(.track-header) { position:absolute; inset-block:0; display:flex; align-items:center; justify-content:flex-start; gap:var(--sp-1); overflow:hidden; padding:0; border:0; border-radius:0; font:var(--fw-medium) var(--text-xs)/1.2 var(--font-ui); color:var(--muted); background:transparent; white-space:nowrap; container:timeline-tab / inline-size; }
+  .tab-number { flex:none; margin-inline-start:var(--sp-2); font-variant-numeric:tabular-nums; }
+  .tab-title { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  .tab-duration { flex:none; margin-inline-start:auto; margin-inline-end:var(--sp-2); color:var(--muted); font-variant-numeric:tabular-nums; }
+  @container timeline-tab (max-width:112px) { .tab-duration { display:none; } }
+  .track-headers[data-reordering=true] :global(.track-header) { opacity:1; transition:left 160ms ease, right 160ms ease, opacity 140ms ease; }
+  .track-headers[data-reordering=true] :global(.track-header[data-muted=true]) { opacity:.44; }
+  .track-headers[data-reordering=true] :global(.track-header[data-grabbed=true]) { z-index:1; }
+  .track-headers[data-join=true] :global(.track-header:not(:disabled)) { touch-action:none; }
+  .cached-waves { position:absolute; inset:0; pointer-events:none; transition:opacity 130ms ease; }
+  .cached-waves[data-ghost=true] { opacity:.38; }
+  .cached-wave { position:absolute; inset-block:0; min-width:0; overflow:hidden; transition:left 160ms ease,right 160ms ease,opacity 140ms ease; }
+  .cached-wave[data-muted=true] { opacity:.38; animation:dim-cached-wave 140ms ease; }
+  .cached-wave[data-grabbed=true] { z-index:1; }
+  @keyframes dim-cached-wave { from { opacity:1; } to { opacity:.38; } }
+  @media (prefers-reduced-motion:reduce) { .track-headers[data-reordering=true] :global(.track-header),.cached-wave,.cached-waves { transition:none; animation:none; } }
   .track-headers :global(.track-header[aria-pressed=true]) { color:var(--text); background:var(--sel-tint); }
   .track-headers :global(.track-header:hover) { color:var(--text); background:var(--row-hover); }
   .track-headers :global(.track-header:focus-visible) { color:var(--text); outline:2px solid var(--accent); outline-offset:-2px; }
@@ -728,6 +858,12 @@
   .hint { position:absolute; inset:0; display:grid; place-items:center; pointer-events:none; color:var(--muted); }
   .loop-region { position:absolute; inset-block:0; pointer-events:none; background:color-mix(in srgb,var(--accent) 9%,transparent); }
   .loop-region[data-active=true] { background:color-mix(in srgb,var(--accent) 12%,transparent); border-inline:1px solid color-mix(in srgb,var(--accent) 65%,transparent); }
+  .join-selection { position:absolute; inset-block:0; pointer-events:none; background:color-mix(in srgb,var(--accent) 20%,transparent); border-inline:1px solid var(--accent); }
+  .removed-region { position:absolute; inset-block:0; pointer-events:none; background:color-mix(in srgb,var(--error) 24%,transparent); transform-origin:left; animation:remove-audio 160ms cubic-bezier(.2,.7,.3,1) both; }
+  .rebuild-progress { position:absolute; inset-inline:0; inset-block-end:0; height:2px; pointer-events:none; }
+  .rebuild-progress span { display:block; height:100%; background:var(--accent-ink); }
+  @keyframes remove-audio { from { opacity:1; transform:scaleX(1); } to { opacity:0; transform:scaleX(0); } }
+  @media (prefers-reduced-motion:reduce) { .removed-region { display:none; } }
   .loop-region span { margin-inline-start:var(--sp-1); color:var(--text); font-size:var(--text-xs); }
   .loop-handle { position:absolute; bottom:1px; z-index:2; width:18px; height:24px; translate:-50% 0; cursor:ew-resize; touch-action:none; }
   .loop-handle[data-edge=start] { translate:-30% 0; }

@@ -8,11 +8,11 @@ use std::sync::{
 };
 use tagrex_commands::audio_studio::{
     AudioTreatment, CueEncoding, DiscogsProposal, DraftSegment, EqBand, EqReferenceMatch,
-    ExportResult, ImportedCue, OpenedRecording, PreviewComparison, PreviewMonitor, Progress,
-    ProviderAnchor, RecordingProgress, RepairChannel, RepairLearnKind, RepairLearning,
-    RestoreResult, Review, ReviewRequest, SpectralRepair, SpectrogramChannel, SpectrogramDetail,
-    SpectrogramFocus, SpectrumView, Studio, StudioError, TreatmentAnalysis, TreatmentProbe,
-    TreatmentProbeOptions,
+    ExportResult, FrameRange, ImportedCue, JoinClip, JoinRecording, OpenedRecording,
+    PreviewComparison, PreviewMonitor, Progress, ProviderAnchor, RecordingProgress, RepairChannel,
+    RepairLearnKind, RepairLearning, RestoreResult, Review, ReviewRequest, SpectralRepair,
+    SpectrogramChannel, SpectrogramDetail, SpectrogramFocus, SpectrumView, Studio, StudioError,
+    TreatmentAnalysis, TreatmentProbe, TreatmentProbeOptions,
 };
 use tagrex_commands::ErrorDto;
 use tauri::{
@@ -304,6 +304,8 @@ impl Drop for UnclaimedRecording {
 }
 
 static OPEN: blocking::Queue = blocking::Queue::new();
+static JOIN: blocking::Queue = blocking::Queue::new();
+static JOIN_CACHE_CHECKED: std::sync::Once = std::sync::Once::new();
 static PEAKS: blocking::Queue = blocking::Queue::new();
 static LATEST_PEAKS: blocking::Latest = blocking::Latest::new();
 static TREATMENT: blocking::Queue = blocking::Queue::new();
@@ -361,6 +363,94 @@ pub(super) async fn audio_split_open(
         })
         .await?;
     Ok(opened.claim())
+}
+
+#[tauri::command]
+pub(super) async fn audio_split_join_inspect(
+    studio: State<'_, StudioState>,
+    openings: State<'_, Openings>,
+    paths: Vec<String>,
+    request_id: Option<String>,
+) -> Result<Vec<JoinRecording>, ErrorDto> {
+    let studio = studio.inner().clone();
+    let request = request_id.map(|id| openings.register(id)).transpose()?;
+    let opening = request.as_ref().map(|request| request.opening.clone());
+    JOIN.run(move || {
+        studio
+            .inspect_join(paths, || {
+                opening
+                    .as_ref()
+                    .is_some_and(|job| job.cancel.load(Ordering::Acquire))
+            })
+            .map_err(shell_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn audio_split_join_open(
+    app: tauri::AppHandle,
+    studio: State<'_, StudioState>,
+    openings: State<'_, Openings>,
+    clips: Vec<JoinClip>,
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
+    request_id: String,
+) -> Result<OpenedRecording, ErrorDto> {
+    let studio = studio.inner().clone();
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .map_err(shell_error)?
+        .join("audio-studio");
+    let request = openings.register(request_id)?;
+    let opening = request.opening.clone();
+    let opened = JOIN
+        .run(move || {
+            JOIN_CACHE_CHECKED.call_once(|| studio.clean_join_cache(&cache));
+            let recording = studio
+                .open_join(
+                    clips,
+                    &cache,
+                    sample_rate,
+                    channels,
+                    || opening.cancel.load(Ordering::Acquire),
+                    |progress| {
+                        if let Ok(mut current) = opening.progress.lock() {
+                            *current = Some(progress);
+                        }
+                    },
+                )
+                .map_err(shell_error)?;
+            Ok(UnclaimedRecording {
+                studio,
+                recording: Some(recording),
+            })
+        })
+        .await?;
+    Ok(opened.claim())
+}
+
+#[tauri::command]
+pub(super) async fn audio_split_join_trim(
+    studio: State<'_, StudioState>,
+    openings: State<'_, Openings>,
+    clips: Vec<JoinClip>,
+    request_id: Option<String>,
+) -> Result<Vec<Option<FrameRange>>, ErrorDto> {
+    let studio = studio.inner().clone();
+    let request = request_id.map(|id| openings.register(id)).transpose()?;
+    let opening = request.as_ref().map(|request| request.opening.clone());
+    JOIN.run(move || {
+        studio
+            .trim_join(clips, || {
+                opening
+                    .as_ref()
+                    .is_some_and(|job| job.cancel.load(Ordering::Acquire))
+            })
+            .map_err(shell_error)
+    })
+    .await
 }
 
 #[tauri::command]

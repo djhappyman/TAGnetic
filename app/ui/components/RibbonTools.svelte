@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Eraser, FolderPen, TextCursorInput, ListOrdered, ImagePlus, ImageUp, Image as ImageIcon, SlidersHorizontal, FileMusic, AudioLines, Scissors, X } from '@lucide/svelte';
+  import { Eraser, FolderPen, TextCursorInput, ListOrdered, ImagePlus, ImageUp, Image as ImageIcon, SlidersHorizontal, FileMusic, AudioLines, GitMerge, Scissors, X } from '@lucide/svelte';
   import ControllerDialog from './ControllerDialog.svelte';
   import FormatFieldsDialog from './FormatFieldsDialog.svelte';
   import AutonumberDialog from './AutonumberDialog.svelte';
@@ -79,6 +79,7 @@
 <div class="ribbon-group ribbon-audio" role="group" aria-label="Audio">
   <span class="ribbon-divider" aria-hidden="true"></span>
   <Button id="ribbon-audio-split" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={busy || working || selected > 1} title={selected > 1 ? 'Select one recording to split' : selected ? 'Split a recording into tracks' : 'Choose a recording or CUE sheet'} aria-label="Split recording" onclick={event => openAudio('split', event.currentTarget)}><Scissors class="ico" size={17} strokeWidth={1.7}/></Button>
+  <Button id="ribbon-audio-join" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={busy || working} title="Join recordings into one file" aria-label="Join recordings" onclick={event => openAudio('join', event.currentTarget)}><GitMerge class="ico" size={17} strokeWidth={1.7}/></Button>
   <Button id="ribbon-audio-convert" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={!selected || busy || working} title="Convert selected audio files" aria-label="Convert audio" onclick={event => openAudio('convert', event.currentTarget)}><AudioLines class="ico" size={17} strokeWidth={1.7}/></Button>
   <Button id="ribbon-lyrics" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled title="Import lyrics — coming later" aria-label="Import lyrics — coming later"><FileMusic class="ico" size={17} strokeWidth={1.7}/></Button>
 </div>

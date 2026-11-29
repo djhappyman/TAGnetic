@@ -15,12 +15,12 @@
   import { defaultSplitFilePattern, directory, leaf, type Format, type Progress, type Review, type SaveMode, type SplitMethod } from '../js/audio-split';
 
   let {
-    split, canCopy, copying, treated, blocked, sampleRate, sourcePaths, saveMode = $bindable(), destination = $bindable(),
+    split, join = false, canCopy, copying, treated, blocked, sampleRate, sourcePaths, saveMode = $bindable(), destination = $bindable(),
     backupDirectory = $bindable(), createFolder = $bindable(), folderPattern = $bindable(),
     format = $bindable(), splitMethod = $bindable(), bitrate = $bindable(), namePattern = $bindable(),
     review, progress, previewing, finished, backups, restored, exportWarnings, outputAudition, effects = [], onbrowse, onchange, onaudition,
   }: {
-    split: boolean; canCopy: boolean; copying: boolean; treated: boolean; blocked: boolean; sampleRate: number; sourcePaths: string[];
+    split: boolean; join?: boolean; canCopy: boolean; copying: boolean; treated: boolean; blocked: boolean; sampleRate: number; sourcePaths: string[];
     saveMode: SaveMode; destination: string; backupDirectory: string; createFolder: boolean; folderPattern: string;
     format: Format; bitrate: number; namePattern: string; splitMethod: SplitMethod;
     review: Review | null; progress: Progress | null; previewing: boolean; finished: string[]; backups: string[];
@@ -103,10 +103,12 @@
           onValueChange={value => { destination = value; onchange(true); }}/>
         <Button variant="ghost" size="icon-sm" class="field-action" title="Choose output folder" aria-label="Choose output folder"
           disabled={saveMode !== 'folder' || blocked} onclick={() => onbrowse()}><FolderOpen size={15}/></Button>
-        {#each saveChoices as choice (choice.value)}
-          <Button variant="ghost" size="icon-sm" class="field-action location-mode" aria-pressed={saveMode === choice.value}
-            title={choice.label} aria-label={choice.label} disabled={blocked} onclick={() => toggleSaveMode(choice.value)}><choice.icon size={17}/></Button>
-        {/each}
+        {#if !join}
+          {#each saveChoices as choice (choice.value)}
+            <Button variant="ghost" size="icon-sm" class="field-action location-mode" aria-pressed={saveMode === choice.value}
+              title={choice.label} aria-label={choice.label} disabled={blocked} onclick={() => toggleSaveMode(choice.value)}><choice.icon size={17}/></Button>
+          {/each}
+        {/if}
       </div>
       {#if saveMode === 'replace'}
         <div class="recovery">
@@ -163,7 +165,7 @@
                 <label class="field-label" for="split-output-bitrate">MP3 quality</label>
                 <div class="action-field">
                   <select id="split-output-bitrate" bind:value={bitrate} onchange={() => onchange()}>
-                    {#if !split || sampleRate >= 32000}
+                    {#if (!split && !join) || sampleRate >= 32000}
                       <option value={320}>320 kbps</option>
                       <option value={256}>256 kbps</option>
                       <option value={192}>192 kbps</option>
@@ -182,7 +184,7 @@
       </div>
     </fieldset>
 
-    {@render patternEditor('file', 'Filename pattern', namePattern, split ? 'Track number – Title' : 'Keep source filenames')}
+    {@render patternEditor('file', 'Filename pattern', namePattern, split ? 'Track number – Title' : join ? 'Joined recording' : 'Keep source filenames')}
     <Checkbox checked={createFolder} class="new-folder" disabled={blocked}
       onCheckedChange={next => { createFolder = next === true; onchange(); }}>
       <span class="new-folder-check" aria-hidden="true">{#if createFolder}<Check size={12}/>{/if}</span>
@@ -201,7 +203,7 @@
             <MenuItem onSelect={() => choosePattern(target, '%album%')}>Album</MenuItem>
             <MenuItem onSelect={() => choosePattern(target, '%albumartist% - %album%')}>Album Artist – Album</MenuItem>
           {:else}
-            <MenuItem onSelect={() => choosePattern(target, split ? defaultSplitFilePattern : '')}>{split ? 'Track number – Title (default)' : 'Source filename (default)'}</MenuItem>
+            <MenuItem onSelect={() => choosePattern(target, split ? defaultSplitFilePattern : '')}>{split ? 'Track number – Title (default)' : join ? 'Joined recording (default)' : 'Source filename (default)'}</MenuItem>
             <MenuItem onSelect={() => choosePattern(target, '%artist% - %title%')}>Artist – Title</MenuItem>
           {/if}
           {#if maskPresets.length}

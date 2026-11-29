@@ -20,8 +20,8 @@ async function picker(page, path) {
 const paths = page => page.evaluate(() => window.tagrex.tracks.map(t => t.path));
 const selected = page => page.evaluate(() => [...window.tagrex.selection]);
 
-test('twenty commands have eight group dividers and selection follows the filtered model', async ({ page }) => {
-  await expect(page.locator('.command-ribbon button.ribbon-command')).toHaveCount(20);
+test('commands have eight group dividers and selection follows the filtered model', async ({ page }) => {
+  await expect(page.locator('.command-ribbon button.ribbon-command')).toHaveCount(21);
   await expect(page.locator('.ribbon-divider')).toHaveCount(8);
   await expect(page.locator('#more-btn')).toBeHidden();
   await page.locator('#ribbon-clear-selection').click();
@@ -80,11 +80,13 @@ test('audio commands and their divider share the desktop command row', async ({ 
   const ribbon = page.getByRole('toolbar', { name: 'File commands' });
   const audio = ribbon.getByRole('group', { name: 'Audio', exact: true });
   await expect(audio.getByRole('button', { name: 'Split recording' })).toBeVisible();
+  await expect(audio.getByRole('button', { name: 'Join recordings' })).toBeInViewport({ ratio: 1 });
   await expect(audio.getByRole('button', { name: 'Convert audio' })).toBeVisible();
   await expect(audio.locator('.ribbon-divider')).toBeVisible();
   await expect.poll(() => ribbon.locator('button.ribbon-command:visible').evaluateAll(buttons => {
     return new Set(buttons.map(button => button.getBoundingClientRect().top)).size;
   })).toBe(1);
+  await expect.poll(() => ribbon.evaluate(node => node.scrollWidth - node.clientWidth)).toBe(0);
 });
 
 test('Open uses a directory chooser; cancelling Open or Add leaves the list intact', async ({ page }) => {
@@ -133,10 +135,24 @@ test('folder commands protect staged edits; Undo invokes the existing history fl
   await expect.poll(() => page.evaluate(async () => (await window.tagrex.invoke('history', {})).length)).toBe(history.length - 1);
 });
 
-for (const mode of ['light', 'dark']) test(`ribbon fits a narrow ${mode} window`, async ({ page }) => {
+for (const mode of ['light', 'dark']) test(`ribbon stays on one scrollable row in a narrow ${mode} window`, async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 720 });
   await page.evaluate(mode => { document.documentElement.dataset.theme = mode; }, mode);
-  for (const button of await page.locator('.command-ribbon button.ribbon-command').all()) await expect(button).toBeInViewport();
+  const ribbon = page.getByRole('toolbar', { name: 'File commands' });
+  expect(await ribbon.locator('button.ribbon-command:visible').evaluateAll(buttons =>
+    new Set(buttons.map(button => button.getBoundingClientRect().top)).size)).toBe(1);
+  const open = ribbon.getByRole('button', { name: 'Open folder', exact: true });
+  const convert = ribbon.getByRole('button', { name: 'Convert audio', exact: true });
+  await open.focus();
+  await page.keyboard.press('End');
+  await expect(convert).toBeFocused();
+  await expect(convert).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Home');
+  await expect(open).toBeFocused();
+  await expect(open).toBeInViewport({ ratio: 1 });
+  await ribbon.locator('#group-btn').click();
+  await page.locator('#group-menu [data-group="album"]').click();
+  await expect(ribbon.locator('#toggle-groups')).toBeVisible();
   const dividers = await page.locator('.ribbon-divider').evaluateAll(nodes => nodes.map(n => ({ width: n.getBoundingClientRect().width, height: n.getBoundingClientRect().height })));
   expect(dividers).toEqual(Array.from({ length: 8 }, () => ({ width: 1, height: 18 })));
 });

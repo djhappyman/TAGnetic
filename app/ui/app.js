@@ -3555,7 +3555,7 @@ async function addFolderToList(root) {
 }
 function launchAudioTools(mode, paths, opener) {
   let ordered = paths;
-  if (mode === 'convert' && paths.length > 1) {
+  if ((mode === 'convert' || mode === 'join') && paths.length > 1) {
     const remaining = new Set(paths);
     ordered = [...viewPaths.filter(path => remaining.delete(path)), ...remaining];
   }

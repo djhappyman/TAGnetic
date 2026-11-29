@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 mod aiff;
 mod decode;
 mod encode;
+mod join;
 mod peaks;
 mod probe;
 mod repair_source;
@@ -18,6 +19,7 @@ mod seek;
 mod treatment;
 
 use decode::Recording;
+pub use join::{assemble_join, join_edge_silence, JoinInput};
 use peaks::PeakBins;
 pub use peaks::{Peak, WaveformIndex, WaveformPeaks};
 pub use probe::{

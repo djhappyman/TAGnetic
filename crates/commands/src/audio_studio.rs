@@ -31,6 +31,10 @@ use tagrex_core::model::{
     ModelPolicy, TagEngine, TagField, TagMap, TrackFile,
 };
 
+mod join;
+use join::JoinedTimeline;
+pub use join::{JoinClip, JoinRecording};
+
 type Values = BTreeMap<String, String>;
 type Result<T> = std::result::Result<T, StudioError>;
 
@@ -100,6 +104,22 @@ struct Source {
     tags: TagMap,
     tag_policy: u64,
     replaceable: bool,
+    joined: Option<Arc<JoinedTimeline>>,
+}
+
+fn overview_level(analysis: &Analysis) -> (f64, f64) {
+    let mean_square = analysis
+        .rms
+        .iter()
+        .map(|&sample| f64::from(sample).powi(2))
+        .sum::<f64>()
+        / analysis.rms.len().max(1) as f64;
+    let peak = analysis
+        .peaks
+        .iter()
+        .map(|bin| f64::from(bin.max.abs().max(bin.min.abs())))
+        .fold(0.0, f64::max);
+    (mean_square, peak)
 }
 
 impl Source {
@@ -127,30 +147,21 @@ impl Source {
         }
         .map_err(StudioError::new)?;
         let tagged = TagEngine::read(&canonical).map_err(StudioError::new)?;
-        let mean_square = analysis
-            .rms
-            .iter()
-            .map(|&sample| f64::from(sample).powi(2))
-            .sum::<f64>()
-            / analysis.rms.len().max(1) as f64;
-        let peak = analysis
-            .peaks
-            .iter()
-            .map(|bin| f64::from(bin.max.abs().max(bin.min.abs())))
-            .fold(0.0, f64::max);
+        let overview_level = overview_level(&analysis);
         let source = Self {
             path: canonical,
             identity: Mutex::new(Some(identity)),
             stamp,
             info: analysis.source,
             analysis: (bins > 1).then(|| Arc::new(analysis)),
-            overview_level: (mean_square, peak),
+            overview_level,
             format: tagged.format,
             frame_index: OnceLock::new(),
             treatments: Mutex::new(VecDeque::new()),
             tags: tagged.tags,
             tag_policy: tagrex_core::model::read_policy_revision(),
             replaceable,
+            joined: None,
         };
         source.open_current()?;
         Ok(source)
@@ -172,6 +183,7 @@ impl Source {
             tags: self.tags.clone(),
             tag_policy: self.tag_policy,
             replaceable: self.replaceable,
+            joined: self.joined.clone(),
         })
     }
 
@@ -265,15 +277,22 @@ impl Source {
     }
 
     fn stamp_key(&self) -> Result<String> {
-        use std::hash::{Hash, Hasher};
-        let mut identity = std::collections::hash_map::DefaultHasher::new();
-        lock(&self.identity)?
-            .as_ref()
-            .ok_or_else(|| StudioError::new("The recording was replaced"))?
-            .hash(&mut identity);
-        let description = format!("{}:{:?}", identity.finish(), self.stamp);
-        Ok(format!("{:x}", Sha256::digest(description.as_bytes())))
+        let identity = lock(&self.identity)?;
+        Ok(stamp_key(
+            identity
+                .as_ref()
+                .ok_or_else(|| StudioError::new("The recording was replaced"))?,
+            &self.stamp,
+        ))
     }
+}
+
+fn stamp_key(handle: &same_file::Handle, stamp: &Stamp) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut identity = std::collections::hash_map::DefaultHasher::new();
+    handle.hash(&mut identity);
+    let description = format!("{}:{stamp:?}", identity.finish());
+    format!("{:x}", Sha256::digest(description.as_bytes()))
 }
 
 fn open_regular(path: &Path) -> Result<File> {
@@ -307,6 +326,7 @@ pub struct OpenedRecording {
     path: String,
     frames: u64,
     sample_rate: u32,
+    channels: u16,
     original_format: Option<&'static str>,
     source_stamp: String,
     overview: Vec<f32>,
@@ -560,6 +580,9 @@ struct StudioState {
 
 impl StudioState {
     fn remember_source(&mut self, source: Arc<Source>) {
+        if source.joined.is_some() {
+            return;
+        }
         self.recent_sources.retain(|item| item.path != source.path);
         self.recent_sources.push_back(source);
         if self.recent_sources.len() > 2 {
@@ -782,12 +805,21 @@ impl Studio {
             }
             return Err(StudioError::new(message));
         }
+        self.register_recording(&mut state, source)
+    }
+
+    fn register_recording(
+        &self,
+        state: &mut StudioState,
+        source: Arc<Source>,
+    ) -> Result<OpenedRecording> {
         let id = self.id();
         let opened = OpenedRecording {
             id: id.clone(),
             path: source.path.to_string_lossy().into_owned(),
             frames: source.info.frames,
             sample_rate: source.info.sample_rate,
+            channels: source.info.channels,
             original_format: match source.format {
                 AudioFormat::Mp3 => Some("mp3"),
                 AudioFormat::Flac => Some("flac"),
@@ -1218,11 +1250,24 @@ impl Studio {
             },
             _ => return Err(StudioError::new("Choose MP3 or FLAC output")),
         };
-        let split_source = request
+        let session_source = request
             .session_id
             .as_deref()
             .map(|id| self.source(id))
             .transpose()?;
+        let (joined_source, split_source) = match session_source {
+            Some(source) if source.joined.is_some() => (Some(source), None),
+            other => (None, other),
+        };
+        if let Some(timeline) = joined_source
+            .as_ref()
+            .and_then(|source| source.joined.as_deref())
+        {
+            if request.save_mode != SaveMode::Folder {
+                return Err(StudioError::new("Choose a folder for the joined recording"));
+            }
+            timeline.check_origins()?;
+        }
         let legacy_folder = request.basename.trim();
         let legacy_folder = (!legacy_folder.is_empty()
             && (split_source.is_some() || request.save_mode == SaveMode::Folder))
@@ -1295,6 +1340,15 @@ impl Studio {
         let mut destinations = Vec::<PlannedDestination>::new();
         let mut destination_ids = BTreeMap::<(PathBuf, Option<String>), usize>::new();
         let mut warnings = Vec::new();
+        if let Some(timeline) = joined_source
+            .as_ref()
+            .and_then(|source| source.joined.as_deref())
+        {
+            warnings.extend(timeline.warnings.iter().cloned());
+            if matches!(format, OutputFormat::Mp3 { .. }) && timeline.has_mp3 {
+                warnings.push("MP3 recordings will be encoded again.".into());
+            }
+        }
         if request.treatment.is_active() {
             warnings.push("The selected audio treatments will be applied when encoding.".into());
         }
@@ -1403,6 +1457,9 @@ impl Studio {
             let default_name = match number {
                 Some(number) => {
                     format!("{number:02} - {}", title.map_or("Untitled", String::as_str))
+                }
+                None if source.joined.is_some() => {
+                    title.cloned().unwrap_or_else(|| "Joined recording".into())
                 }
                 None => source
                     .path
@@ -1541,6 +1598,13 @@ impl Studio {
                     )?;
                 }
             }
+        } else if let Some(source) = joined_source {
+            let treatment = source.prepare_treatment(&request.treatment, || false)?;
+            let range = FrameRange {
+                start: 0,
+                end: source.info.frames,
+            };
+            add(&source, treatment, range, range, &Values::new(), None)?;
         } else {
             if request.sources.is_empty() || request.sources.len() > MAX_TRACKS {
                 return Err(StudioError::new("Choose between 1 and 200 recordings"));
@@ -1922,7 +1986,11 @@ fn output_covers(
 ) -> Result<(Vec<CoverArt>, Option<String>)> {
     const FLAC_PICTURE_LIMIT: usize = (16 * 1024 * 1024) - 4096;
     const ARTWORK_SET_LIMIT: usize = 32 * 1024 * 1024;
-    let mut covers = TagEngine::read_covers(&source.path).map_err(StudioError::new)?;
+    let cover_source = source
+        .joined
+        .as_ref()
+        .map_or(source.path.as_path(), |join| join.first_path());
+    let mut covers = TagEngine::read_covers(cover_source).map_err(StudioError::new)?;
     source.open_current()?;
     if let Some(artwork) = artwork {
         if format == OutputFormat::Flac && artwork.data.len() > FLAC_PICTURE_LIMIT {
@@ -1991,6 +2059,9 @@ fn execute(mut plan: Plan, job: &ExportState, studio: &Studio) -> Result<ExportR
         check_space(&destination.guard, destination.bytes_required)?;
     }
     for file in &plan.files {
+        if let Some(timeline) = &file.source.joined {
+            timeline.check_origins()?;
+        }
         file.source.open_current()?;
     }
     let mut stages = Vec::with_capacity(plan.destinations.len());
@@ -2153,6 +2224,9 @@ fn execute(mut plan: Plan, job: &ExportState, studio: &Studio) -> Result<ExportR
             }
         }
         for file in &plan.files {
+            if let Some(timeline) = &file.source.joined {
+                timeline.check_origins()?;
+            }
             file.source.open_current()?;
         }
         // Check every destination again before any part of the set is visible.

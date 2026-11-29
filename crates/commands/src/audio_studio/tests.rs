@@ -35,6 +35,173 @@ fn recording(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn joined_review_uses_one_shared_treated_output_and_keeps_the_originals() {
+    let root = fixtures();
+    let first = root.path().join("first.wav");
+    let second = root.path().join("second.wav");
+    recording(&first);
+    recording(&second);
+    let original = [fs::read(&first).unwrap(), fs::read(&second).unwrap()];
+    let studio = Studio::default();
+    let cache = root.path().join("cache");
+    let clips = serde_json::from_value(serde_json::json!([
+        { "path": first, "startFrame": 300, "endFrame": 700 },
+        { "path": second, "startFrame": 1200, "endFrame": 2000 }
+    ]))
+    .unwrap();
+    let joined = studio
+        .open_join(clips, &cache, None, None, || false, |_| {})
+        .unwrap();
+    assert_eq!(joined.frames, 1200);
+    assert_eq!(joined.channels, 2);
+    assert!(Path::new(&joined.path).starts_with(&cache));
+
+    let settings = AudioTreatment {
+        gain_db: -6,
+        compressor_enabled: Some(true),
+        compressor_db: -36,
+        compressor_ratio: 4.0,
+        compressor_attack_ms: 8.0,
+        compressor_release_ms: 160,
+        ..AudioTreatment::default()
+    };
+
+    let review_request = || {
+        let mut draft = request(root.path(), &first, "", "flac");
+        draft.sources.clear();
+        draft.session_id = Some(joined.id.clone());
+        draft.tags.insert("title".into(), "Full recording".into());
+        draft.treatment = settings.clone();
+        draft
+    };
+    let mut replace = review_request();
+    replace.save_mode = SaveMode::Replace;
+    assert!(studio.preview(replace).is_err());
+    let review = studio.preview(review_request()).unwrap();
+    assert_eq!(review.outputs.len(), 1);
+    let output = &review.outputs[0];
+    assert_eq!(output.end_frame, 1200);
+    assert_eq!(
+        output.tags.get("title").map(String::as_str),
+        Some("Full recording")
+    );
+    assert!(output.path.ends_with("Full recording.flac"));
+    let saved = studio.export(&review.id).unwrap();
+    assert_eq!(saved.paths.len(), 1);
+    let read_pcm = |path: &Path| {
+        let mut reader =
+            audio::PreviewDecoder::open(File::open(path).unwrap(), 0, || false).unwrap();
+        let mut pcm = Vec::new();
+        while let Some(block) = reader.next_block(|| false).unwrap() {
+            pcm.extend_from_slice(block);
+        }
+        pcm
+    };
+    let before = read_pcm(Path::new(&joined.path));
+    let after = read_pcm(Path::new(&saved.paths[0]));
+    assert_eq!(before.len(), 2400);
+    assert_eq!(after.len(), before.len());
+    let info = studio.source(joined.id()).unwrap().info;
+    let prepared = PreparedTreatment::preview(settings.clone(), info).unwrap();
+    let mut processor = prepared.processor(info).unwrap();
+    let mut expected = Vec::new();
+    processor.process(&before, &mut expected);
+    let seam = 400 * usize::from(info.channels);
+    let mut reset_at_seam = Vec::new();
+    prepared
+        .processor(info)
+        .unwrap()
+        .process(&before[seam..], &mut reset_at_seam);
+    assert!(expected[seam..]
+        .iter()
+        .zip(reset_at_seam)
+        .any(|(continuous, reset)| continuous.abs_diff(reset) > 512));
+    assert_eq!(expected.len(), after.len());
+    assert!(expected
+        .iter()
+        .zip(after)
+        .all(|(continuous, exported)| { continuous.abs_diff(exported) <= 512 }));
+    assert_eq!(fs::read(&first).unwrap(), original[0]);
+    assert_eq!(fs::read(&second).unwrap(), original[1]);
+    let mut next = review_request();
+    next.tags.insert("title".into(), "Changed input".into());
+    let stale = studio.preview(next).unwrap();
+    fs::write(&second, b"new fixture content").unwrap();
+    assert!(studio.export(&stale.id).is_err());
+    assert!(!root.path().join("Changed input.flac").exists());
+    studio.close(joined.id()).unwrap();
+    assert!(!Path::new(&joined.path).exists());
+}
+
+#[test]
+fn a_source_change_during_join_overview_leaves_no_scratch_or_session() {
+    let root = fixtures();
+    let first = root.path().join("first.wav");
+    recording(&first);
+    let studio = Studio::default();
+    let cache = root.path().join("cache");
+    let clips = serde_json::from_value(serde_json::json!([
+        { "path": first, "startFrame": 0, "endFrame": FRAMES }
+    ]))
+    .unwrap();
+    let mut changed = false;
+    let opened = studio.open_join(
+        clips,
+        &cache,
+        None,
+        None,
+        || false,
+        |progress| {
+            if progress.scanned_frames == progress.frames {
+                fs::write(&first, b"already changed").unwrap();
+                changed = true;
+            }
+        },
+    );
+    assert!(changed);
+    assert!(opened
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("source recording changed"));
+    assert!(lock(&studio.state).unwrap().sources.is_empty());
+    assert!(fs::read_dir(cache).unwrap().next().is_none());
+}
+
+#[test]
+fn join_cache_reclaims_only_abandoned_owned_scratch() {
+    let root = fixtures();
+    let first = root.path().join("first.wav");
+    recording(&first);
+    let cache = root.path().join("cache");
+    let studio = Studio::default();
+    let clips = serde_json::from_value(serde_json::json!([
+        { "path": first, "startFrame": 0, "endFrame": FRAMES }
+    ]))
+    .unwrap();
+    let joined = studio
+        .open_join(clips, &cache, None, None, || false, |_| {})
+        .unwrap();
+    let active_audio = Path::new(&joined.path);
+    let active = active_audio.parent().unwrap();
+    let stale = cache.join("studio-join-abandoned");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join(".lease"), join::SCRATCH_SIGNATURE).unwrap();
+    fs::copy(active_audio, stale.join("Joined recording.wav")).unwrap();
+    let unrelated = cache.join("studio-join-unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join(".lease"), join::SCRATCH_SIGNATURE).unwrap();
+    fs::write(unrelated.join("keep.txt"), b"user data").unwrap();
+
+    studio.clean_join_cache(&cache);
+    assert!(!stale.exists());
+    assert!(active_audio.exists());
+    assert_eq!(fs::read(unrelated.join("keep.txt")).unwrap(), b"user data");
+    studio.close(joined.id()).unwrap();
+    assert!(!active.exists());
+}
+
+#[test]
 fn studios_reuse_current_analysis_without_sharing_prepared_treatments() {
     let root = fixtures();
     let wav = root.path().join("warm.wav");
