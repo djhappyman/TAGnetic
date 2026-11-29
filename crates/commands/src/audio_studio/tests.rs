@@ -88,6 +88,29 @@ fn joined_review_uses_one_shared_treated_output_and_keeps_the_originals() {
     assert!(output.path.ends_with("Full recording.flac"));
     let saved = studio.export(&review.id).unwrap();
     assert_eq!(saved.paths.len(), 1);
+    studio
+        .save_join_cue(
+            joined.id(),
+            &review.id,
+            &[
+                DraftSegment {
+                    include: true,
+                    tags: Values::from([("title".into(), "First".into())]),
+                    ..Default::default()
+                },
+                DraftSegment {
+                    start_frame: 700,
+                    include: true,
+                    tags: Values::from([("title".into(), "Second".into())]),
+                    ..Default::default()
+                },
+            ],
+            &Values::new(),
+        )
+        .unwrap();
+    let cue = fs::read_to_string(Path::new(&saved.paths[0]).with_extension("cue")).unwrap();
+    assert!(cue.contains("FILE \"Full recording.flac\""));
+    assert!(cue.contains("INDEX 01 00:00:01"));
     let read_pcm = |path: &Path| {
         let mut reader =
             audio::PreviewDecoder::open(File::open(path).unwrap(), 0, || false).unwrap();
@@ -134,6 +157,51 @@ fn joined_review_uses_one_shared_treated_output_and_keeps_the_originals() {
 }
 
 #[test]
+fn reordering_warm_clips_moves_the_pcm_and_waveform_without_preparing_any_clip() {
+    let root = fixtures();
+    let input = root.path().join("source.wav");
+    recording(&input);
+    let studio = Studio::default();
+    let cache = root.path().join("cache");
+    let a = serde_json::json!({"path": input, "startFrame": 32, "endFrame": 544});
+    let b = serde_json::json!({"path": input, "startFrame": 2200, "endFrame": 2968, "gainDb": -12});
+    let open = |json, prepared: &mut Vec<_>| {
+        studio
+            .open_join(
+                serde_json::from_value(json).unwrap(),
+                &cache,
+                None,
+                None,
+                || false,
+                |progress| {
+                    if let Some(clip) = progress.join_preparing {
+                        prepared.push(clip);
+                    }
+                },
+            )
+            .unwrap()
+    };
+    let mut preparing = Vec::new();
+    let initial = open(serde_json::json!([a, b]), &mut preparing);
+    assert_eq!(preparing, [[1, 2], [2, 2]]);
+    preparing.clear();
+    let moved = open(serde_json::json!([b, a]), &mut preparing);
+    assert!(preparing.is_empty());
+    let first = fs::read(initial.path).unwrap();
+    let second = fs::read(moved.path).unwrap();
+    let (a, b) = first[44..].split_at(512 * 6);
+    let (moved_b, moved_a) = second[44..].split_at(768 * 6);
+    assert_ne!(&a[..128], &b[..128]);
+    assert_eq!(moved_a, a);
+    assert_eq!(moved_b, b);
+    let initial_waves = serde_json::to_value(initial.clip_waveforms.unwrap()).unwrap();
+    let moved_waves = serde_json::to_value(moved.clip_waveforms.unwrap()).unwrap();
+    assert_ne!(initial_waves[0], initial_waves[1]);
+    assert_eq!(initial_waves[0], moved_waves[1]);
+    assert_eq!(initial_waves[1], moved_waves[0]);
+}
+
+#[test]
 fn a_source_change_during_join_overview_leaves_no_scratch_or_session() {
     let root = fixtures();
     let first = root.path().join("first.wav");
@@ -152,7 +220,7 @@ fn a_source_change_during_join_overview_leaves_no_scratch_or_session() {
         None,
         || false,
         |progress| {
-            if progress.scanned_frames == progress.frames {
+            if progress.frames != 0 && progress.scanned_frames == progress.frames {
                 fs::write(&first, b"already changed").unwrap();
                 changed = true;
             }

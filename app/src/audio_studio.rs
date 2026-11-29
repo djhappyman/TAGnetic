@@ -8,7 +8,7 @@ use std::sync::{
 };
 use tagrex_commands::audio_studio::{
     AudioTreatment, CueEncoding, DiscogsProposal, DraftSegment, EqBand, EqReferenceMatch,
-    ExportResult, FrameRange, ImportedCue, JoinClip, JoinRecording, OpenedRecording,
+    ExportResult, FrameRange, ImportedCue, JoinClip, JoinLoudness, JoinRecording, OpenedRecording,
     PreviewComparison, PreviewMonitor, Progress, ProviderAnchor, RecordingProgress, RepairChannel,
     RepairLearnKind, RepairLearning, RestoreResult, Review, ReviewRequest, SpectralRepair,
     SpectrogramChannel, SpectrogramDetail, SpectrogramFocus, SpectrumView, Studio, StudioError,
@@ -305,6 +305,7 @@ impl Drop for UnclaimedRecording {
 
 static OPEN: blocking::Queue = blocking::Queue::new();
 static JOIN: blocking::Queue = blocking::Queue::new();
+static JOIN_MEASURE: blocking::Queue = blocking::Queue::new();
 static JOIN_CACHE_CHECKED: std::sync::Once = std::sync::Once::new();
 static PEAKS: blocking::Queue = blocking::Queue::new();
 static LATEST_PEAKS: blocking::Latest = blocking::Latest::new();
@@ -448,6 +449,42 @@ pub(super) async fn audio_split_join_trim(
                     .as_ref()
                     .is_some_and(|job| job.cancel.load(Ordering::Acquire))
             })
+            .map_err(shell_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn audio_split_join_measure(
+    studio: State<'_, StudioState>,
+    openings: State<'_, Openings>,
+    clips: Vec<JoinClip>,
+    request_id: String,
+) -> Result<Vec<JoinLoudness>, ErrorDto> {
+    let studio = studio.inner().clone();
+    let request = openings.register(request_id)?;
+    let opening = request.opening.clone();
+    JOIN_MEASURE
+        .run(move || {
+            studio
+                .measure_join(clips, || opening.cancel.load(Ordering::Acquire))
+                .map_err(shell_error)
+        })
+        .await
+}
+
+#[tauri::command]
+pub(super) async fn audio_split_join_write_cue(
+    studio: State<'_, StudioState>,
+    id: String,
+    export_id: String,
+    segments: Vec<DraftSegment>,
+    tags: BTreeMap<String, String>,
+) -> Result<Vec<String>, ErrorDto> {
+    let studio = studio.inner().clone();
+    CUE.run(move || {
+        studio
+            .save_join_cue(&id, &export_id, &segments, &tags)
             .map_err(shell_error)
     })
     .await

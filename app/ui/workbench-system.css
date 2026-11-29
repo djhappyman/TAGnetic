@@ -89,8 +89,8 @@ body #tracks .track-artwork[data-cover-state='unknown'] { color:var(--muted); op
 body #tracks :is(th,td).artwork-col { border:0; }
 /* Keep split rows at their content height. The recording inspector sets the
    desktop panel height, and the track list scrolls within the remaining space. */
-[data-audio-studio] .editor > .track-panel { grid-template-rows:auto minmax(0,1fr); align-content:stretch; }
-[data-audio-studio] .track-panel > .track-list {
+[data-audio-studio] .editor > .track-panel:not(.join-panel) { grid-template-rows:auto minmax(0,1fr); align-content:stretch; }
+[data-audio-studio] .track-panel:not(.join-panel) > .track-list {
   contain:size;
   min-height:0;
   max-height:none;
@@ -127,7 +127,7 @@ body #tracks :is(th,td).artwork-col { border:0; }
   pointer-events:none;
 }
 @media (max-width:700px) {
-  [data-audio-studio] .track-panel > .track-list { contain:none; max-height:min(44dvh,360px); }
+  [data-audio-studio] .track-panel:not(.join-panel) > .track-list { contain:none; max-height:min(44dvh,360px); }
 }
 /* Inspector and filter geometry live in their component owners. */
 body .dock-module-chrome #presets-edit { background:transparent; border-color:transparent; color:var(--muted); }

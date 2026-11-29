@@ -8,7 +8,8 @@ use crate::FrameRange;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::fs::File;
-use std::io::{BufWriter, Seek, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const MAX_CLIPS: usize = 1_000;
@@ -26,6 +27,53 @@ const EDGE_MARGIN_MS: u64 = 5;
 pub struct JoinInput {
     pub file: File,
     pub range: FrameRange,
+    pub gain_db: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JoinCurve {
+    #[default]
+    Linear,
+    EqualPower,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JoinBlend {
+    pub duration_ms: u32,
+    pub curve: JoinCurve,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinLoudness {
+    pub lufs: Option<f64>,
+    pub gain_db: f32,
+}
+
+pub struct PreparedJoinClip {
+    pcm: Mutex<File>,
+    info: SourceInfo,
+    waveform: Arc<WaveformIndex>,
+}
+
+impl PreparedJoinClip {
+    pub fn peaks(&self, bins: usize) -> Result<super::WaveformPeaks, MediaError> {
+        self.waveform.channel_peaks(
+            FrameRange {
+                start: 0,
+                end: self.info.frames,
+            },
+            bins,
+        )
+    }
+
+    fn pcm(&self) -> Result<MutexGuard<'_, File>, MediaError> {
+        self.pcm
+            .lock()
+            .map_err(|_| MediaError::Decode("Join clip cache is unavailable".into()))
+    }
 }
 
 fn validate_range(range: FrameRange, source: super::ProbedSource) -> Result<(), MediaError> {
@@ -209,6 +257,11 @@ pub fn assemble_join(
         .iter()
         .map(|input| {
             check_cancelled(&mut cancelled)?;
+            if !input.gain_db.is_finite() || !(-24.0..=12.0).contains(&input.gain_db) {
+                return Err(MediaError::Range(
+                    "Clip gain must be between -24 and +12 dB",
+                ));
+            }
             let source = probe_file(input.file.try_clone()?)?;
             validate_range(input.range, source)?;
             let info = source.source;
@@ -283,6 +336,7 @@ pub fn assemble_join(
     for ((input, probe), length) in inputs.into_iter().zip(sources).zip(output_lengths) {
         check_cancelled(&mut cancelled)?;
         let source = probe.source;
+        let gain = 10_f64.powf(f64::from(input.gain_db) / 20.0);
         let verify_end =
             probe.frame_count == FrameCount::Declared && input.range.end == source.frames;
         let channels = usize::from(source.channels);
@@ -303,6 +357,7 @@ pub fn assemble_join(
                     } else {
                         joined_pcm.extend_from_slice(samples);
                     }
+                    apply_clip_gain(&mut joined_pcm, gain);
                     waveform.write_block(&mut writer, &mut joined_pcm, &mut bytes, &mut progress)
                 },
             )?;
@@ -327,6 +382,7 @@ pub fn assemble_join(
                         joined_pcm.extend_from_slice(&frame[..usize::from(output_channels)]);
                         if joined_pcm.len() >= 8 * 1024 {
                             check_cancelled(cancelled)?;
+                            apply_clip_gain(&mut joined_pcm, gain);
                             waveform.write_block(
                                 &mut writer,
                                 &mut joined_pcm,
@@ -339,6 +395,7 @@ pub fn assemble_join(
                 },
             )?;
             if !joined_pcm.is_empty() {
+                apply_clip_gain(&mut joined_pcm, gain);
                 waveform.write_block(&mut writer, &mut joined_pcm, &mut bytes, &mut progress)?;
             }
             if resampler.written != length {
@@ -380,6 +437,242 @@ pub fn assemble_join(
         waveform: waveform.index,
         seek_index: None,
     })
+}
+
+fn apply_clip_gain(samples: &mut [i32], gain: f64) {
+    if gain != 1.0 {
+        for sample in samples {
+            *sample = (f64::from(*sample) * gain).round() as i32;
+        }
+    }
+}
+
+/// Decode, convert and index a clip once for reuse across edits.
+pub fn prepare_join_clip(
+    input: JoinInput,
+    output: File,
+    rate: u32,
+    channels: u16,
+    cancelled: impl FnMut() -> bool,
+) -> Result<PreparedJoinClip, MediaError> {
+    let mut analysis = assemble_join(
+        vec![input],
+        output.try_clone()?,
+        Some(rate),
+        Some(channels),
+        1,
+        cancelled,
+        |_| {},
+    )?;
+    analysis.waveform.prepare_summaries();
+    Ok(PreparedJoinClip {
+        pcm: Mutex::new(output),
+        info: analysis.source,
+        waveform: Arc::new(analysis.waveform),
+    })
+}
+
+/// Reuse rendered PCM and peak indices for unchanged clips. Only overlap
+/// samples are decoded and mixed when assembling a new timeline.
+pub fn assemble_prepared_join(
+    clips: &[(Arc<PreparedJoinClip>, JoinBlend)],
+    mut output: File,
+    bins: usize,
+    mut cancelled: impl FnMut() -> bool,
+    mut progress: impl FnMut(AnalysisProgress),
+) -> Result<Analysis, MediaError> {
+    let first = clips
+        .first()
+        .ok_or(MediaError::Range("Choose at least one join clip"))?
+        .0
+        .info;
+    if clips.iter().any(|(clip, _)| {
+        clip.info.channels != first.channels || clip.info.sample_rate != first.sample_rate
+    }) {
+        return Err(MediaError::Range("Join clip formats must agree"));
+    }
+    if output.metadata()?.len() != 0 {
+        return Err(MediaError::Range("The join intermediate must start empty"));
+    }
+    peaks::validate_bin_count(bins)?;
+    let fades: Vec<u64> = clips
+        .iter()
+        .enumerate()
+        .map(|(i, (present, blend))| {
+            if i == 0 {
+                return 0;
+            }
+            (u64::from(blend.duration_ms.min(5000)) * u64::from(first.sample_rate) / 1000)
+                .min(present.info.frames / 2)
+                .min(clips[i - 1].0.info.frames / 2)
+        })
+        .collect();
+    let frames =
+        clips.iter().map(|(clip, _)| clip.info.frames).sum::<u64>() - fades.iter().sum::<u64>();
+    let data_bytes = wave_data_size(frames, first.channels)?;
+    let channels = usize::from(first.channels);
+    let frame_bytes = channels * 3;
+    output.rewind()?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, output);
+    writer.write_all(&wave_header(first.sample_rate, first.channels, data_bytes))?;
+    let mut waveform = JoinWaveform {
+        source: SourceInfo { frames, ..first },
+        bins,
+        index: WaveformIndex::default(),
+        frames: 0,
+        last_report: Instant::now(),
+    };
+    waveform.report(&mut progress)?;
+    let mut block = vec![0_u8; 64 * 1024 / frame_bytes * frame_bytes];
+    for (i, (clip, blend)) in clips.iter().enumerate() {
+        check_cancelled(&mut cancelled)?;
+        let overlap = fades[i];
+        if overlap != 0 {
+            let prev = &clips[i - 1].0;
+            let left = read_cached_pcm(prev, prev.info.frames - overlap, overlap, frame_bytes)?;
+            let right = read_cached_pcm(clip, 0, overlap, frame_bytes)?;
+            let mut index = WaveformIndex::default();
+            let mut mixed = vec![0_i32; block.len() / 3];
+            let mut frame = 0;
+            for (lhs, rhs) in left
+                .chunks_exact(block.len())
+                .zip(right.chunks_exact(block.len()))
+            {
+                write_blend(
+                    lhs,
+                    rhs,
+                    &mut block,
+                    &mut mixed,
+                    &mut index,
+                    &mut frame,
+                    overlap,
+                    channels,
+                    blend.curve,
+                );
+                writer.write_all(&block[..lhs.len()])?;
+                check_cancelled(&mut cancelled)?;
+            }
+            let tail = left.len() % block.len();
+            if tail != 0 {
+                let start = left.len() - tail;
+                write_blend(
+                    &left[start..],
+                    &right[start..],
+                    &mut block,
+                    &mut mixed,
+                    &mut index,
+                    &mut frame,
+                    overlap,
+                    channels,
+                    blend.curve,
+                );
+                writer.write_all(&block[..tail])?;
+            }
+            index.prepare_summaries();
+            waveform.index.append(
+                Arc::new(index),
+                FrameRange {
+                    start: 0,
+                    end: overlap,
+                },
+            );
+            waveform.frames += overlap;
+        }
+        let end = clip.info.frames - fades.get(i + 1).copied().unwrap_or_default();
+        waveform.index.append(
+            clip.waveform.clone(),
+            FrameRange {
+                start: overlap,
+                end,
+            },
+        );
+        let mut pcm = clip.pcm()?;
+        pcm.seek(SeekFrom::Start(
+            u64::from(WAVE_HEADER) + overlap * frame_bytes as u64,
+        ))?;
+        let mut remaining = (end - overlap) * frame_bytes as u64;
+        while remaining != 0 {
+            check_cancelled(&mut cancelled)?;
+            let count = remaining.min(block.len() as u64) as usize;
+            pcm.read_exact(&mut block[..count])?;
+            writer.write_all(&block[..count])?;
+            remaining -= count as u64;
+            waveform.frames += (count / frame_bytes) as u64;
+            if waveform.last_report.elapsed() >= Duration::from_millis(250) {
+                waveform.report(&mut progress)?;
+                waveform.last_report = Instant::now();
+            }
+        }
+    }
+    if data_bytes % 2 != 0 {
+        writer.write_all(&[0])?;
+    }
+    check_cancelled(&mut cancelled)?;
+    writer.flush()?;
+    waveform.report(&mut progress)?;
+    let peaks = waveform.index.channel_peaks(
+        FrameRange {
+            start: 0,
+            end: frames,
+        },
+        bins,
+    )?;
+    Ok(Analysis {
+        source: waveform.source,
+        peaks: peaks.combined,
+        rms: peaks.rms,
+        stereo_peaks: peaks.stereo,
+        stereo_rms: peaks.stereo_rms,
+        waveform: waveform.index,
+        seek_index: None,
+    })
+}
+
+fn read_cached_pcm(
+    clip: &PreparedJoinClip,
+    start: u64,
+    frames: u64,
+    frame_bytes: usize,
+) -> Result<Vec<u8>, MediaError> {
+    let mut pcm = clip.pcm()?;
+    pcm.seek(SeekFrom::Start(
+        u64::from(WAVE_HEADER) + start * frame_bytes as u64,
+    ))?;
+    let mut data = vec![0; frames as usize * frame_bytes];
+    pcm.read_exact(&mut data)?;
+    Ok(data)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overlap block buffers are reused without allocation"
+)]
+fn write_blend(
+    left: &[u8],
+    right: &[u8],
+    bytes: &mut [u8],
+    mixed: &mut [i32],
+    index: &mut WaveformIndex,
+    frame: &mut u64,
+    frames: u64,
+    channels: usize,
+    curve: JoinCurve,
+) {
+    let left_samples = left.as_chunks::<3>().0;
+    let right_samples = right.as_chunks::<3>().0;
+    for (i, (lhs, rhs)) in left_samples.iter().zip(right_samples).enumerate() {
+        let t = (*frame + (i / channels) as u64) as f64 / frames.saturating_sub(1).max(1) as f64;
+        let (a, b) = match curve {
+            JoinCurve::Linear => (1.0 - t, t),
+            JoinCurve::EqualPower => ((t * PI / 2.0).cos(), (t * PI / 2.0).sin()),
+        };
+        let decode = |s: &[u8]| f64::from(i32::from_le_bytes([0, s[0], s[1], s[2]]));
+        let sample = quantize((decode(lhs) * a + decode(rhs) * b).round() as i32);
+        bytes[3 * i..3 * i + 3].copy_from_slice(&sample.to_le_bytes()[..3]);
+        mixed[i] = sample << 8;
+    }
+    index.push(&mixed[..left.len() / 3], channels);
+    *frame += (left.len() / 3 / channels) as u64;
 }
 
 // Polyphase windowed sinc. Samples are produced at rational positions so long
@@ -522,6 +815,48 @@ pub fn join_edge_silence(
     }))
 }
 
+pub fn join_clip_loudness(
+    file: File,
+    range: FrameRange,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<JoinLoudness, MediaError> {
+    use ebur128::{EbuR128, Mode};
+    let source = probe_file(file.try_clone()?)?;
+    validate_range(range, source)?;
+    let channels = u32::from(source.source.channels);
+    let measurement_error =
+        |error| MediaError::Decode(format!("Could not measure clip loudness: {error}"));
+    let mut meter = EbuR128::new(
+        channels,
+        source.source.sample_rate,
+        Mode::I | Mode::TRUE_PEAK | Mode::HISTOGRAM,
+    )
+    .map_err(measurement_error)?;
+    read_range(
+        file,
+        range,
+        channels as usize,
+        false,
+        &mut cancelled,
+        |samples, _| meter.add_frames_i32(samples).map_err(measurement_error),
+    )?;
+    let loudness = meter.loudness_global().map_err(measurement_error)?;
+    let peak = (0..channels)
+        .map(|channel| meter.true_peak(channel))
+        .try_fold(0.0_f64, |max, peak| peak.map(|peak| peak.max(max)))
+        .map_err(measurement_error)?;
+    let lufs = loudness.is_finite().then_some(loudness);
+    let gain_db = lufs.map_or(0.0, |lufs| {
+        (-18.0 - lufs)
+            .min(-1.0 - 20.0 * peak.max(1e-10).log10())
+            .clamp(-24.0, 12.0)
+    });
+    Ok(JoinLoudness {
+        lufs,
+        gain_db: (gain_db * 10.0).round() as f32 / 10.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,10 +915,12 @@ mod tests {
         assemble_join(
             vec![
                 JoinInput {
+                    gain_db: 0.0,
                     file: source.try_clone().unwrap(),
                     range: FrameRange { start: 1, end: 3 },
                 },
                 JoinInput {
+                    gain_db: 0.0,
                     file: source.try_clone().unwrap(),
                     range: FrameRange { start: 0, end: 1 },
                 },
@@ -603,15 +940,67 @@ mod tests {
     }
 
     #[test]
+    fn a_prepared_linear_crossfade_is_frame_accurate_and_keeps_channels_separate() {
+        let first = [-8_192, 12_288].repeat(40);
+        let second = [16_384, -24_576].repeat(40);
+        let clip = |samples| {
+            Arc::new(
+                prepare_join_clip(
+                    JoinInput {
+                        file: pcm(8_000, 2, samples),
+                        range: FrameRange { start: 0, end: 40 },
+                        gain_db: 0.0,
+                    },
+                    tempfile::tempfile().unwrap(),
+                    8_000,
+                    2,
+                    || false,
+                )
+                .unwrap(),
+            )
+        };
+        let output = tempfile::tempfile().unwrap();
+        let analysis = assemble_prepared_join(
+            &[
+                (clip(&first), JoinBlend::default()),
+                (
+                    clip(&second),
+                    JoinBlend {
+                        duration_ms: 2,
+                        curve: JoinCurve::Linear,
+                    },
+                ),
+            ],
+            output.try_clone().unwrap(),
+            12,
+            || false,
+            |_| {},
+        )
+        .unwrap();
+        let (_, pcm) = read(output);
+        assert_eq!(analysis.source.frames, 64);
+        assert_eq!(&pcm[..48], &first[..48]);
+        assert_eq!(&pcm[80..], &second[32..]);
+        assert_eq!(&pcm[48..50], &first[0..2]);
+        assert_eq!(&pcm[78..80], &second[0..2]);
+        for neighbours in pcm[48..80].as_chunks::<2>().0.windows(2) {
+            assert!(neighbours[0][0] < neighbours[1][0]);
+            assert!(neighbours[0][1] > neighbours[1][1]);
+        }
+    }
+
+    #[test]
     fn mixed_rates_round_each_clip_and_duplicate_mono_without_crossfeed() {
         let output = tempfile::tempfile().unwrap();
         let analysis = assemble_join(
             vec![
                 JoinInput {
+                    gain_db: 0.0,
                     file: pcm(44_100, 1, &[390_400; 97]),
                     range: FrameRange { start: 1, end: 96 },
                 },
                 JoinInput {
+                    gain_db: 0.0,
                     file: pcm(48_000, 2, &[512, -1_536]),
                     range: FrameRange { start: 0, end: 1 },
                 },
@@ -642,6 +1031,7 @@ mod tests {
         let output = tempfile::tempfile().unwrap();
         assemble_join(
             vec![JoinInput {
+                gain_db: 0.0,
                 file: pcm(48_000, 1, &[-1_280]),
                 range: FrameRange { start: 0, end: 1 },
             }],
@@ -665,6 +1055,7 @@ mod tests {
             let output = tempfile::tempfile().unwrap();
             assemble_join(
                 vec![JoinInput {
+                    gain_db: 0.0,
                     file: pcm(48_000, 1, samples),
                     range: FrameRange {
                         start: 0,
@@ -715,6 +1106,7 @@ mod tests {
     fn bad_ranges_and_cancellation_leave_the_output_empty() {
         let output = tempfile::tempfile().unwrap();
         let input = || JoinInput {
+            gain_db: 0.0,
             file: pcm(48_000, 2, &[0; 2_048]),
             range: FrameRange {
                 start: 0,

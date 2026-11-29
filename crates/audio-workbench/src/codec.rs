@@ -19,7 +19,10 @@ mod seek;
 mod treatment;
 
 use decode::Recording;
-pub use join::{assemble_join, join_edge_silence, JoinInput};
+pub use join::{
+    assemble_join, assemble_prepared_join, join_clip_loudness, join_edge_silence,
+    prepare_join_clip, JoinBlend, JoinInput, JoinLoudness, PreparedJoinClip,
+};
 use peaks::PeakBins;
 pub use peaks::{Peak, WaveformIndex, WaveformPeaks};
 pub use probe::{

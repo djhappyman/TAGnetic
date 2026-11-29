@@ -1,4 +1,4 @@
-import type { FrameRange, Tags, Track } from './audio-split.ts';
+import type { FrameRange, PeakTile, Tags, Track } from './audio-split.ts';
 import { remapRepairMask } from './audio-repair-selection.ts';
 import { patchTreatment, type AudioTreatment, type SpectralRepair } from './audio-treatment.ts';
 
@@ -17,11 +17,14 @@ export type JoinClip = {
   source: JoinSource;
   startFrame: number;
   endFrame: number;
+  gainDb?: number;
+  fadeIn?: { fromId: string; durationMs: number; curve: 'linear' | 'equalPower' };
 };
 
 export type JoinTimelineClip = JoinClip & {
   timelineStartFrame: number;
   timelineEndFrame: number;
+  fadeFrames: number;
 };
 
 export type JoinTimeline = {
@@ -44,18 +47,25 @@ function nearestFrame(frames: number, rate: number, sourceRate: number): number 
 export function joinTimeline(clips: readonly JoinClip[], sampleRate = clips[0]?.source.sampleRate ?? 0, minimumChannels = 1): JoinTimeline {
   let frames = 0;
   let channels = minimumChannels;
-  const placed = clips.map(clip => {
-    const timelineStartFrame = frames;
-    frames += Math.max(1, nearestFrame(clip.endFrame - clip.startFrame, sampleRate, clip.source.sampleRate));
+  const lengths = clips.map(clip => Math.max(1, nearestFrame(clip.endFrame - clip.startFrame, sampleRate, clip.source.sampleRate)));
+  const placed = clips.map((clip, index) => {
+    const fade = clip.fadeIn;
+    const fadeFrames = index && fade && fade.fromId === clips[index - 1].id
+      ? Math.min(Math.floor(fade.durationMs * sampleRate / 1000), Math.floor(lengths[index - 1] / 2), Math.floor(lengths[index] / 2))
+      : 0;
+    const timelineStartFrame = frames - fadeFrames;
+    frames = timelineStartFrame + lengths[index];
     channels = Math.max(channels, clip.source.channels);
-    return { ...clip, timelineStartFrame, timelineEndFrame: frames };
+    return { ...clip, timelineStartFrame, timelineEndFrame: frames, fadeFrames };
   });
   return { sampleRate, channels, frames, clips: placed };
 }
 
 export function joinRequests(clips: readonly JoinClip[]) {
-  return clips.map(({ source, startFrame, endFrame }) => ({
+  return clips.map(({ source, startFrame, endFrame, gainDb, fadeIn }, index) => ({
     path: source.path, sourceStamp: source.sourceStamp, startFrame, endFrame,
+    ...(gainDb ? { gainDb } : {}),
+    ...(index && fadeIn && fadeIn.fromId === clips[index - 1].id ? { fadeIn: { durationMs: fadeIn.durationMs, curve: fadeIn.curve } } : {}),
   }));
 }
 
@@ -82,30 +92,86 @@ export function projectJoinPeaks(values: Float32Array, stride: number, total: nu
   return projected;
 }
 
-export type JoinWaveSlice = FrameRange & { id: string; sourceStart: number };
+export type JoinWaveSlice = FrameRange & {
+  id: string; previousId: string; sourceStart: number;
+  gain: number; clipStart: number; clipEnd: number;
+  fadeIn: number; fadeOut: number; equalPowerIn: boolean; equalPowerOut: boolean;
+};
 
 export function joinWaveSlices(before: JoinTimeline, after: JoinTimeline): JoinWaveSlice[] {
-  const origins = new Map(before.clips.map(clip => [clip.id, clip.timelineStartFrame]));
-  return after.clips.map(clip => ({
-    id: clip.id, start: clip.timelineStartFrame, end: clip.timelineEndFrame,
-    sourceStart: origins.get(clip.id) ?? 0,
-  }));
+  const origins = new Map(before.clips.map(clip => [clip.id, clip]));
+  return after.clips.flatMap((clip, index) => {
+    const old = origins.get(clip.id) ?? before.clips.find(candidate => sameOrigin(candidate, clip)
+      && candidate.endFrame > clip.startFrame && candidate.startFrame < clip.endFrame);
+    if (!old || !sameOrigin(old, clip)) return [];
+    const first = Math.max(old.startFrame, clip.startFrame);
+    const last = Math.min(old.endFrame, clip.endFrame);
+    if (first >= last) return [];
+    const next = after.clips[index + 1];
+    return [{
+      id: clip.id,
+      previousId: old.id,
+      start: sourceToTimeline(clip, after.sampleRate, first), end: sourceToTimeline(clip, after.sampleRate, last),
+      sourceStart: sourceToTimeline(old, before.sampleRate, first),
+      gain: 10 ** (((clip.gainDb ?? 0) - (old.gainDb ?? 0)) / 20),
+      clipStart: clip.timelineStartFrame, clipEnd: clip.timelineEndFrame, fadeIn: clip.fadeFrames, fadeOut: next?.fadeFrames ?? 0,
+      equalPowerIn: clip.fadeIn?.curve === 'equalPower', equalPowerOut: next?.fadeIn?.curve === 'equalPower',
+    }];
+  });
 }
 
-export function reorderJoinPeaks(values: Float32Array, total: number, slices: readonly JoinWaveSlice[]) {
+export function joinWaveGain(slice: JoinWaveSlice, frame: number) {
+  let gain = slice.gain;
+  if (slice.fadeIn && frame < slice.clipStart + slice.fadeIn) {
+    const position = Math.max(0, (frame - slice.clipStart) / slice.fadeIn);
+    gain *= slice.equalPowerIn ? Math.sin(position * Math.PI / 2) : position;
+  }
+  if (slice.fadeOut && frame > slice.clipEnd - slice.fadeOut) {
+    const position = Math.max(0, (slice.clipEnd - frame) / slice.fadeOut);
+    gain *= slice.equalPowerOut ? Math.sin(position * Math.PI / 2) : position;
+  }
+  return gain;
+}
+
+export function reorderJoinPeaks(
+  values: Float32Array, total: number, slices: readonly JoinWaveSlice[],
+  extent = total, clips?: ReadonlyMap<string, { combined: PeakTile }>,
+) {
   const bins = values.length / 2;
   if (!bins || !total || !slices.length) return values;
   const projected = new Float32Array(values.length);
   let at = 0;
   for (let bin = 0; bin < bins; bin++) {
-    const frame = (bin + 0.5) * total / bins;
+    const frame = (bin + 0.5) * extent / bins;
     while (at + 1 < slices.length && frame >= slices[at].end) at++;
-    const slice = slices[at];
-    const from = Math.min(bins - 1, Math.floor((slice.sourceStart + frame - slice.start) * bins / total)) * 2;
-    projected[bin * 2] = values[from];
-    projected[bin * 2 + 1] = values[from + 1];
+    for (let index = at; index < slices.length && slices[index].start <= frame; index++) {
+      const slice = slices[index];
+      if (frame >= slice.end) continue;
+      const tile = clips?.get(slice.previousId)?.combined;
+      const source = tile?.values.length ? tile.values : values;
+      const sourceFrame = slice.sourceStart + frame - slice.start - (tile?.start ?? 0);
+      const span = tile ? tile.end - tile.start : total;
+      const count = source.length / 2;
+      const from = Math.min(count - 1, Math.max(0, Math.floor(sourceFrame * count / span))) * 2;
+      const gain = joinWaveGain(slice, frame);
+      projected[bin * 2] += source[from] * gain;
+      projected[bin * 2 + 1] += source[from + 1] * gain;
+    }
   }
   return projected;
+}
+
+/** Edit a clip edge in native frames. A negative or positive drag can restore source audio. */
+export function trimJoinEdge(clip: JoinClip, edge: 'start' | 'end', delta: number, projectRate: number, fine: boolean, snap: boolean): JoinClip {
+  const move = Math.round(delta * clip.source.sampleRate / projectRate);
+  if (!move || !Number.isFinite(move)) return clip;
+  const old = edge === 'start' ? clip.startFrame : clip.endFrame;
+  const candidate = old + move;
+  const step = Math.max(1, Math.round(clip.source.sampleRate / 100));
+  const proposed = snap && !fine ? Math.round(candidate / step) * step : candidate;
+  const frame = edge === 'start' ? Math.min(clip.endFrame - 1, Math.max(0, proposed))
+    : Math.min(clip.source.frames, Math.max(clip.startFrame + 1, proposed));
+  return frame === old ? clip : { ...clip, [edge === 'start' ? 'startFrame' : 'endFrame']: frame };
 }
 
 export function joinClipAtFrame(timeline: JoinTimeline, frame: number): JoinTimelineClip | undefined {
@@ -232,6 +298,9 @@ export function remapJoinPlayhead(frame: number, before: JoinTimeline, after: Jo
 
 function remapJoinRange(range: FrameRange, before: JoinTimeline, after: JoinTimeline): FrameRange | undefined {
   if (range.start < 0 || range.end > before.frames || range.start >= range.end) return;
+  const touchesOverlap = (bounds: FrameRange, timeline: JoinTimeline) => timeline.clips.some(clip =>
+    clip.fadeFrames && bounds.start < clip.timelineStartFrame + clip.fadeFrames && bounds.end > clip.timelineStartFrame);
+  if (touchesOverlap(range, before)) return;
   let result: FrameRange | undefined;
   for (const clip of before.clips) {
     const start = Math.max(range.start, clip.timelineStartFrame);
@@ -244,7 +313,7 @@ function remapJoinRange(range: FrameRange, before: JoinTimeline, after: JoinTime
     if (mapped.start >= mapped.end || result && result.end !== mapped.start) return;
     result = { start: result?.start ?? mapped.start, end: mapped.end };
   }
-  return result;
+  return result && !touchesOverlap(result, after) ? result : undefined;
 }
 
 function relocateRepair(edit: SpectralRepair, before: JoinTimeline, after: JoinTimeline): SpectralRepair | undefined {
@@ -308,7 +377,15 @@ export function readJoinClips(value: unknown): JoinClip[] | null {
       || typeof sourceStamp !== 'string' || !sourceStamp) return null;
     const cleanTags = record(tags) ? Object.fromEntries(Object.entries(tags).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : undefined;
     ids.add(id);
-    clips.push({ id, originId, startFrame, endFrame, source: { path, frames, sampleRate, channels, sourceStamp, tags: cleanTags } });
+    const gainDb = clip.gainDb;
+    const fade = clip.fadeIn;
+    if (gainDb !== undefined && (typeof gainDb !== 'number' || !Number.isFinite(gainDb) || gainDb < -24 || gainDb > 12)) return null;
+    if (fade !== undefined && (!record(fade) || typeof fade.fromId !== 'string' ||
+      !validInt(fade.durationMs, 0, 5000) || (fade.curve !== 'linear' && fade.curve !== 'equalPower'))) return null;
+    clips.push({ id, originId, startFrame, endFrame,
+      ...(typeof gainDb === 'number' ? { gainDb } : {}),
+      ...(record(fade) ? { fadeIn: { fromId: String(fade.fromId), durationMs: Number(fade.durationMs), curve: fade.curve as 'linear' | 'equalPower' } } : {}),
+      source: { path, frames, sampleRate, channels, sourceStamp, tags: cleanTags } });
   }
   return clips;
 }

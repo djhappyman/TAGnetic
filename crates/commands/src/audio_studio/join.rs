@@ -14,6 +14,10 @@ pub struct JoinClip {
     start_frame: u64,
     end_frame: u64,
     source_stamp: Option<String>,
+    #[serde(default)]
+    gain_db: f32,
+    #[serde(default)]
+    fade_in: audio::JoinBlend,
 }
 
 impl JoinClip {
@@ -37,6 +41,15 @@ pub struct JoinRecording {
     channels: u16,
     source_stamp: String,
     tags: Values,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClipWaveform {
+    overview: Vec<f32>,
+    overview_rms: Vec<f32>,
+    stereo_overview: Option<Vec<f32>>,
+    stereo_overview_rms: Option<Vec<f32>>,
 }
 
 struct JoinOrigin {
@@ -70,9 +83,12 @@ pub(super) struct JoinedTimeline {
     _lease: File,
     _scratch: tempfile::TempDir,
     origins: Vec<JoinOrigin>,
+    prepared: BTreeMap<ClipCacheKey, Arc<audio::PreparedJoinClip>>,
     pub(super) warnings: Vec<String>,
     pub(super) has_mp3: bool,
 }
+
+type ClipCacheKey = (String, u64, u64, u32, u16, u32);
 
 impl JoinedTimeline {
     pub(super) fn first_path(&self) -> &Path {
@@ -194,6 +210,25 @@ impl Studio {
             .collect()
     }
 
+    pub fn measure_join(
+        &self,
+        clips: Vec<JoinClip>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<JoinLoudness>> {
+        check_count(clips.len())?;
+        clips
+            .iter()
+            .map(|clip| {
+                check_cancelled(&mut cancelled)?;
+                let (origin, file, range) = read_clip(clip)?;
+                let measured = audio::join_clip_loudness(file, range, &mut cancelled)
+                    .map_err(StudioError::new)?;
+                origin.check()?;
+                Ok(measured)
+            })
+            .collect()
+    }
+
     pub fn open_join(
         &self,
         clips: Vec<JoinClip>,
@@ -209,6 +244,17 @@ impl Studio {
                 "Close an audio studio session before opening another",
             ));
         }
+        let warm: BTreeMap<_, _> = lock(&self.state)?
+            .sources
+            .values()
+            .filter_map(|source| source.joined.as_ref())
+            .flat_map(|joined| {
+                joined
+                    .prepared
+                    .iter()
+                    .map(|(key, clip)| (key.clone(), clip.clone()))
+            })
+            .collect();
         let _policy = self.policy.enter();
         let mut inputs = Vec::with_capacity(clips.len());
         let mut origins = Vec::<JoinOrigin>::with_capacity(clips.len());
@@ -218,6 +264,7 @@ impl Studio {
         for clip in &clips {
             check_cancelled(&mut cancelled)?;
             let (origin, file, range) = read_clip(clip)?;
+            let key = origin.key.clone();
             if !origins.iter().any(|known| known.path == origin.path) {
                 let tagged = TagEngine::read(&origin.path).map_err(StudioError::new)?;
                 has_mp3 |= tagged.format == AudioFormat::Mp3;
@@ -233,7 +280,15 @@ impl Studio {
                 }
                 origins.push(origin);
             }
-            inputs.push(audio::JoinInput { file, range });
+            inputs.push((
+                key,
+                audio::JoinInput {
+                    file,
+                    range,
+                    gain_db: clip.gain_db,
+                },
+                clip.fade_in,
+            ));
         }
         check_cancelled(&mut cancelled)?;
         std::fs::create_dir_all(cache).map_err(StudioError::new)?;
@@ -257,11 +312,58 @@ impl Studio {
             .create_new(true)
             .open(&path)
             .map_err(StudioError::new)?;
-        let analysis = audio::assemble_join(
-            inputs,
+        let rate = sample_rate.unwrap_or(layouts[0].sample_rate);
+        let channel_count = channels.unwrap_or(1).max(
+            layouts
+                .iter()
+                .map(|layout| layout.channels)
+                .max()
+                .unwrap_or(1),
+        );
+        let mut prepared = BTreeMap::<ClipCacheKey, Arc<audio::PreparedJoinClip>>::new();
+        let mut rendered = Vec::with_capacity(inputs.len());
+        let clip_count = inputs.len();
+        for (index, (stamp, input, blend)) in inputs.into_iter().enumerate() {
+            check_cancelled(&mut cancelled)?;
+            let key = (
+                stamp,
+                input.range.start,
+                input.range.end,
+                rate,
+                channel_count,
+                input.gain_db.to_bits(),
+            );
+            let cached = match prepared.get(&key).or_else(|| warm.get(&key)) {
+                Some(cached) => cached.clone(),
+                None => {
+                    progress(RecordingProgress {
+                        frames: 0,
+                        sample_rate: rate,
+                        scanned_frames: 0,
+                        overview: Vec::new(),
+                        overview_rms: Vec::new(),
+                        stereo_overview: None,
+                        stereo_overview_rms: None,
+                        join_preparing: Some([index + 1, clip_count]),
+                    });
+                    Arc::new(
+                        audio::prepare_join_clip(
+                            input,
+                            tempfile::tempfile_in(cache).map_err(StudioError::new)?,
+                            rate,
+                            channel_count,
+                            &mut cancelled,
+                        )
+                        .map_err(StudioError::new)?,
+                    )
+                }
+            };
+            prepared.insert(key, cached.clone());
+            rendered.push((cached, blend));
+        }
+        let analysis = audio::assemble_prepared_join(
+            &rendered,
             output,
-            sample_rate,
-            channels,
             OVERVIEW_BINS,
             &mut cancelled,
             |part: audio::AnalysisProgress| {
@@ -269,6 +371,7 @@ impl Studio {
                     frames: part.source.source.frames,
                     sample_rate: part.source.source.sample_rate,
                     scanned_frames: part.scanned_frames,
+                    join_preparing: None,
                     overview: flat_peaks(part.peaks),
                     overview_rms: part.rms,
                     stereo_overview: part.stereo_peaks.map(flat_stereo),
@@ -280,6 +383,22 @@ impl Studio {
         )
         .map_err(StudioError::new)?;
         let info = analysis.source;
+        let bins = (12_288 / rendered.len()).clamp(48, 768);
+        let clip_waveforms = rendered
+            .iter()
+            .map(|(clip, _)| {
+                check_cancelled(&mut cancelled)?;
+                let wave = clip.peaks(bins).map_err(StudioError::new)?;
+                Ok(ClipWaveform {
+                    overview: flat_peaks(wave.combined),
+                    overview_rms: wave.rms,
+                    stereo_overview: wave.stereo.map(flat_stereo),
+                    stereo_overview_rms: wave
+                        .stereo_rms
+                        .map(|values| values.into_iter().flatten().collect()),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut warnings = Vec::new();
         if layouts
             .iter()
@@ -297,6 +416,7 @@ impl Studio {
             _lease: lease,
             _scratch: scratch,
             origins,
+            prepared,
             warnings,
             has_mp3,
         };
@@ -330,7 +450,9 @@ impl Studio {
                 "Close an audio studio session before opening another",
             ));
         }
-        self.register_recording(&mut state, Arc::new(source))
+        let mut opened = self.register_recording(&mut state, Arc::new(source))?;
+        opened.clip_waveforms = Some(clip_waveforms);
+        Ok(opened)
     }
 }
 

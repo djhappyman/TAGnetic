@@ -3,14 +3,15 @@
   import { Button } from '@ui-sdk/svelte/button';
   import { createMenuController, Menu, MenuContent, MenuItem } from '@ui-sdk/svelte/menu';
   import { timeLabel, type FrameRange, type PeakTile, type Track } from '../js/audio-split';
-  import { reorderJoinPeaks, type JoinWaveSlice } from '../js/audio-join';
+  import { joinWaveGain, reorderJoinPeaks, type JoinWaveSlice } from '../js/audio-join';
 
   let {
     start, end, total, sampleRate, tile = null, overview, stereoOverview, overviewRms, stereoOverviewRms, stereo = false, playhead, tracks, selected,
     readonly = false, playing = false, coverage = 1, onmove, onseek, oncancel, onselect, onmarker, onviewport, onwheelzoom, ongesture, onkey,
     onplaymarker, onadd, oneditmarker, onremovemarker, ontrim, onrestoremarker, visualPlayhead,
     loopRegion = null, loopEnabled = false, onloop, onmovetoplayhead, canmove, ontrack, trackTitle, join, removalMotion, rebuild,
-    tabOrder, tabSelection, grabbedTabs, cachedOrder, onTabPointer, onTabMove, onTabEnd,
+    tabOrder, tabSelection, grabbedTabs, cachedOrder, cachedClips, onTabPointer, onTabMove, onTabEnd,
+    onTrimPointer, onTrimKey, clipEnds, trimWave, restoreCue, projectClips = false, originalExtent = total,
   }: {
     start: number; end: number; total: number; sampleRate: number;
     tile?: PeakTile | null; overview: Float32Array; stereoOverview?: Float32Array; stereo?: boolean;
@@ -32,6 +33,14 @@
     rebuild?: { combined?: PeakTile; stereo?: PeakTile } | null;
     tabOrder?: Track[]; tabSelection?: readonly string[]; grabbedTabs?: readonly string[];
     cachedOrder?: readonly JoinWaveSlice[];
+    projectClips?: boolean;
+    originalExtent?: number;
+    cachedClips?: ReadonlyMap<string, { combined: PeakTile; stereo?: PeakTile }>;
+    clipEnds?: ReadonlyMap<string, number>;
+    trimWave?: JoinWaveSlice;
+    restoreCue?: FrameRange | null;
+    onTrimPointer?: (event: PointerEvent, id: string, edge: LoopEdge) => void;
+    onTrimKey?: (event: KeyboardEvent, id: string, edge: LoopEdge) => void;
     onTabPointer?: (event: PointerEvent, id: string) => void;
     onTabMove?: (event: PointerEvent) => void; onTabEnd?: (event: PointerEvent) => void;
     join?: {
@@ -40,6 +49,7 @@
       onrange: (range: FrameRange | null) => void;
       oncut: (range: FrameRange) => void;
       ontrim: (frame?: number) => void;
+      onaudition: (id: string) => void;
     };
   } = $props();
 
@@ -77,7 +87,7 @@
     return { width, height, scale: Math.min(3, window.devicePixelRatio || 1), color: getComputedStyle(canvas).color };
   }
 
-  function draw(canvas: HTMLCanvasElement, size: CanvasSize, grid: boolean, first: number, last: number, levels: PeakTile[], lanes = 1, rebuilding = false) {
+  function draw(canvas: HTMLCanvasElement, size: CanvasSize, grid: boolean, first: number, last: number, levels: PeakTile[], lanes = 1, rebuilding = false, gainAt?: (frame: number) => number) {
     const context = canvas.getContext('2d');
     if (!context || !size.width || !size.height) return;
     const { width, height, scale, color } = size;
@@ -116,15 +126,17 @@
       const from = Math.max(0, Math.floor((first - level.start) / step));
       const until = Math.min(count, Math.ceil((last - level.start) / step));
       const wideBins = toX(first + step) > 7;
+      const gains = gainAt && Float32Array.from({ length: until - from }, (_, index) => gainAt(level.start + (from + index + 0.5) * step));
       for (let channel = 0; channel < lanes; channel++) {
         const centre = (channel + 0.5) * laneHeight;
         const toY = (sample: number) => centre - laneHeight * Math.min(1, Math.max(-1, sample)) * 0.44;
         const amplitude = (index: number, high: boolean) => {
           const offset = index * stride + Number(high);
-          if (!level.stereo || lanes === 2) return level.values[offset + channel * 2];
+          const gain = gains?.[index - from] ?? 1;
+          if (!level.stereo || lanes === 2) return level.values[offset + channel * 2] * gain;
           const left = level.values[offset];
           const right = level.values[offset + 2];
-          return high ? Math.max(left, right) : Math.min(left, right);
+          return (high ? Math.max(left, right) : Math.min(left, right)) * gain;
         };
         const rms = level.rms;
         const rmsStride = level.stereo ? 2 : 1;
@@ -136,7 +148,7 @@
           const value = level.stereo && lanes === 1
             ? Math.sqrt((rms[offset] ** 2 + rms[offset + 1] ** 2) * 0.5)
             : rms[offset + channel];
-          const inner = (high ? 0.72 : -0.72) * value;
+          const inner = (high ? 0.72 : -0.72) * value * (gains?.[index - from] ?? 1);
           return Math.min(amplitude(index, true), Math.max(amplitude(index, false), inner));
         };
         const path = (begin: number, until: number, edge: (index: number, high: boolean) => number) => {
@@ -195,9 +207,13 @@
   const channelCoarse = $derived(stereo && stereoOverview?.length
     ? { ...coarse, values: stereoOverview, rms: stereoOverviewRms, stereo: true }
     : coarse);
-  const cachedSlices = $derived(cachedOrder?.filter(slice => slice.start < end && slice.end > start) ?? []);
-  const miniCoarse = $derived(cachedOrder
-    ? { ...coarse, values: reorderJoinPeaks(overview, total, cachedOrder), rms: undefined }
+  // Reorder by position alone. Moving a canvas in the DOM can drop its
+  // composited image even when its pixel buffer is still intact.
+  const cachedSlices = $derived(cachedOrder?.filter(slice => slice.start < end && slice.end > start)
+    .sort((a, b) => a.id.localeCompare(b.id)) ?? []);
+  const projectingClips = $derived(!!cachedOrder && projectClips && (readonly || !tile));
+  const miniCoarse = $derived(cachedOrder && readonly
+    ? { ...coarse, values: reorderJoinPeaks(overview, originalExtent, cachedOrder, total, cachedClips), rms: undefined }
     : coarse);
 
   $effect(() => {
@@ -205,21 +221,45 @@
   });
   $effect(() => {
     const overlay = rebuild ? stereo ? rebuild.stereo : rebuild.combined : tile;
-    const levels = cachedOrder ? (overlay ? [overlay] : []) : overlay ? [channelCoarse, overlay] : [channelCoarse];
-    if (detail && detailSize) draw(detail, detailSize, true, start, end, levels, stereo ? 2 : 1, !!rebuild && !cachedOrder);
+    const levels = projectingClips ? (overlay ? [overlay] : []) : overlay ? [channelCoarse, overlay] : [channelCoarse];
+    if (detail && detailSize) draw(detail, detailSize, true, start, end, levels, stereo ? 2 : 1, !!rebuild && !projectingClips);
   });
 
   function attachCachedSlice(canvas: HTMLCanvasElement, slice: JoinWaveSlice) {
-    const level = channelCoarse;
+    const track = cachedClips?.get(slice.previousId);
+    const level = (stereo ? track?.stereo : track?.combined) ?? channelCoarse;
     const lanes = stereo ? 2 : 1;
-    const first = slice.sourceStart + Math.max(0, start - slice.start);
+    const target = Math.max(start, slice.start);
+    const first = slice.sourceStart + target - slice.start;
     const last = slice.sourceStart + Math.min(end, slice.end) - slice.start;
-    const paint = () => draw(canvas, measure(canvas), false, first, last, [level], lanes);
+    // Moving a slice changes its placement, not the raster in its canvas.
+    const offset = target - slice.start;
+    const clipLength = slice.clipEnd - slice.clipStart;
+    const envelope = { ...slice, clipStart: 0, clipEnd: clipLength };
+    const rasterWidth = detailWidth * (last - first) / Math.max(1, end - start);
+    const themeColor = detailSize?.color;
+    const gainAt = slice.gain === 1 && !slice.fadeIn && !slice.fadeOut
+      ? undefined
+      : (frame: number) => joinWaveGain(envelope, offset + (frame - first) + slice.start - slice.clipStart);
+    const shape = gainAt ? [slice.gain, slice.fadeIn, slice.fadeOut, slice.equalPowerIn, slice.equalPowerOut, offset + slice.start - slice.clipStart, clipLength].join(':') : '';
+    const paint = () => {
+      const size = measure(canvas);
+      if (rasterWidth) size.width = rasterWidth;
+      if (themeColor) size.color = themeColor;
+      const width = Math.round(size.width * size.scale);
+      const height = Math.round(size.height * size.scale);
+      const key = [first, last, lanes, width, height, size.scale, size.color, shape].join(':');
+      const previous = cachedPaint.get(canvas);
+      if (previous?.key === key && previous.level === level) return;
+      cachedPaint.set(canvas, { key, level });
+      draw(canvas, size, false, first, last, [level], lanes, false, gainAt);
+    };
     const observer = new ResizeObserver(paint);
     observer.observe(canvas);
     paint();
     return () => observer.disconnect();
   }
+  const cachedPaint = new WeakMap<HTMLCanvasElement, { key: string; level: PeakTile }>();
 
   function observe(node: HTMLDivElement) {
     const update = () => {
@@ -656,7 +696,8 @@
       onpointermove={onTabMove} onpointerup={onTabEnd} onpointercancel={onTabEnd} onlostpointercapture={onTabEnd}>
       {#each trackHeaders as region (region.track.id)}
         {@const title = trackTitle?.(region.track) || ''}
-        {@const duration = timeLabel(region.end - region.start, sampleRate, 0)}
+        {@const clipEnd = clipEnds?.get(region.track.id) ?? region.end}
+        {@const duration = timeLabel(clipEnd - region.start, sampleRate, 0)}
         <Button type="button" class="track-header" aria-pressed={tabSelection?.includes(region.track.id) ?? (region.track.id === selected)}
           disabled={readonly && !onTabPointer} data-muted={!!grabbedTabs && !grabbedTabs.includes(region.track.id)}
           data-grabbed={grabbedTabs?.includes(region.track.id) || undefined}
@@ -668,6 +709,18 @@
           <span class="tab-number">{String(region.index + 1).padStart(2, '0')}</span>
           <span class="tab-title">{title}</span><span class="tab-duration">{duration}</span>
         </Button>
+        {#if join && onTrimKey}
+          {#each (['start', 'end'] as const) as edge (edge)}
+            {@const frame = edge === 'start' ? region.start : clipEnd}
+            {#if frame >= start && frame <= end}
+              <button type="button" class="clip-edge" data-edge={edge} style:left={`${percent(frame)}%`}
+                aria-label={`Trim ${edge} of ${title || `clip ${region.index + 1}`}`}
+                aria-disabled={join.disabled}
+                onkeydown={event => onTrimKey?.(event, region.track.id, edge)}
+                onpointerdown={event => onTrimPointer?.(event, region.track.id, edge)}></button>
+            {/if}
+          {/each}
+        {/if}
       {/each}
     </div>
   {/if}
@@ -676,18 +729,23 @@
         <div class={['detail', { panning: panDrag?.middle, 'stereo-detail': stereo }]} role="group" aria-label="Waveform detail" {@attach wheelControl}
           onpointerdowncapture={startMiddlePan} oncontextmenu={prepareMenu}
           onauxclick={event => { if (event.button === 1) event.preventDefault(); }}>
-          {#if selectedHeader}
+          {#if selectedHeader && !projectingClips}
             <div class="selected-region" style:left={`${Math.max(0, percent(selectedHeader.start))}%`}
               style:right={`${Math.max(0, 100 - percent(selectedHeader.end))}%`} aria-hidden="true"></div>
           {/if}
           <canvas bind:this={detail} aria-hidden="true"></canvas>
           {#if cachedOrder}
             {@const built = stereo ? rebuild?.stereo?.end : rebuild?.combined?.end}
-            <div class="cached-waves" data-ghost={!!rebuild} aria-hidden="true"
-              style:clip-path={`inset(0 0 0 ${Math.max(0, Math.min(100, percent(built ?? 0)))}%)`}>
+            <div class="cached-waves" data-ghost={!!rebuild} data-visible={projectingClips} aria-hidden="true">
               {#each cachedSlices as slice (slice.id)}
-                <div class="cached-wave" data-muted={!!grabbedTabs && !grabbedTabs.includes(slice.id)}
+                {@const first = Math.max(start, slice.start)}
+                {@const last = Math.min(end, slice.end)}
+                {@const scanned = built === undefined ? 0 : (built - first) / (last - first)}
+                <div class="cached-wave" data-clip-id={slice.id} data-muted={!!grabbedTabs && !grabbedTabs.includes(slice.id)}
+                  data-selected={tabSelection?.includes(slice.id) || undefined}
                   data-grabbed={grabbedTabs?.includes(slice.id) || undefined}
+                  data-scanned={scanned >= 1 || undefined}
+                  style:clip-path={scanned > 0 && scanned < 1 ? `inset(0 0 0 ${scanned * 100}%)` : undefined}
                   style:left={`${Math.max(0, percent(slice.start))}%`} style:right={`${Math.max(0, 100 - percent(slice.end))}%`}>
                   <canvas {@attach node => attachCachedSlice(node, slice)}></canvas>
                 </div>
@@ -696,6 +754,16 @@
           {/if}
           {#if removalMotion}
             <div class="removed-region" style:left={`${removalMotion.left}%`} style:right={`${removalMotion.right}%`} aria-hidden="true"></div>
+          {/if}
+          {#if trimWave && trimWave.start < end && trimWave.end > start}
+            <div class="trim-ghost" style:left={`${Math.max(0, percent(trimWave.start))}%`}
+              style:right={`${Math.max(0, 100 - percent(trimWave.end))}%`} aria-hidden="true">
+              <canvas {@attach node => attachCachedSlice(node, trimWave!)}></canvas>
+            </div>
+          {/if}
+          {#if restoreCue}
+            <div class="restore-cue" style:left={`${Math.max(0, percent(restoreCue.start))}%`}
+              style:right={`${Math.max(0, 100 - percent(restoreCue.end))}%`} aria-hidden="true"></div>
           {/if}
           {#if stereo}
             <div class="channel-label left">Left</div>
@@ -727,6 +795,7 @@
               aria-label={`${join ? index === 0 ? 'Start of clip 1' : 'Join' : index === 0 ? 'Start of Track 1' : 'Cut'} at ${timeLabel(track.startFrame, sampleRate)}`} aria-pressed={track.id === selected}
               aria-haspopup="menu"
               onclick={event => { if (event.detail === 0) onplaymarker?.(track.id, track.startFrame); }}
+              ondblclick={join && index > 0 ? () => join?.onaudition(track.id) : undefined}
               onkeydown={event => markerKeys(event, track)}
               onpointerdown={event => begin(event, track)}>
               {#if !sourceEdge}<span class="marker-line" aria-hidden="true"></span>{/if}
@@ -758,6 +827,9 @@
         {@const target = menuTarget}
         {#if join}
           {@const range = join.range}
+          {#if target.marker && tracks.findIndex(track => track.id === target.marker) > 0}
+            <MenuItem disabled={join.disabled} onSelect={() => join?.onaudition(target.marker!)}>Audition this join</MenuItem>
+          {/if}
           <MenuItem disabled={join.disabled || !range || range.start >= range.end || range.end - range.start >= total}
             onSelect={() => { if (range) join?.oncut(range); }}>Cut selected range</MenuItem>
           <MenuItem disabled={join.disabled} onSelect={() => join?.ontrim(target.frame)}>Remove edge silence from clip</MenuItem>
@@ -825,9 +897,19 @@
   .track-headers[data-reordering=true] :global(.track-header[data-muted=true]) { opacity:.44; }
   .track-headers[data-reordering=true] :global(.track-header[data-grabbed=true]) { z-index:1; }
   .track-headers[data-join=true] :global(.track-header:not(:disabled)) { touch-action:none; }
+  .clip-edge { position:absolute; z-index:2; inset-block:0; width:7px; padding:0; border:0; background:transparent; cursor:ew-resize; touch-action:none; }
+  .clip-edge[data-edge=end] { transform:translateX(-100%); }
+  .clip-edge:is(:hover,:focus-visible) { background:var(--sel-tint); box-shadow:inset 0 0 0 1px var(--accent); outline:0; }
+  .trim-ghost,.restore-cue { position:absolute; inset-block:0; pointer-events:none; }
+  .trim-ghost { opacity:.55; background:var(--sel-tint); border-inline-end:1px solid var(--accent); overflow:hidden; }
+  .restore-cue { background:var(--sel-tint); transform-origin:left; animation:restore-audio 550ms ease-out both; }
+  @keyframes restore-audio { 0% { opacity:.8; transform:scaleX(.04); } 45% { opacity:.55; transform:scaleX(1); } 100% { opacity:0; } }
+  @media (prefers-reduced-motion:reduce) { .restore-cue { animation:none; } }
   .cached-waves { position:absolute; inset:0; pointer-events:none; transition:opacity 130ms ease; }
+  .cached-waves[data-visible=false], .cached-wave[data-scanned=true] { visibility:hidden; }
   .cached-waves[data-ghost=true] { opacity:.38; }
   .cached-wave { position:absolute; inset-block:0; min-width:0; overflow:hidden; transition:left 160ms ease,right 160ms ease,opacity 140ms ease; }
+  .cached-wave[data-selected=true] { background:color-mix(in srgb,var(--sel-tint) 65%,transparent); }
   .cached-wave[data-muted=true] { opacity:.38; animation:dim-cached-wave 140ms ease; }
   .cached-wave[data-grabbed=true] { z-index:1; }
   @keyframes dim-cached-wave { from { opacity:1; } to { opacity:.38; } }

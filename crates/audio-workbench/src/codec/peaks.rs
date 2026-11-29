@@ -1,10 +1,12 @@
 use super::decode::MAX_FRAMES;
 use super::{FrameRange, MediaError};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 const MAX_REQUEST_BINS: usize = 8192;
 const MAX_CACHE_BINS: usize = 262_144;
 const INITIAL_CACHE_FRAMES_PER_BIN: u64 = 256;
+const SUMMARY_STRIDE: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Peak {
@@ -135,6 +137,15 @@ pub struct WaveformIndex {
     stereo: bool,
     frames_per_bucket: u64,
     frames: u64,
+    parts: Vec<WaveformPart>,
+    summaries: Vec<Vec<PeakGroup>>,
+}
+
+#[derive(Clone, Debug)]
+struct WaveformPart {
+    offset: u64,
+    range: FrameRange,
+    index: Arc<WaveformIndex>,
 }
 
 impl Default for WaveformIndex {
@@ -144,12 +155,53 @@ impl Default for WaveformIndex {
             stereo: false,
             frames_per_bucket: INITIAL_CACHE_FRAMES_PER_BIN,
             frames: 0,
+            parts: Vec::new(),
+            summaries: Vec::new(),
         }
     }
 }
 
 impl WaveformIndex {
+    /// Cache aligned groups for repeat queries against an immutable clip.
+    pub(super) fn prepare_summaries(&mut self) {
+        let mut previous = &self.buckets;
+        while previous.len() >= SUMMARY_STRIDE {
+            let next = previous
+                .as_chunks::<SUMMARY_STRIDE>()
+                .0
+                .iter()
+                .map(|buckets| {
+                    let mut group = PeakGroup::EMPTY;
+                    for &bucket in buckets {
+                        group.merge(bucket);
+                    }
+                    group
+                })
+                .collect();
+            self.summaries.push(next);
+            previous = self.summaries.last().expect("summary was added");
+        }
+    }
+
+    pub(super) fn append(&mut self, index: Arc<Self>, range: FrameRange) {
+        if range.start == range.end {
+            return;
+        }
+        debug_assert!(
+            self.buckets.is_empty() && range.start < range.end && range.end <= index.frames
+        );
+        self.stereo = index.stereo;
+        self.frames_per_bucket = self.frames_per_bucket.max(index.frames_per_bucket);
+        self.parts.push(WaveformPart {
+            offset: self.frames,
+            range,
+            index,
+        });
+        self.frames += range.end - range.start;
+    }
+
     pub(super) fn push(&mut self, mut samples: &[i32], channels: usize) {
+        debug_assert!(self.summaries.is_empty() && self.parts.is_empty());
         self.stereo = channels == 2;
         while !samples.is_empty() {
             if self.frames == self.frames_per_bucket * MAX_CACHE_BINS as u64 {
@@ -198,15 +250,53 @@ impl WaveformIndex {
             ));
         }
         let groups = (0..count).map(|index| {
-            let first = bin_boundary(range, index, count) / self.frames_per_bucket;
-            let last = (bin_boundary(range, index + 1, count) - 1) / self.frames_per_bucket;
-            let mut peak = PeakGroup::EMPTY;
-            for &bucket in &self.buckets[first as usize..=last as usize] {
-                peak.merge(bucket);
-            }
-            peak
+            self.group(FrameRange {
+                start: bin_boundary(range, index, count),
+                end: bin_boundary(range, index + 1, count),
+            })
         });
         Ok(WaveformPeaks::from_groups(groups, self.stereo))
+    }
+
+    fn group(&self, range: FrameRange) -> PeakGroup {
+        let mut peak = PeakGroup::EMPTY;
+        if self.parts.is_empty() {
+            let mut first = (range.start / self.frames_per_bucket) as usize;
+            let end = ((range.end - 1) / self.frames_per_bucket) as usize + 1;
+            while first < end {
+                let mut group = self.buckets[first];
+                let mut width = 1;
+                for level in &self.summaries {
+                    let next_width = width * SUMMARY_STRIDE;
+                    if !first.is_multiple_of(next_width) || end - first < next_width {
+                        break;
+                    }
+                    group = level[first / next_width];
+                    width = next_width;
+                }
+                peak.merge(group);
+                first += width;
+            }
+        } else {
+            let first = self.parts.partition_point(|part| {
+                part.offset + part.range.end - part.range.start <= range.start
+            });
+            for part in self.parts[first..]
+                .iter()
+                .take_while(|part| part.offset < range.end)
+            {
+                peak.merge(
+                    part.index.group(FrameRange {
+                        start: part.range.start + range.start.saturating_sub(part.offset),
+                        end: part
+                            .range
+                            .end
+                            .min(part.range.start + range.end - part.offset),
+                    }),
+                );
+            }
+        }
+        peak
     }
 }
 

@@ -34,6 +34,7 @@ use tagrex_core::model::{
 mod join;
 use join::JoinedTimeline;
 pub use join::{JoinClip, JoinRecording};
+pub use tagrex_audio_workbench::JoinLoudness;
 
 type Values = BTreeMap<String, String>;
 type Result<T> = std::result::Result<T, StudioError>;
@@ -336,6 +337,8 @@ pub struct OpenedRecording {
     #[serde(skip_serializing_if = "Option::is_none")]
     stereo_overview_rms: Option<Vec<f32>>,
     tags: Values,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clip_waveforms: Option<Vec<join::ClipWaveform>>,
 }
 
 impl OpenedRecording {
@@ -357,6 +360,8 @@ pub struct RecordingProgress {
     stereo_overview: Option<Vec<f32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stereo_overview_rms: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    join_preparing: Option<[usize; 2]>,
 }
 
 #[derive(Serialize)]
@@ -492,6 +497,7 @@ pub struct Progress {
 }
 
 struct ExportState {
+    session_id: Option<String>,
     progress: Mutex<Progress>,
     cancelled: AtomicBool,
     result: Mutex<Option<ExportResult>>,
@@ -780,6 +786,7 @@ impl Studio {
                         frames: part.source.source.frames,
                         sample_rate: part.source.source.sample_rate,
                         scanned_frames: part.scanned_frames,
+                        join_preparing: None,
                         overview: flat_peaks(part.peaks),
                         overview_rms: part.rms,
                         stereo_overview: part.stereo_peaks.map(flat_stereo),
@@ -848,6 +855,7 @@ impl Studio {
                 .and_then(|analysis| analysis.stereo_peaks.as_deref())
                 .map(|peaks| flat_stereo(peaks.iter().copied())),
             tags: public_tags(&source.tags),
+            clip_waveforms: None,
         };
         state.sources.insert(id, source);
         Ok(opened)
@@ -1825,6 +1833,7 @@ impl Studio {
                 }
             }
             let job = Arc::new(ExportState {
+                session_id: plan.session_id.clone(),
                 progress: Mutex::new(Progress {
                     phase: if plan.frame_index.is_some() {
                         "copying"
@@ -2463,6 +2472,53 @@ impl Studio {
     ) -> Result<Vec<String>> {
         let source = self.source(id)?;
         source.open_current()?;
+        self.write_recording_cue(&source, &source.path, path, segments, values)
+    }
+
+    pub fn save_join_cue(
+        &self,
+        id: &str,
+        export_id: &str,
+        segments: &[DraftSegment],
+        values: &Values,
+    ) -> Result<Vec<String>> {
+        let source = self.source(id)?;
+        if source.joined.is_none() {
+            return Err(StudioError::new("Open a joined recording first"));
+        }
+        let job = self.job(export_id)?;
+        if job.session_id.as_deref() != Some(id) {
+            return Err(StudioError::new(
+                "Choose an export of this joined recording",
+            ));
+        }
+        let published = lock(&job.result)?
+            .clone()
+            .ok_or_else(|| StudioError::new("The export has not completed"))?;
+        let [output] = published.paths.as_slice() else {
+            return Err(StudioError::new(
+                "Choose a completed single-recording export",
+            ));
+        };
+        let output = Path::new(output);
+        open_regular(output)?;
+        self.write_recording_cue(
+            &source,
+            output,
+            &output.with_extension("cue"),
+            segments,
+            values,
+        )
+    }
+
+    fn write_recording_cue(
+        &self,
+        source: &Source,
+        audio_path: &Path,
+        path: &Path,
+        segments: &[DraftSegment],
+        values: &Values,
+    ) -> Result<Vec<String>> {
         let info = source.info;
         let mut shared = source.tags.clone();
         merge_tags(&mut shared, values)?;
@@ -2523,13 +2579,12 @@ impl Studio {
         {
             return Err(StudioError::new("Use a .cue filename"));
         }
-        let source_name = if source.path.parent() == Some(parent.as_path()) {
-            source
-                .path
+        let source_name = if audio_path.parent() == Some(parent.as_path()) {
+            audio_path
                 .file_name()
                 .ok_or_else(|| StudioError::new("Recording has no filename"))?
         } else {
-            source.path.as_os_str()
+            audio_path.as_os_str()
         }
         .to_str()
         .ok_or_else(|| StudioError::new("This recording path cannot be written as text"))?;

@@ -90,12 +90,24 @@ test.beforeEach(async ({ page }) => {
               });
               const id = 'joined-' + (joinSources.size + 1);
               const sampleRate = args.sampleRate ?? 48000;
-              const frames = args.clips.reduce((sum, clip) => sum + Math.max(1, Math.round((clip.endFrame - clip.startFrame) * sampleRate / 48000)), 0);
+              const lengths = args.clips.map(clip => Math.max(1, Math.round((clip.endFrame - clip.startFrame) * sampleRate / 48000)));
+              const frames = args.clips.reduce((sum, clip, index) => {
+                const overlap = index && clip.fadeIn ? Math.min(
+                  Math.floor(clip.fadeIn.durationMs * sampleRate / 1000), Math.floor(lengths[index - 1] / 2), Math.floor(lengths[index] / 2),
+                ) : 0;
+                return sum + lengths[index] - overlap;
+              }, 0);
+              const clipWaveforms = args.clips.map(clip => ({
+                overview: peaks.map(value => value * (clip.path.endsWith('first.wav') ? 0.55 : 0.9)),
+                overviewRms: [],
+              }));
               const source = { id, path: '/private/join/' + id + '.wav', frames, sampleRate,
-                channels: 2, sourceStamp: id, overview: peaks, tags: { album: 'Fixture session' } };
+                channels: 2, sourceStamp: id, overview: peaks, clipWaveforms, tags: { album: 'Fixture session' } };
               joinSources.set(id, source);
               return source;
             }
+            case 'audio_split_join_measure': return [{ lufs: -20, gainDb: 2 }];
+            case 'audio_split_join_write_cue': return [];
             case 'audio_split_join_trim':
               return args.clips.map(clip => ({ start: clip.startFrame + 12000, end: clip.endFrame - 12000 }));
             case 'audio_split_open':
@@ -244,7 +256,7 @@ test('dragging a Join selection moves its timeline tabs sideways and saves the o
   const second = list.getByRole('button', { name: /second/ });
   const third = list.getByRole('button', { name: /third/ });
   const tabs = studio.getByRole('group', { name: 'Timeline tracks' });
-  const firstTab = tabs.getByRole('button', { name: /first/ });
+  const firstTab = tabs.locator('.track-header').filter({ hasText: /first/ });
   await expect(firstTab).toContainText('0:10');
   await first.click();
   await third.click({ modifiers: ['Control'] });
@@ -260,9 +272,9 @@ test('dragging a Join selection moves its timeline tabs sideways and saves the o
   await page.mouse.move(from.x + 20, from.y + from.height / 2);
   await page.mouse.down();
   await page.mouse.move(to.x + 20, to.y + to.height * 0.85, { steps: 10 });
-  await expect(studio.locator('.join-drag-card')).toHaveText('2 clips');
+  await expect(studio.locator('.join-drag-card')).toHaveText(['first', 'second']);
   await expect(firstTab).toHaveAttribute('data-grabbed', 'true');
-  await expect(tabs.getByRole('button', { name: /third/ })).toHaveAttribute('data-muted', 'true');
+  await expect(tabs.locator('.track-header').filter({ hasText: /third/ })).toHaveAttribute('data-muted', 'true');
   await expect(studio.locator('.cached-wave[data-muted=true]')).toHaveCount(1);
   const grabbedWave = studio.locator('.cached-wave[data-grabbed=true]').first();
   await expect.poll(async () => (await firstTab.boundingBox()).x).toBeGreaterThan(originalX + 10);
@@ -291,13 +303,13 @@ test('Join uses title and artist and can switch rows and timeline tabs to filena
   await expect(list.locator('strong').first()).toHaveText('Night Drive');
   await expect(list.getByText('Quiet Hours')).toBeVisible();
   await expect(list.locator('[title]')).toHaveCount(0);
-  await expect(tabs.getByRole('button', { name: /Night Drive/ })).toBeVisible();
+  await expect(tabs.locator('.track-header').filter({ hasText: /Night Drive/ })).toBeVisible();
   const filenames = studio.getByRole('button', { name: 'Show filenames' });
   await expect(filenames).toHaveAttribute('aria-pressed', 'false');
   await filenames.click();
   await expect(list.locator('strong').first()).toHaveText('first.wav');
   await expect(list.getByText('Quiet Hours')).toHaveCount(0);
-  await expect(tabs.getByRole('button', { name: /first\.wav/ })).toBeVisible();
+  await expect(tabs.locator('.track-header').filter({ hasText: /first\.wav/ })).toBeVisible();
 });
 
 test('holding a Join tab moves cached audio and a second drag supersedes a ghosted rebuild', async ({ page }) => {
@@ -307,8 +319,8 @@ test('holding a Join tab moves cached audio and a second drag supersedes a ghost
   const studio = page.getByRole('dialog', { name: 'Join recordings' });
   const tabs = studio.getByRole('group', { name: 'Timeline tracks' });
   const list = studio.getByRole('group', { name: 'Clip order' });
-  const first = tabs.getByRole('button', { name: /first/ });
-  const third = tabs.getByRole('button', { name: /third/ });
+  const first = tabs.locator('.track-header').filter({ hasText: /first/ });
+  const third = tabs.locator('.track-header').filter({ hasText: /third/ });
   await expect(first).toBeVisible();
   await page.evaluate(() => {
     window.studioFixture.slowJoin = true;
@@ -320,15 +332,63 @@ test('holding a Join tab moves cached audio and a second drag supersedes a ghost
   await page.mouse.move(from.x + from.width / 2, y);
   await page.mouse.down();
   await expect(first).toHaveAttribute('data-grabbed', 'true');
+  const waveLayer = studio.locator('.cached-waves');
+  await waveLayer.evaluate(layer => {
+    layer.removedClips = 0;
+    new MutationObserver(records => {
+      for (const record of records) layer.removedClips += record.removedNodes.length;
+    }).observe(layer, { childList: true });
+  });
+  const canvas = await studio.locator('.cached-wave[data-grabbed=true] canvas').elementHandle();
+  const pixels = await canvas.evaluate(node => {
+    const context = node.getContext('2d');
+    const clear = context.clearRect.bind(context);
+    node.repaintCount = 0;
+    context.clearRect = (...args) => { node.repaintCount++; clear(...args); };
+    return node.toDataURL();
+  });
   await page.mouse.move(to.x + to.width * 0.75, y, { steps: 10 });
   await expect(list.locator('strong')).toHaveText(['second', 'third', 'first']);
   await expect.poll(async () => (await studio.locator('.cached-wave[data-grabbed=true]').boundingBox()).x).toBeGreaterThan(to.x - 5);
+  expect(await waveLayer.evaluate(layer => layer.removedClips)).toBe(0);
+  expect(await waveLayer.evaluate(layer => getComputedStyle(layer).clipPath)).toBe('none');
+  expect(await canvas.evaluate(node => node.isConnected && node.toDataURL())).toBe(pixels);
+  expect(await canvas.evaluate(node => node.repaintCount)).toBe(0);
+  const detail = studio.getByRole('group', { name: 'Waveform detail' });
+  const waveformBox = await detail.boundingBox();
+  const grabbedBox = await studio.locator('.cached-wave[data-grabbed=true]').boundingBox();
+  const screenshot = await detail.screenshot({ scale: 'css' });
+  const visibleColumns = await page.evaluate(async ({ png, first, last }) => {
+    const frame = new Image();
+    frame.src = 'data:image/png;base64,' + png;
+    await frame.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = frame.width;
+    canvas.height = frame.height;
+    const context = canvas.getContext('2d');
+    context.drawImage(frame, 0, 0);
+    const { data } = context.getImageData(0, 0, frame.width, frame.height);
+    const row = fraction => Math.floor(frame.height * fraction) * frame.width;
+    let count = 0;
+    for (let x = first; x < last; x++) {
+      const backdrop = (row(0.1) + x) * 4;
+      const waveform = (row(0.45) + x) * 4;
+      if (Math.abs(data[waveform] - data[backdrop]) >= 6) count++;
+    }
+    return count;
+  }, {
+    png: screenshot.toString('base64'),
+    first: Math.ceil(grabbedBox.x - waveformBox.x + grabbedBox.width * 0.15),
+    last: Math.floor(grabbedBox.x - waveformBox.x + grabbedBox.width * 0.85),
+  });
+  expect(visibleColumns).toBeGreaterThan(grabbedBox.width / 2);
+  expect(await calls(page, 'join_open')).toHaveLength(1);
   await page.mouse.up();
   const progress = studio.getByRole('progressbar', { name: 'Updating waveform' });
   await expect(studio.locator('.cached-waves')).toHaveAttribute('data-ghost', 'true');
   await expect(progress).toHaveAttribute('aria-valuenow', '480000');
   const nextFrom = await third.boundingBox();
-  const target = await tabs.getByRole('button', { name: /second/ }).boundingBox();
+  const target = await tabs.locator('.track-header').filter({ hasText: /second/ }).boundingBox();
   await page.mouse.move(nextFrom.x + nextFrom.width / 2, y);
   await page.mouse.down();
   await expect(third).toHaveAttribute('data-grabbed', 'true');
@@ -344,6 +404,8 @@ test('holding a Join tab moves cached audio and a second drag supersedes a ghost
   await page.evaluate(() => window.studioFixture.joinWaiters[1]());
   await expect(progress).toHaveCount(0);
   await expect(list.locator('strong')).toHaveText(['third', 'second', 'first']);
+  await studio.getByRole('button', { name: 'Play audio' }).click();
+  expect((await calls(page, 'transport')).at(-1).args).toMatchObject({ id: 'joined-3', frame: 0, action: 'play' });
 });
 
 test('Join removes a clip visually before audio is ready, then supports Undo', async ({ page }) => {
@@ -362,12 +424,12 @@ test('Join removes a clip visually before audio is ready, then supports Undo', a
   await studio.getByRole('button', { name: 'Remove clip 1' }).click();
   await expect(names).toHaveText(['second']);
   await expect(studio.getByText('Removing “first”…')).toBeVisible();
-  await expect(studio.getByRole('group', { name: 'Timeline tracks' }).getByRole('button')).toHaveCount(1);
+  await expect(studio.getByRole('group', { name: 'Timeline tracks' }).locator('.track-header')).toHaveCount(1);
   await expect(studio.getByRole('button', { name: 'Play audio' })).toBeDisabled();
   await expect(studio.getByRole('button', { name: 'Review & save' })).toBeDisabled();
   const progress = studio.getByRole('progressbar', { name: 'Updating waveform' });
   await expect(progress).not.toHaveAttribute('aria-valuenow', /.+/);
-  const outline = () => studio.getByRole('group', { name: 'Waveform detail' }).locator('canvas').evaluate(canvas => {
+  const outline = () => studio.getByRole('group', { name: 'Waveform detail' }).locator('canvas').first().evaluate(canvas => {
     const context = canvas.getContext('2d');
     const alpha = fraction => {
       const { data } = context.getImageData(Math.round(canvas.width * fraction), 0, 1, canvas.height);
@@ -492,6 +554,42 @@ test('Join edits a cross-clip range and edge silence through the shared waveform
     sessionId: 'joined-' + sourceId, saveMode: 'folder', treatment: { compressorEnabled: true, compressorDb: -24 },
   });
   await expect(studio.getByText('Joined recording.flac', { exact: true })).toHaveCount(1);
+});
+
+test('Join previews fades and gain without committing and trims edges reversibly', async ({ page }) => {
+  await page.evaluate(() => document.dispatchEvent(new CustomEvent('tagrex:audio-studio', {
+    detail: { mode: 'join', paths: ['/music/first.wav', '/music/second.wav', '/music/third.wav'] },
+  })));
+  const studio = page.getByRole('dialog', { name: 'Join recordings' });
+  const tabs = studio.getByRole('group', { name: 'Timeline tracks' });
+  await studio.getByRole('button', { name: 'Crossfade', exact: true }).click();
+  const overlap = studio.getByRole('spinbutton', { name: 'Overlap in milliseconds' });
+  await overlap.fill('1000');
+  await overlap.press('Tab');
+  await expect(studio.locator('#audio-split-summary')).toContainText('0:29.0');
+  expect(await calls(page, 'join_open')).toHaveLength(1);
+  await studio.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect(studio.getByRole('button', { name: 'Stop preview' })).toBeVisible();
+  expect((await calls(page, 'transport')).at(-1).args).toMatchObject({ id: 'joined-2', action: 'audition' });
+  await studio.getByRole('button', { name: 'Stop preview' }).click();
+  await studio.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect(studio.getByText('Crossfade updated.')).toBeVisible();
+  expect((await calls(page, 'join_open')).at(-1).args.clips[1].fadeIn).toEqual({ durationMs: 1000, curve: 'equalPower' });
+  const lastEdge = tabs.getByRole('button', { name: 'Trim end of third' });
+  await lastEdge.press('ArrowLeft');
+  await expect(studio.getByText('Clip edge updated.')).toBeVisible();
+  expect((await calls(page, 'join_open')).at(-1).args.clips.at(-1).endFrame).toBe(479520);
+  await lastEdge.press('ArrowRight');
+  await expect.poll(async () => (await calls(page, 'join_open')).at(-1).args.clips.at(-1).endFrame).toBe(480000);
+  const first = studio.getByRole('group', { name: 'Clip order' }).getByRole('button', { name: /first/ });
+  await first.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Clip gain…' }).click();
+  await studio.getByRole('button', { name: 'Suggest gain' }).click();
+  await expect(studio.getByText('-20.0 LUFS measured')).toBeVisible();
+  await expect(studio.getByRole('spinbutton', { name: 'Clip gain in decibels' })).toHaveValue('2');
+  await studio.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect(studio.getByText('Clip gain updated.')).toBeVisible();
+  expect((await calls(page, 'join_open')).at(-1).args.clips[0].gainDb).toBe(2);
 });
 
 test('reopening a low-rate Join draft picks a compatible MP3 bitrate', async ({ page }) => {

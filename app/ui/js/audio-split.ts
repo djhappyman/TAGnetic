@@ -17,9 +17,11 @@ export type Source = {
   stereoOverview?: number[];
   overviewRms?: number[];
   stereoOverviewRms?: number[];
+  clipWaveforms?: ClipWaveform[];
   tags?: Tags;
 };
-export type Loading = { frames: number; sampleRate: number; scannedFrames: number; overview: number[]; stereoOverview?: number[]; overviewRms?: number[]; stereoOverviewRms?: number[] };
+export type ClipWaveform = { overview: number[]; overviewRms: number[]; stereoOverview?: number[] | null; stereoOverviewRms?: number[] | null };
+export type Loading = { frames: number; sampleRate: number; scannedFrames: number; overview: number[]; stereoOverview?: number[]; overviewRms?: number[]; stereoOverviewRms?: number[]; joinPreparing?: [number, number] };
 export type Track = {
   id: string;
   startFrame: number;
