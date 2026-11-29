@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  applyJoinEdgeTrims, cutJoinRange, joinClip, joinClipAtFrame, joinRequests, joinTimeline,
+  applyJoinEdgeTrims, cutJoinRange, joinClip, joinClipAtFrame, joinFadeGain, joinFadeLimit, joinRequests, joinTimeline,
   joinWaveSlices, moveJoinClip, projectJoinPeaks, readJoinClips, remapJoinFrame, remapJoinPlayhead, remapJoinRepairs,
   reorderJoinPeaks,
 } from '../../app/ui/js/audio-join.ts';
@@ -25,6 +25,21 @@ test('cached waveform slices take their new position and keep their original sam
     [['c', 0, 200], ['a', 100, 0], ['b', 200, 100]]);
   assert.deepEqual([...reorderJoinPeaks(Float32Array.of(-1, 1, -2, 2, -3, 3), 300, slices)],
     [-3, 3, -1, 1, -2, 2]);
+});
+
+test('long fades use the available audio and preserve curve tension in a reopened draft', () => {
+  const first = { ...clip('a', 480_000), fadeStartMs: 10_000, fadeStartTension: 0.5 };
+  const second = { ...clip('b', 480_000), fadeIn: { fromId: 'a', durationMs: 9_000, curve: 'linear', tension: -0.5 } };
+  const third = { ...clip('c', 480_000), fadeIn: { fromId: 'b', durationMs: 8_000, curve: 'equalPower' } };
+  const restored = readJoinClips(JSON.parse(JSON.stringify([first, second, third])));
+  assert.deepEqual(joinRequests(restored)[1].fadeIn, { durationMs: 9000, curve: 'linear', tension: -0.5 });
+  const timeline = joinTimeline(restored);
+  assert.deepEqual(timeline.clips.map(item => item.fadeFrames), [0, 432_000, 48_000]);
+  assert.equal(timeline.clips[0].fadeStartFrames, 48_000);
+  assert.equal(joinFadeLimit(timeline.clips, 2, 'crossfade', timeline.sampleRate), 1_000);
+  assert.equal(joinTimeline([first]).clips[0].fadeStartFrames, 480_000);
+  assert.equal(joinFadeGain(0.5, false, -0.5), 0.25);
+  assert.ok(joinFadeGain(0.5, true, 0.5) > joinFadeGain(0.5, true));
 });
 
 test('a temporary cut overview drops the removed interval and keeps stereo bins aligned', () => {

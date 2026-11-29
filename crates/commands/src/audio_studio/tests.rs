@@ -157,6 +157,76 @@ fn joined_review_uses_one_shared_treated_output_and_keeps_the_originals() {
 }
 
 #[test]
+fn join_edge_fades_commit_audio_and_keep_the_unfaded_detail_available() {
+    let root = fixtures();
+    let input = root.path().join("source.wav");
+    recording(&input);
+    let before = fs::read(&input).unwrap();
+    let studio = Studio::default();
+    let cache = root.path().join("cache");
+    let open = |fade_ms, prepared: &mut Vec<_>| {
+        studio
+            .open_join(
+                serde_json::from_value(serde_json::json!([
+                    {"path": input, "startFrame": 0, "endFrame": 16000, "fadeEndMs": fade_ms}
+                ]))
+                .unwrap(),
+                &cache,
+                None,
+                None,
+                || false,
+                |progress| {
+                    if let Some(clip) = progress.join_preparing {
+                        prepared.push(clip);
+                    }
+                },
+            )
+            .unwrap()
+    };
+    let dry = open(0, &mut Vec::new());
+    let mut prepared = Vec::new();
+    let faded = open(180, &mut prepared);
+    assert!(prepared.is_empty());
+    assert_eq!(faded.frames, dry.frames);
+    assert_eq!(faded.join_clip_detail, Some(true));
+    let range = FrameRange {
+        start: 15936,
+        end: 16000,
+    };
+    let untreated = studio
+        .peaks(dry.id(), range, 16, true, false, || false)
+        .unwrap();
+    let native_detail = studio
+        .join_clip_peaks(faded.id(), 0, range, 16, (true, false), || false)
+        .unwrap();
+    assert_eq!(untreated, native_detail);
+    let treated = studio
+        .peaks(faded.id(), range, 16, true, false, || false)
+        .unwrap();
+    assert!(untreated.iter().any(|peak| peak.abs() > 0.1));
+    assert!(treated.iter().all(|peak| peak.abs() < 0.01));
+    let mut draft = request(root.path(), &input, "", "flac");
+    draft.sources.clear();
+    draft.session_id = Some(faded.id.clone());
+    draft.tags.insert("title".into(), "Faded recording".into());
+    let review = studio.preview(draft).unwrap();
+    let saved = studio.export(&review.id).unwrap();
+    let output = audio::waveform_channels_file_indexed(
+        File::open(&saved.paths[0]).unwrap(),
+        range,
+        16,
+        None,
+        || false,
+    )
+    .unwrap();
+    assert!(output
+        .combined
+        .iter()
+        .all(|peak| peak.min > -0.01 && peak.max < 0.01));
+    assert_eq!(fs::read(&input).unwrap(), before);
+}
+
+#[test]
 fn reordering_warm_clips_moves_the_pcm_and_waveform_without_preparing_any_clip() {
     let root = fixtures();
     let input = root.path().join("source.wav");

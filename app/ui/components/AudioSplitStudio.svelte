@@ -27,7 +27,7 @@
     saveTreatmentRecipes, treatmentForRecording, type TreatmentRecipe } from '../js/audio-treatment-recipes';
   import {
     applyJoinEdgeTrims, cutJoinRange, joinClip, joinClipAtFrame, joinRequests, joinTimeline, joinTimelineTracks, joinWaveSlices, moveJoinClips,
-    projectJoinPeaks, readJoinClips, remapJoinPlayhead, remapJoinRepairs, trimJoinEdge, type JoinClip, type JoinSource,
+    joinFadeLimit, projectJoinPeaks, readJoinClips, remapJoinPlayhead, remapJoinRepairs, trimJoinEdge, type JoinClip, type JoinEdgeFadePreview, type JoinFade, type JoinSource, type JoinTimeline,
   } from '../js/audio-join';
   import {
     activeEffectLabels, audioCommand, choosePath, choosePaths, closeAudioSplitSession, defaultSplitFilePattern, directory, frameAtTime, hasDraft, hasTreatment, leaf, noTreatment, peakValues, readDraft, readTreatment, sameTreatment,
@@ -71,9 +71,9 @@
   let pendingRemoval = $state.raw<(JoinRemoval & { clips: readonly JoinClip[] }) | null>(null);
   let removalMotion = $state.raw<{ left: number; right: number } | null>(null);
   let removalTimer: ReturnType<typeof setTimeout>;
-  let joinWaveform = $state<{ resetJoinInteractions: () => void }>();
+  let joinWaveform = $state<{ resetJoinInteractions: () => void; cancelJoinFade: () => boolean }>();
   let removedJoinRepairs = $state(0);
-  type JoinOrder = { clips: readonly JoinClip[]; ids: readonly string[] };
+  type JoinOrder = { clips: readonly JoinClip[]; ids: readonly string[]; keepDetail?: boolean; crossfade?: boolean };
   type ClipPointer = {
     pointerId: number; id: string; button: HTMLElement; list: HTMLElement; startY: number;
     y: number; height: number; centres: number[]; slot: number; frame: number;
@@ -83,6 +83,10 @@
   let joinDrag = $state.raw<JoinOrder | null>(null);
   let pendingJoinOrder = $state.raw<JoinOrder | null>(null);
   let joinProjection = $state.raw<readonly JoinClip[] | null>(null);
+  let joinEdgeFade = $state.raw<JoinEdgeFadePreview | null>(null);
+  let crossfadeDetailPending = $state(false);
+  let crossfadePeaksTimer: ReturnType<typeof setTimeout>;
+  let fadeAwaitingDetail: JoinEdgeFadePreview | null = null;
   let snapJoinEdges = $state(true);
   let trimGhost = $state.raw<FrameRange | null>(null);
   let trimmedClipId = $state('');
@@ -90,8 +94,8 @@
   let restoreCueTimer: ReturnType<typeof setTimeout>;
   type JoinEdge = 'start' | 'end';
   let trimPointer: { id: number; rail: HTMLElement; clip: JoinClip; edge: JoinEdge; x: number; width: number; span: number } | null = null;
-  let seamView = $state.raw<FrameRange | null>(null);
-  type JoinSettings = { kind: 'fade' | 'gain'; clipId: string; priorId?: string; duration: number; curve: 'linear' | 'equalPower'; gain: number; measured?: number | null };
+  let zoomedSeam = $state('');
+  type JoinSettings = { kind: 'fade' | 'gain'; clipId: string; priorId?: string; duration: number; curve: 'linear' | 'equalPower'; tension?: number; gain: number; measured?: number | null };
   let joinSettings = $state.raw<JoinSettings | null>(null);
   let measuringClip = $state(false);
   let measureRequest = '';
@@ -241,6 +245,9 @@
   let stereoView = $state(false);
   const hasStereo = $derived(stereoOverview.length > 0);
   let tile = $state.raw<PeakTile | null>(null);
+  const joinDetailCache: PeakTile[] = [];
+  let rawJoin = $state.raw<{ timeline: JoinTimeline; source: Source } | null>(null);
+  let rawJoinTiles = $state.raw<ReadonlyMap<string, PeakTile>>(new Map());
   let saveMode = $state<SaveMode>('beside');
   let destination = $state('');
   let backupDirectory = $state('');
@@ -324,7 +331,7 @@
     };
   });
   const waveformRebuild = $derived.by(() => {
-    if (!removalPreview && (!pendingJoinOrder || joinDrag)) return null;
+    if (!removalPreview && (!pendingJoinOrder || joinDrag || pendingJoinOrder.keepDetail || pendingJoinOrder.crossfade)) return null;
     const progress = joinProgress;
     if (!progress?.scannedFrames || !progress.overview.length || progress.frames !== shownExtent) return {};
     const end = Math.min(progress.frames, progress.scannedFrames);
@@ -336,24 +343,36 @@
   });
   const shownTracks = $derived(removalPreview?.tracks ?? tracks);
   const orderPreview = $derived(joinDrag ?? pendingJoinOrder);
+  const preservingJoinDetail = $derived(!!pendingJoinOrder?.keepDetail && !!tile);
   const orderedJoinClips = $derived(orderPreview?.clips ?? joinProjection ?? removalPreview?.clips ?? joinClips);
   const orderedJoinTimeline = $derived(orderPreview || joinProjection || removalPreview && source?.clipWaveforms
     ? joinTimeline(orderedJoinClips, sampleRate, source?.channels) : null);
   const shownExtent = $derived(removalPreview?.total ?? orderedJoinTimeline?.frames ?? total);
-  const shownViewport = $derived(removalPreview ?? (shownExtent === total || trimGhost ? { start, end } : joinViewport(total, shownExtent, undefined)));
+  const overlapLimit = $derived.by(() => {
+    const index = joined?.clips.findIndex(clip => clip.id === joinSettings?.clipId) ?? -1;
+    return joined && index > 0 ? joinFadeLimit(joined.clips, index, 'crossfade', sampleRate) : 0;
+  });
+  const projectingCrossfade = $derived(!!pendingJoinOrder?.crossfade ||
+    !!joinProjection && !trimmedClipId && joinSettings?.kind !== 'gain');
+  const committingFade = $derived(!!(pendingJoinOrder?.keepDetail || pendingJoinOrder?.crossfade));
+  const retainingFadeControls = $derived(projectingCrossfade || committingFade);
+  const showCrossfadeClips = $derived(projectingCrossfade || crossfadeDetailPending && !orderedJoinTimeline ||
+    !!joined?.clips.some(clip => clip.fadeFrames));
+  const shownViewport = $derived(removalPreview ?? (projectingCrossfade || shownExtent === total || trimGhost ? { start, end } : joinViewport(total, shownExtent, undefined)));
   const orderedJoinTracks = $derived(orderedJoinTimeline ? joinTimelineTracks(orderedJoinTimeline, stem) : shownTracks);
   const cachedOrder = $derived(joined && (orderedJoinTimeline || source?.clipWaveforms)
-    ? joinWaveSlices(joined, orderedJoinTimeline ?? joined) : undefined);
+    ? joinWaveSlices(rawJoin?.timeline ?? joined, orderedJoinTimeline ?? joined, !!source?.clipWaveforms) : undefined);
   const trimWave = $derived.by(() => {
     if (!trimGhost || !joined) return undefined;
-    const slice = joinWaveSlices(joined, joined).find(part => part.id === trimmedClipId);
+    const slice = joinWaveSlices(joined, joined, !!source?.clipWaveforms).find(part => part.id === trimmedClipId);
     return slice && { ...slice, ...trimGhost, sourceStart: trimGhost.start };
   });
   const clipEnds = $derived(joined ? new Map((orderedJoinTimeline ?? joined).clips.map(clip => [clip.id, clip.timelineEndFrame])) : undefined);
   const cachedClips = $derived.by(() => {
-    if (!joined || !source?.clipWaveforms) return undefined;
-    return new Map(joined.clips.flatMap((clip, index) => {
-      const wave = source?.clipWaveforms?.[index];
+    const basis = rawJoin;
+    if (!basis?.source.clipWaveforms) return undefined;
+    return new Map(basis.timeline.clips.flatMap((clip, index) => {
+      const wave = basis.source.clipWaveforms?.[index];
       if (!wave) return [];
       const bounds = { start: clip.timelineStartFrame, end: clip.timelineEndFrame };
       return [[clip.id, {
@@ -370,13 +389,13 @@
   const pickedJoinIds = $derived(joinSelection
     ? joinSelection.filter(id => shownTracks.some(track => track.id === id))
     : shownSelected ? [shownSelected] : []);
+  const shownJoinSelection = $derived(committingFade ? pickedJoinIds : orderPreview?.ids ?? pickedJoinIds);
   const duration = $derived(timeLabel(shownExtent, sampleRate, 1));
-  const seamIndex = $derived(Math.max(1, tracks.findIndex(track => track.id === selected)));
   const selectionLength = $derived(joinEditRange ? joinEditRange.end - joinEditRange.start
     : (joined?.clips ?? []).reduce((sum, clip) => sum + (pickedJoinIds.includes(clip.id) ? clip.timelineEndFrame - clip.timelineStartFrame : 0), 0));
-  const readout = $derived(playing && !buffering ? timeLabel(Math.floor(playhead * 10 / sampleRate) * sampleRate / 10, sampleRate, 1) : timeLabel(removalPreview?.playhead ?? playhead, sampleRate));
+  const readout = $derived(playing && (!buffering || join) ? timeLabel(Math.floor(playhead * 10 / sampleRate) * sampleRate / 10, sampleRate, 1) : timeLabel(removalPreview?.playhead ?? playhead, sampleRate));
   const canEdit = $derived(!!source && !working && !loading && !joinBusy && phase === 'edit');
-  const canReorder = $derived(canEdit || (!!pendingJoinOrder && joinBusy && phase === 'edit'));
+  const canReorder = $derived(canEdit || (!!pendingJoinOrder && !committingFade && joinBusy && phase === 'edit'));
   const timelineLocked = $derived(!!(removalPreview || orderPreview || joinProjection));
   const treated = $derived(hasTreatment(treatment));
   const effects = $derived(activeEffectLabels(treatment));
@@ -389,6 +408,23 @@
   const reviewingOutput = $derived(previewing || checkingOutput);
   const note = (message: string) => { notice = message; };
   const fail = (message: string) => { error = message.replace(/^Error: /, ''); };
+  function operationMessage(reason: unknown, recovery: string) {
+    if (!join) return String(reason).replace(/^Error: /, '');
+    const detail = String(reason);
+    console.warn('Join Studio', reason);
+    if (/recording changed|changed or moved|no such file|file not found/i.test(detail)) {
+      return 'A recording is missing or has changed. Add it again and retry.';
+    } else if (/no space left|disk full|not enough space/i.test(detail)) {
+      return 'Free some disk space and try again.';
+    } else if (/permission denied|access is denied/i.test(detail)) {
+      return 'TAGnetic could not access a recording or folder. Check its permissions and try again.';
+    }
+    return recovery;
+  }
+
+  function failOperation(reason: unknown, recovery = 'This action could not be completed. Try again.') {
+    fail(operationMessage(reason, recovery));
+  }
   const newId = () => `segment-${++serial}`;
   const newJoinId = () => `clip-${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
   const initial = (): Track => ({ id: newId(), startFrame: 0, include: true, tags: {} });
@@ -459,11 +495,14 @@
       dismissJoinSettings();
       const updated = change.draft.joinClips;
       const ids = updated.filter((clip, index) => joinClips[index] !== clip).map(clip => clip.id);
-      const preview = { clips: updated, ids };
+      const crossfade = change.label === 'edit crossfade';
+      const keepDetail = change.label === 'edit clip fade';
+      const preview = { clips: updated, ids, crossfade, keepDetail };
       reduceClipMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
       pendingJoinOrder = preview;
-      void changeJoin(updated, { ...project, before, after: () => {
+      void changeJoin(updated, { ...project, before, crossfade, keepDetail, after: () => {
         after();
+        if (crossfade || keepDetail) return;
         const affected = joined?.clips.filter(clip => ids.includes(clip.id)) ?? [];
         if (affected.length) {
           clearTimeout(restoreCueTimer);
@@ -494,7 +533,7 @@
       void listener?.then(stop => {
         if (active) unlisten.push(stop);
         else stop();
-      }).catch(reason => { toolWindowError = String(reason); });
+      }).catch(reason => { toolWindowError = operationMessage(reason, 'Could not open the audio tool. Try again.'); });
     }
     document.addEventListener('tagrex:appearance', syncToolAppearance);
     document.addEventListener('tagrex:interfacefont', syncToolAppearance);
@@ -523,6 +562,7 @@
       if (review && phase !== 'export') discardReview(review);
       clearTimeout(pollTimer);
       clearTimeout(peaksTimer);
+      clearTimeout(crossfadePeaksTimer);
       clearTimeout(openingPoll);
       clearTimeout(treatmentTimer);
       clearTimeout(comparisonTimer);
@@ -641,7 +681,7 @@
         pendingCue = '';
         await loadCue(cuePath);
       }
-    } catch (reason) { if (active && openingRequest === requestId) fail(String(reason)); }
+    } catch (reason) { if (active && openingRequest === requestId) failOperation(reason); }
     finally {
       if (openingRequest === requestId) {
         openingRequest = '';
@@ -685,6 +725,7 @@
   async function runJoinTask(
     action: (requestId: string) => Promise<void>,
     removal?: JoinRemoval & { clips: readonly JoinClip[] },
+    quiet = false,
   ) {
     if (!active || joinBusy || phase !== 'edit') return;
     const requestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
@@ -692,7 +733,7 @@
     joinBusy = true;
     joinProgress = null;
     joinInputCount = 0;
-    error = '';
+    if (!quiet) error = '';
     const current = () => active && openingRequest === requestId;
     async function poll() {
       if (!current()) return;
@@ -706,7 +747,7 @@
       if (removal) beginJoinRemoval(removal);
       await recoverAudioSplitSession();
       if (current()) {
-        openingPoll = setTimeout(() => void poll(), 250);
+        if (!quiet) openingPoll = setTimeout(() => void poll(), 250);
         await action(requestId);
       }
     } catch (reason) {
@@ -715,7 +756,9 @@
           removalMotion = null;
           note('Timeline restored.');
         }
-        fail(String(reason));
+        failOperation(reason, source
+          ? 'Could not apply the edit. Your timeline is unchanged. Try again.'
+          : 'Could not open the recordings. Check the files and try again.');
       }
     } finally {
       if (openingRequest === requestId) {
@@ -746,13 +789,13 @@
 
   type JoinChange = {
     before?: () => void; after?: () => void; current?: () => boolean;
-    sampleRate?: number; channels?: number; restoreDraft?: boolean; removal?: JoinRemoval;
+    sampleRate?: number; channels?: number; restoreDraft?: boolean; removal?: JoinRemoval; keepDetail?: boolean; crossfade?: boolean;
   };
 
   function changeJoin(clips: readonly JoinClip[], change: JoinChange = {}) {
     stopJoinPreview();
     return runJoinTask(requestId => rebuildJoin(clips, requestId, change),
-      change.removal && { ...change.removal, clips });
+      change.removal && { ...change.removal, clips }, change.keepDetail || change.crossfade);
   }
 
   function beginJoinRemoval(removal: JoinRemoval & { clips: readonly JoinClip[] }) {
@@ -797,17 +840,22 @@
     try {
       if (!active || openingRequest !== requestId) return;
       const timeline = joinTimeline(clips, opened.sampleRate, opened.channels);
-      if (!timeline || opened.frames < 1 || opened.frames !== timeline.frames) throw new Error('The joined preview has an unexpected length.');
+      if (!timeline || opened.frames < 1 || opened.frames !== timeline.frames) throw new Error(`Join length mismatch: expected ${timeline.frames} frames, got ${opened.frames} from the audio engine`);
       if (!await settleToolEdits() || !active || openingRequest !== requestId) return;
       if (change.current && !change.current()) throw new Error('An edit arrived while the timeline was updating. Try Undo or Redo again.');
-      const position = before ? playhead === 0 ? 0 : remapJoinPlayhead(playhead, before, timeline) : undefined;
-      const view = pendingJoinOrder && old?.frames === opened.frames ? { start, end } : joinViewport(old?.frames ?? 0, opened.frames, position);
+      const keepView = change.keepDetail || change.crossfade;
+      const keepPlaying = keepView && (playing || buffering);
+      const position = keepView ? playhead : before ? playhead === 0 ? 0 : remapJoinPlayhead(playhead, before, timeline) : undefined;
+      const span = Math.min(opened.frames, end - start);
+      const first = Math.min(start, opened.frames - span);
+      const view = keepView ? { start: first, end: first + span } : pendingJoinOrder && old?.frames === opened.frames ? { start, end } : joinViewport(old?.frames ?? 0, opened.frames, position);
       const carried = before && !change.restoreDraft ? remapJoinRepairs(treatment, before, timeline) : undefined;
       joinWaveform?.resetJoinInteractions();
       change.before?.();
       notice = '';
       clearTimeout(pollTimer);
       clearTimeout(peaksTimer);
+      clearTimeout(crossfadePeaksTimer);
       clearTimeout(retuneTimer);
       retuneTimer = undefined;
       releaseSelectionRange = false;
@@ -816,10 +864,13 @@
       stopPlayheadTravel();
       transportVersion++;
       queuedSeek = null;
-      playing = buffering = scrubbing = false;
-      loopRegion = null;
-      loopEnabled = false;
-      joinEditRange = null;
+      scrubbing = false;
+      if (!keepPlaying) playing = buffering = false;
+      const fitRange = (range: FrameRange | null) => keepView && range && range.start < opened.frames
+        ? { start: range.start, end: Math.min(range.end, opened.frames) } : null;
+      loopRegion = fitRange(loopRegion);
+      loopEnabled = !!loopRegion && loopEnabled;
+      joinEditRange = fitRange(joinEditRange);
       clearReference(false);
       comparisonCache = undefined;
       comparisonAlternate = undefined;
@@ -849,8 +900,7 @@
       joinClips = clips;
       tracks = joinTimelineTracks(timeline, stem);
       if (!tracks.some(track => track.id === selected)) selected = tracks[0].id;
-      rangeIds = [];
-      rangeAnchor = '';
+      if (!keepView) { rangeIds = []; rangeAnchor = ''; }
       if (!destination) destination = directory(clips[0].source.path);
       if (opened.sampleRate < 32000 && bitrate > 160) bitrate = 128;
       overview = peakValues(opened.overview || []);
@@ -858,7 +908,17 @@
       overviewRms = peakValues(opened.overviewRms || []);
       stereoOverviewRms = peakValues(opened.stereoOverviewRms || []);
       if (!hasStereo) stereoView = false;
-      tile = null;
+      if (!change.keepDetail) {
+        tile = null;
+        joinEdgeFade = null;
+        if (!change.crossfade) {
+          rawJoinTiles = new Map();
+          rawJoin = { timeline, source: opened };
+        }
+      }
+      joinDetailCache.length = 0;
+      if (!change.keepDetail) crossfadeDetailPending = !!change.crossfade;
+      fadeAwaitingDetail = change.keepDetail ? joinEdgeFade : null;
       playhead = Math.min(opened.frames - 1, position ?? playhead);
       frameClock = { frame: playhead, observed: performance.now() };
       ({ start, end } = view);
@@ -867,6 +927,9 @@
         removedJoinRepairs += carried.needsReview;
       }
       change.after?.();
+      if (keepPlaying) {
+        void transport(loopEnabled && loopRegion ? 'audition' : 'play', playhead, loopEnabled ? loopRegion?.end : undefined, true);
+      }
       if (!overview.length || start !== 0 || end !== opened.frames) requestPeaks(0);
       invalidate();
       measureTreatment();
@@ -904,21 +967,31 @@
     try {
       const paths = await choosePaths({ filters: [{ name: 'Recordings', extensions: ['mp3', 'wav', 'aif', 'aiff', 'flac'] }] });
       if (active && paths.length) void addJoinPaths(paths);
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
   }
 
   function clipGroup(id: string) {
     return pickedJoinIds.includes(id) ? pickedJoinIds : [id];
   }
 
-  function projectJoinEdit(clips: readonly JoinClip[], ids: readonly string[], label: string, message: string) {
+  function projectJoinEdit(clips: readonly JoinClip[], ids: readonly string[], label: string, message: string, fadeEdit?: 'edge' | 'crossfade') {
     if (!canEdit || clips.length === joinClips.length && clips.every((clip, index) => clip === joinClips[index])) return;
-    const update = { clips, ids };
+    const keepDetail = fadeEdit === 'edge';
+    const update = { clips, ids, keepDetail, crossfade: fadeEdit === 'crossfade' };
+    const heldFade = keepDetail ? joinEdgeFade : null;
+    const old = source;
     pendingJoinOrder = update;
     void changeJoin(clips, {
       before: () => capture(label),
-      after: () => note(message),
-    }).finally(() => { if (pendingJoinOrder === update) pendingJoinOrder = null; });
+      after: () => {
+        if (fadeEdit) draftAnnouncement = message;
+        else note(message);
+      },
+      keepDetail, crossfade: update.crossfade,
+    }).finally(() => {
+      if (pendingJoinOrder === update) pendingJoinOrder = null;
+      if (heldFade && joinEdgeFade === heldFade && old === source) joinEdgeFade = null;
+    });
   }
 
   function navigateJoin(index: number, listen = false) {
@@ -926,22 +999,78 @@
     if (!canEdit || !seam || index < 1) return;
     dismissJoinSettings();
     selection(seam.id);
-    if (seamView || seam.startFrame < start || seam.startFrame >= end) animateViewport(seam.startFrame - (end - start) / 2, end - start);
-    if (listen) auditionBoundary(seam.startFrame);
+    if (seam.startFrame < start || seam.startFrame >= end) animateViewport(seam.startFrame - (end - start) / 2, end - start);
+    if (listen) {
+      const overlap = joined?.clips[index]?.fadeFrames ?? 0;
+      if (overlap) setLoop({ start: Math.max(0, seam.startFrame - 2 * sampleRate),
+        end: Math.min(total, seam.startFrame + overlap + 2 * sampleRate) }, true);
+      else auditionBoundary(seam.startFrame);
+    }
     else seek(seam.startFrame);
   }
 
-  function zoomJoinSeam() {
-    if (seamView) {
-      animateViewport(seamView.start, seamView.end - seamView.start);
-      seamView = null;
+  function zoomJoinSeam(id: string) {
+    if (zoomedSeam === id && (start !== 0 || end !== total || viewportGoal)) {
+      animateViewport(0, total);
+      zoomedSeam = '';
       return;
     }
-    const seam = tracks[seamIndex];
-    if (!seam) return;
-    seamView = { start, end };
-    const span = Math.min(total, sampleRate * 6);
-    animateViewport(seam.startFrame - span / 2, span);
+    const seam = joined?.clips.find(clip => clip.id === id);
+    if (!seam || !canEdit) return;
+    const span = Math.min(total, sampleRate * 6 + seam.fadeFrames);
+    if (span >= total) return;
+    zoomedSeam = id;
+    animateViewport(seam.timelineStartFrame + (seam.fadeFrames - span) / 2, span);
+  }
+
+  function editTimelineFade(id: string, kind: JoinFade, durationMs: number | null, commit: boolean, tension?: number) {
+    if (durationMs === null) {
+      if (kind === 'crossfade') joinProjection = null;
+      else joinEdgeFade = null;
+      return;
+    }
+    if (!canEdit) return;
+    if (joinSettings) dismissJoinSettings();
+    const index = joinClips.findIndex(clip => clip.id === id);
+    const clip = joinClips[index];
+    const prior = joinClips[index - 1];
+    if (!clip || kind === 'crossfade' && !prior) return;
+    const fade = clip.fadeIn?.fromId === prior?.id ? clip.fadeIn : undefined;
+    const old = kind === 'crossfade' ? fade?.durationMs : kind === 'in' ? clip.fadeStartMs : clip.fadeEndMs;
+    const tensionKey = kind === 'in' ? 'fadeStartTension' : 'fadeEndTension';
+    const oldTension = kind === 'crossfade' ? fade?.tension : clip[tensionKey];
+    const nextTension = tension ?? oldTension ?? 0;
+    const sameLayout = kind !== 'crossfade';
+    if (sameLayout) {
+      const placed = joined?.clips[index];
+      if (!placed) return;
+      const available = placed.timelineEndFrame - placed.timelineStartFrame - placed.fadeFrames - (joined?.clips[index + 1]?.fadeFrames ?? 0);
+      const frames = Math.min(Math.floor(durationMs * sampleRate / 1000), available);
+      const previous = kind === 'in' ? placed.fadeStartFrames : placed.fadeEndFrames;
+      if (joinEdgeFade?.id !== id || joinEdgeFade.kind !== kind || joinEdgeFade.frames !== frames || joinEdgeFade.previous !== previous || joinEdgeFade.tension !== nextTension) {
+        joinEdgeFade = { id, kind, frames, previous, tension: nextTension };
+      }
+      if (!commit) return;
+    }
+    const edited = kind === 'crossfade'
+      ? { ...clip, fadeIn: durationMs ? { fromId: prior.id, durationMs, curve: fade?.curve ?? 'equalPower', tension: nextTension || undefined } : undefined }
+      : { ...clip, [kind === 'in' ? 'fadeStartMs' : 'fadeEndMs']: durationMs || undefined, [tensionKey]: nextTension || undefined };
+    const clips = durationMs === (old ?? 0) && nextTension === (oldTension ?? 0) ? null : joinClips.map(candidate => candidate === clip ? edited : candidate);
+    if (!commit) {
+      joinProjection = clips;
+      if (clips) {
+        clearTimeout(crossfadePeaksTimer);
+        const opened = source;
+        const layout = orderedJoinTimeline;
+        if (opened && layout) crossfadePeaksTimer = setTimeout(() =>
+          void warmJoinDetail(opened, { start, end }, hasStereo, viewportVersion, layout), 55);
+      }
+      return;
+    }
+    joinProjection = null;
+    if (!clips && sameLayout) joinEdgeFade = null;
+    if (clips) projectJoinEdit(clips, [id], kind === 'crossfade' ? 'edit crossfade' : 'edit clip fade',
+      kind === 'crossfade' ? 'Crossfade updated.' : kind === 'in' ? 'Fade-in updated.' : 'Fade-out updated.', sameLayout ? 'edge' : 'crossfade');
   }
 
   function stopJoinPreview() {
@@ -970,8 +1099,7 @@
     if (!canEdit || !clip || kind === 'fade' && !prior) return;
     const fade = clip.fadeIn?.fromId === prior?.id ? clip.fadeIn : undefined;
     joinSettings = { kind, clipId: clip.id, priorId: prior?.id, duration: fade?.durationMs ?? 0,
-      curve: fade?.curve ?? 'equalPower', gain: clip.gainDb ?? 0 };
-    if (kind === 'fade') selection(clip.id);
+      curve: fade?.curve ?? 'equalPower', tension: fade?.tension, gain: clip.gainDb ?? 0 };
   }
 
   function settingsClips(settings: JoinSettings) {
@@ -979,8 +1107,8 @@
       if (clip.id !== settings.clipId) return clip;
       if (settings.kind === 'gain') return (clip.gainDb ?? 0) === settings.gain ? clip : { ...clip, gainDb: settings.gain };
       const fadeIn = settings.priorId && settings.duration
-        ? { fromId: settings.priorId, durationMs: settings.duration, curve: settings.curve } : undefined;
-      if (clip.fadeIn?.fromId === fadeIn?.fromId && clip.fadeIn?.durationMs === fadeIn?.durationMs && clip.fadeIn?.curve === fadeIn?.curve) return clip;
+        ? { fromId: settings.priorId, durationMs: settings.duration, curve: settings.curve, tension: settings.tension } : undefined;
+      if (clip.fadeIn?.fromId === fadeIn?.fromId && clip.fadeIn?.durationMs === fadeIn?.durationMs && clip.fadeIn?.curve === fadeIn?.curve && clip.fadeIn?.tension === fadeIn?.tension) return clip;
       return { ...clip, fadeIn };
     });
   }
@@ -988,7 +1116,7 @@
   function updateJoinSettings(patch: Partial<Pick<JoinSettings, 'duration' | 'curve' | 'gain'>>) {
     if (!joinSettings) return;
     stopJoinPreview();
-    joinSettings = { ...joinSettings, ...patch };
+    joinSettings = { ...joinSettings, ...patch, ...('curve' in patch ? { tension: undefined } : {}) };
     joinProjection = settingsClips(joinSettings);
   }
 
@@ -1005,7 +1133,7 @@
       updateJoinSettings({ gain: result.gainDb });
       if (joinSettings) joinSettings = { ...joinSettings, measured: result.lufs };
     } catch (reason) {
-      if (active && measureRequest === requestId) fail(String(reason));
+      if (active && measureRequest === requestId) failOperation(reason);
     } finally {
       if (measureRequest === requestId) { measureRequest = ''; measuringClip = false; }
     }
@@ -1030,9 +1158,11 @@
         const prior = candidates[index - 1];
         const fade = joinTimeline([prior, clip], sampleRate, source.channels).clips[1].fadeFrames / sampleRate;
         const seconds = Math.max(2 * fade + 0.05, fade + 2.05);
+        const first = Math.max(prior.startFrame, prior.endFrame - Math.ceil(seconds * prior.source.sampleRate));
+        const last = Math.min(clip.endFrame, clip.startFrame + Math.ceil(seconds * clip.source.sampleRate));
         clips = [
-          { ...prior, startFrame: Math.max(prior.startFrame, prior.endFrame - Math.ceil(seconds * prior.source.sampleRate)) },
-          { ...clip, endFrame: Math.min(clip.endFrame, clip.startFrame + Math.ceil(seconds * clip.source.sampleRate)) },
+          { ...prior, startFrame: first, fadeStartMs: first === prior.startFrame ? prior.fadeStartMs : undefined },
+          { ...clip, endFrame: last, fadeEndMs: last === clip.endFrame ? clip.fadeEndMs : undefined },
         ];
       } else {
         const placed = joined?.clips[index];
@@ -1040,7 +1170,9 @@
           ? Math.floor((playhead - placed.timelineStartFrame) * clip.source.sampleRate / sampleRate) : 0;
         const length = 5 * clip.source.sampleRate;
         const first = Math.max(clip.startFrame, Math.min(clip.startFrame + offset, clip.endFrame - length));
-        clips = [{ ...clip, startFrame: first, endFrame: Math.min(clip.endFrame, first + length) }];
+        const last = Math.min(clip.endFrame, first + length);
+        clips = [{ ...clip, startFrame: first, endFrame: last, fadeStartMs: first === clip.startFrame ? clip.fadeStartMs : undefined,
+          fadeEndMs: last === clip.endFrame ? clip.fadeEndMs : undefined }];
       }
       const layout = joinTimeline(clips, sampleRate, source.channels);
       const opened = await audioCommand<Source>('join_open', { requestId, clips: joinRequests(clips), sampleRate, channels: source.channels });
@@ -1060,7 +1192,7 @@
       joinPreview = 'playing';
       joinPreviewTimer = setTimeout(stopJoinPreview, (endFrame - frame) * 1000 / sampleRate + 400);
     } catch (reason) {
-      if (active && joinPreviewRequest === requestId) { stopJoinPreview(); fail(String(reason)); }
+      if (active && joinPreviewRequest === requestId) { stopJoinPreview(); failOperation(reason); }
     }
   }
 
@@ -1070,7 +1202,7 @@
     const clips = settingsClips(settings);
     dismissJoinSettings();
     projectJoinEdit(clips, [settings.clipId], settings.kind === 'fade' ? 'edit crossfade' : 'adjust clip gain',
-      settings.kind === 'fade' ? 'Crossfade updated.' : 'Clip gain updated.');
+      settings.kind === 'fade' ? 'Crossfade updated.' : 'Clip gain updated.', settings.kind === 'fade' ? 'crossfade' : undefined);
   }
 
   function removeJoinSelection(ids: readonly string[]) {
@@ -1337,20 +1469,76 @@
         note('Select the recording named in the CUE sheet.');
         await chooseRecording(false);
       } else await openRecording(path);
-    } catch (reason) { fail(String(reason)); }
+    } catch (reason) { failOperation(reason); }
   }
 
   let viewportVersion = 0;
+  async function warmJoinDetail(opened: Source, view: FrameRange, stereo: boolean, revision: number, layout = joined) {
+    if (!opened.joinClipDetail || !layout) return;
+    const span = view.end - view.start;
+    const margin = Math.round(span * 0.75);
+    const candidates = layout.clips.map((clip, index) => ({
+      clip, index,
+      first: Math.max(view.start - margin, clip.timelineStartFrame),
+      last: Math.min(view.end + margin, clip.timelineEndFrame),
+      visible: Math.min(view.end, clip.timelineEndFrame) - Math.max(view.start, clip.timelineStartFrame),
+    })).filter(({ first, last }) => (last - first) * 32 >= span)
+      .sort((a, b) => b.visible - a.visible).slice(0, 6);
+    for (const { clip, index, first, last } of candidates) {
+      if (!active || revision !== viewportVersion || source?.id !== opened.id) return;
+      const bins = Math.min(last - first, 4096, Math.max(64, Math.round(1024 * (last - first) / span)));
+      const basis = rawJoin?.timeline.clips.find(item => item.id === clip.id)?.timelineStartFrame ?? clip.timelineStartFrame;
+      const offset = basis - clip.timelineStartFrame;
+      const cached = rawJoinTiles.get(clip.id);
+      if (cached && cached.start <= first + offset && cached.end >= last + offset &&
+          cached.values.length * (last - first) >= bins * (stereo ? 4 : 2) * (cached.end - cached.start)) continue;
+      try {
+        const data = await audioCommand<ArrayBuffer | number[]>('peaks', {
+          id: opened.id, clipIndex: index, startFrame: first - clip.timelineStartFrame, endFrame: last - clip.timelineStartFrame,
+          bins, stereo, energy: true,
+        });
+        if (!active || revision !== viewportVersion || source?.id !== opened.id) return;
+        const samples = peakValues(data);
+        const count = bins * (stereo ? 2 : 1);
+        if (samples.length !== count * 3) continue;
+        const updated = new Map(rawJoinTiles);
+        updated.delete(clip.id);
+        updated.set(clip.id, { start: first + offset, end: last + offset, values: samples.subarray(0, count * 2), rms: samples.subarray(count * 2), stereo });
+        if (updated.size > 12) updated.delete(updated.keys().next().value!);
+        rawJoinTiles = updated;
+      } catch { return; }
+    }
+  }
+
   function requestPeaks(delay = 42) {
     clearTimeout(peaksTimer);
     const opened = source;
+    const heldFade = fadeAwaitingDetail;
+    const clearHeldFade = () => {
+      if (heldFade && heldFade === fadeAwaitingDetail) {
+        if (heldFade === joinEdgeFade) joinEdgeFade = null;
+        fadeAwaitingDetail = null;
+      }
+    };
     const revision = ++viewportVersion;
     if (!opened) return;
-    if (start === 0 && end === opened.frames && overview.length) return;
+    if (start === 0 && end === opened.frames && overview.length) { clearHeldFade(); return; }
     const size = end - start;
     const stereo = hasStereo;
-    if (tile && tile.start <= start && tile.end >= end &&
-      tile.values.length * size >= (stereo ? 1600 : 800) * (tile.end - tile.start)) return;
+    const coversView = (candidate: PeakTile) => candidate.start <= start && candidate.end >= end &&
+      candidate.values.length * size >= (stereo ? 1600 : 800) * (candidate.end - candidate.start);
+    if (!heldFade && tile && coversView(tile)) {
+      void warmJoinDetail(opened, { start: tile.start, end: tile.end }, stereo, revision);
+      return;
+    }
+    const cached = !heldFade && join ? joinDetailCache.findIndex(coversView) : -1;
+    if (cached >= 0) {
+      const [recent] = joinDetailCache.splice(cached, 1);
+      joinDetailCache.unshift(recent);
+      tile = recent;
+      void warmJoinDetail(opened, { start: recent.start, end: recent.end }, stereo, revision);
+      return;
+    }
     const extra = Math.round(size * 0.30);
     const first = Math.max(0, start - extra);
     const last = Math.min(opened.frames, end + extra);
@@ -1371,10 +1559,21 @@
         if (first === 0 && last === opened.frames && !overview.length) {
           overview = values;
           if (rms) overviewRms = rms;
-        } else tile = { start: first, end: last, values, rms, stereo };
+        } else {
+          tile = { start: first, end: last, values, rms, stereo };
+          if (join && values.length) {
+            joinDetailCache.unshift(tile);
+            if (joinDetailCache.length > 6) joinDetailCache.pop();
+            void warmJoinDetail(opened, { start: first, end: last }, stereo, revision);
+          }
+        }
       } catch (reason) {
-        if (active && revision === viewportVersion) fail(String(reason));
+        if (active && revision === viewportVersion) {
+          if (join) console.warn('Join Studio waveform detail', reason);
+          else failOperation(reason);
+        }
       }
+      if (revision === viewportVersion) clearHeldFade();
     }, delay);
   }
 
@@ -1386,6 +1585,7 @@
   function applyViewport(first: number, size: number, load: boolean) {
     const target = viewportBounds(first, size);
     if (target.first === start && target.first + target.range === end) return false;
+    crossfadeDetailPending = false;
     start = target.first;
     end = start + target.range;
     if (load) requestPeaks();
@@ -1444,6 +1644,7 @@
   }
 
   function wheelZoom(delta: number, fraction: number) {
+    if (waveformDragging) return;
     const first = viewportGoal?.first ?? start;
     const range = viewportGoal?.range ?? end - start;
     const size = Math.min(total, Math.max(Math.round(sampleRate / 8), range * Math.exp(delta * 0.0021)));
@@ -1531,7 +1732,7 @@
       }
     } catch (reason) {
       if (active && sequence === transportVersion) {
-        fail(String(reason));
+        failOperation(reason);
         playing = false;
         buffering = false;
       }
@@ -1552,7 +1753,7 @@
     if (!active || !playing) { animation = 0; return; }
     if (!buffering && !scrubbing) {
       playhead = clockFrame(now);
-      if (follow && !waveformDragging && !viewportAnimation && playhead >= end && end < total) viewport(playhead, end - start);
+      if (follow && !timelineLocked && !waveformDragging && !viewportAnimation && playhead >= end && end < total) viewport(playhead, end - start);
     }
     animation = requestAnimationFrame(paintPlayback);
   }
@@ -1606,7 +1807,7 @@
       }
     } catch (reason) {
       if (!current()) return;
-      fail(String(reason));
+      failOperation(reason);
       playing = false;
       buffering = false;
       publishRepairPlayback();
@@ -1614,11 +1815,13 @@
     if (current()) scheduleStatus(id, sequence, retunePending && visibleTools.has('repair') ? 45 : 170);
   }
 
-  async function transport(action: 'play' | 'pause' | 'audition', frame = playhead, endFrame?: number) {
-    if (!source || (timelineLocked && action !== 'pause')) return;
+  async function transport(action: 'play' | 'pause' | 'audition', frame = playhead, endFrame?: number, continuingJoin = false) {
+    if (!source || (timelineLocked && action !== 'pause' && !continuingJoin)) return;
     stopPlayheadTravel();
     const id = source.id;
+    const resumedLoop = continuingJoin && action === 'audition' ? loopRegion : null;
     frame = Math.max(0, Math.min(frame, total - 1));
+    if (resumedLoop && (frame < resumedLoop.start || frame >= resumedLoop.end)) frame = resumedLoop.start;
     const sequence = ++transportVersion;
     releaseSelectionRange = false;
     queuedSeek = null;
@@ -1643,6 +1846,7 @@
       const repairLoop = action === 'audition' && repairAudition?.range.end === endFrame ? repairAudition : undefined;
       await audioCommand('transport', { id, action, frame, endFrame, sequence,
         ...(repairLoop ? { loopStartFrame: repairLoop.range.start, smoothLoop: repairLoop.smooth, repeat: loopEnabled } : {}),
+        ...(resumedLoop ? { loopStartFrame: resumedLoop.start, repeat: true } : {}),
         ...(action === 'pause' ? {} : { ...request, monitorChannel: repairMonitorChannel() }) });
       if (active && source?.id === id && playing && sequence === transportVersion) {
         scheduleStatus(id, sequence, 20);
@@ -1651,7 +1855,7 @@
       }
     } catch (reason) {
       if (active && sequence === transportVersion) {
-        fail(String(reason));
+        failOperation(reason);
         playing = false;
         buffering = false;
         publishRepairPlayback();
@@ -1680,7 +1884,7 @@
       if (repairListen) syncRepairMonitor();
       void audioCommand('transport', { id, action: 'retune', sequence, revision, ...range, ...playbackTreatment() }).catch(reason => {
         if (active && source?.id === id && sequence === transportVersion && revision === retuneVersion) {
-          listeningError = String(reason).replace(/^Error: /, '');
+          listeningError = operationMessage(reason, 'Could not play the preview. Try again.');
           publishRepairPlayback();
         }
       });
@@ -2109,7 +2313,7 @@
         }
       }
     } catch (reason) {
-      toolWindowError = String(reason);
+      toolWindowError = operationMessage(reason, 'Could not open the audio tool. Try again.');
     }
   }
 
@@ -2146,7 +2350,7 @@
         }
       }
     } catch (reason) {
-      if (current()) eqLearning = { index, status: 'error', message: String(reason).replace(/^Error: /, '') };
+      if (current()) eqLearning = { index, status: 'error', message: operationMessage(reason, 'Could not analyse the audio. Try again.') };
     } finally {
       if (current()) publishToolState('eq');
     }
@@ -2406,13 +2610,13 @@
     }
     if (request.action === 'hide') {
       void audioCommand('tool_window', { kind: request.kind, action: 'hide' }).then(() =>
-        updateToolVisibility({ kind: request.kind, visible: false })).catch(reason => { toolWindowError = String(reason); });
+        updateToolVisibility({ kind: request.kind, visible: false })).catch(reason => { toolWindowError = operationMessage(reason, 'Could not open the audio tool. Try again.'); });
     }
     if (request.action === 'pin') {
       const action = toolPins[request.kind] ? 'unpin' : 'pin';
       void audioCommand<boolean>('tool_window', { kind: request.kind, action }).then(pinned => {
         if (typeof pinned === 'boolean') { toolPins[request.kind] = pinned; publishToolState(request.kind); }
-      }).catch(reason => { toolWindowError = String(reason); });
+      }).catch(reason => { toolWindowError = operationMessage(reason, 'Could not open the audio tool. Try again.'); });
     }
     if (request.action === 'level-match') setLevelMatch();
     if (request.action === 'repair-listen' && request.kind === 'repair' && request.command) {
@@ -2587,7 +2791,7 @@
       referenceCandidate = referenceTreatment(bands);
       setReference({ status: 'ready', generation, name, count: bands.length, detail, options, curve: referenceMatch?.curve });
     } catch (reason) {
-      if (current()) setReference({ status: 'error', name: reference?.name, message: String(reason).replace(/^Error: /, '') });
+      if (current()) setReference({ status: 'error', name: reference?.name, message: operationMessage(reason, 'Could not analyse the audio. Try again.') });
     }
   }
 
@@ -2721,7 +2925,7 @@
       copyTreatmentSettings(treatment);
       copiedTreatment = readCopiedTreatment();
       note('Treatment settings copied');
-    } catch (reason) { fail(String(reason)); }
+    } catch (reason) { failOperation(reason); }
   }
 
   async function applyRecipe(settings: AudioTreatment, name: string) {
@@ -2752,7 +2956,7 @@
       recipeName = '';
       recipeError = '';
       draftAnnouncement = 'Recipe saved';
-    } catch (reason) { recipeError = String(reason); }
+    } catch (reason) { recipeError = operationMessage(reason, 'Could not update the recipe. Try again.'); }
   }
 
   function removeRecipe(name: string) {
@@ -2762,7 +2966,7 @@
       recipes = updated;
       recipeError = '';
       draftAnnouncement = 'Recipe removed';
-    } catch (reason) { recipeError = String(reason); }
+    } catch (reason) { recipeError = operationMessage(reason, 'Could not update the recipe. Try again.'); }
   }
 
   function replaceTreatment(settings: AudioTreatment, comparisonChanged = false, liveDynamicsEdit = false) {
@@ -2811,7 +3015,7 @@
         if (!hearOriginal) retuneListening(true);
       } catch (reason) {
         if (!active || revision !== treatmentVersion || source?.id !== opened.id) return;
-        treatmentError = String(reason).replace(/^Error: /, '');
+        treatmentError = operationMessage(reason, 'Could not measure the audio. Try again.');
       } finally {
         if (measuringRevision === revision) measuringRevision = 0;
       }
@@ -3264,7 +3468,7 @@
       hasSaved = true;
       draftAnnouncement = 'Draft saved';
     }
-    catch (reason) { fail(String(reason)); }
+    catch (reason) { failOperation(reason); }
   }
 
   async function saveWithToolEdits() {
@@ -3327,7 +3531,7 @@
       }
       dirty = false;
       draftAnnouncement = 'Saved draft reopened';
-    } catch (reason) { fail(String(reason)); }
+    } catch (reason) { failOperation(reason); }
   }
 
   function studioKeys(event: KeyboardEvent) {
@@ -3363,7 +3567,7 @@
       error = '';
       const result = await audioCommand<Cue>('cue', { id: opened.id, path: selectedPath, encoding });
       if (active && source?.id === opened.id) cue = result;
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
     finally { if (active) cueLoading = false; }
   }
 
@@ -3434,7 +3638,7 @@
       if (!path || !active) return;
       const warnings = await audioCommand<string[]>('write_cue', { id: source.id, path, segments: outputTracks(), tags: sharedTags() });
       note(['CUE sheet saved to ' + path, ...warnings].join('. '));
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
   }
 
   function changeOutput(delayed = false) {
@@ -3457,14 +3661,14 @@
       if (backup) backupDirectory = picked;
       else destination = picked;
       changeOutput();
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
   }
 
   async function browseArtwork() {
     try {
       const picked = await choosePath({ filters: [{ name: 'Cover artwork', extensions: ['jpg', 'jpeg', 'png'] }] });
       if (picked && active) { capture(); artworkPath = picked; }
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
   }
 
   function replacementAllowed() {
@@ -3525,7 +3729,7 @@
         review = result;
         lastReview = result;
       } else discardReview(result);
-    } catch (reason) { if (active && generation === revision) fail(String(reason)); }
+    } catch (reason) { if (active && generation === revision) failOperation(reason); }
     finally {
       if (active) {
         previewing = false;
@@ -3569,7 +3773,7 @@
         }
         outputPoll = setTimeout(() => void poll(), 120);
       } catch (reason) {
-        if (current()) { stopOutputAudition(); fail(String(reason)); }
+        if (current()) { stopOutputAudition(); failOperation(reason); }
       }
     }
 
@@ -3580,7 +3784,7 @@
       await audioCommand('audition_output', { id, index, sequence });
       if (current()) void poll();
     } catch (reason) {
-      if (current()) { stopOutputAudition(); fail(String(reason)); }
+      if (current()) { stopOutputAudition(); failOperation(reason); }
     }
   }
 
@@ -3633,7 +3837,7 @@
         }
       }
     } catch (reason) {
-      if (active) { fail(String(reason)); phase = 'review'; review = null; }
+      if (active) { failOperation(reason); phase = 'review'; review = null; }
     } finally {
       settled = true;
       if (active) { progress = null; working = false; stopping = false; }
@@ -3644,13 +3848,13 @@
     if (!review || stopping) return;
     stopping = true;
     try { await audioCommand('cancel', { id: review.id }); }
-    catch (reason) { fail(String(reason)); stopping = false; }
+    catch (reason) { failOperation(reason); stopping = false; }
   }
 
   async function revealFinished() {
     if (!publishedId) return;
     try { await audioCommand('reveal', { id: publishedId }); }
-    catch (reason) { if (active) fail(String(reason)); }
+    catch (reason) { if (active) failOperation(reason); }
   }
 
   async function saveJoinCue() {
@@ -3660,7 +3864,7 @@
       const warnings = await audioCommand<string[]>('join_write_cue', { id: source.id, exportId: publishedId,
         segments: outputTracks(), tags: sharedTags() });
       if (active) { cueSaved = true; note(warnings.length ? warnings.join(' ') : 'Saved a CUE sheet beside the joined recording.'); }
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
     finally { if (active) working = false; }
   }
 
@@ -3673,7 +3877,7 @@
       }
       canRefreshLibrary = false;
       error = '';
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
     finally { refreshingLibrary = false; }
   }
 
@@ -3693,7 +3897,7 @@
         await refreshCompleted();
       }
       if (active) void focusOutput('audio-split-done-heading');
-    } catch (reason) { if (active) fail(String(reason)); }
+    } catch (reason) { if (active) failOperation(reason); }
     finally { if (active) working = false; }
   }
 
@@ -3742,6 +3946,7 @@
     onEscapeKeydown={(event) => {
       event.preventDefault();
       event.stopPropagation();
+      if (joinWaveform?.cancelJoinFade()) return;
       if (trimPointer) clearJoinTrim();
       else if (clipPointer) clearClipPointer();
       else if (joinSettings) dismissJoinSettings();
@@ -3753,7 +3958,7 @@
       else if (editor) finishEdit(editor, false, true);
       else requestClose();
     }}>
-    <div class="studio" data-controller-popup>
+    <div class="studio" data-controller-popup data-retain-fade-controls={retainingFadeControls}>
       <header class="header">
         <div class="identity">
           <h2 id="audio-split-title" tabindex="-1" {@attach focusHeader}>{title}</h2>
@@ -3835,11 +4040,11 @@
           {#if (split || join) && source}
             <div class="timeline-area">
               <div class="toolbar transport">
-                <Button variant="secondary" size="icon-sm" aria-label={playing ? 'Pause audio' : 'Play audio'} title={playing ? 'Pause (Space)' : 'Play (Space)'} aria-busy={buffering} disabled={timelineLocked} onclick={togglePlayback}>
+                <Button variant="secondary" size="icon-sm" aria-label={playing ? 'Pause audio' : 'Play audio'} title={playing ? 'Pause (Space)' : 'Play (Space)'} aria-busy={buffering} disabled={timelineLocked && !retainingFadeControls} aria-disabled={timelineLocked} onclick={() => { if (!timelineLocked) togglePlayback(); }}>
                   {#if playing}<Pause size={16}/>{:else}<Play size={16}/>{/if}
                 </Button>
                 <Button class="loop-toggle" variant="ghost" size="icon-sm" aria-label="Loop preview" aria-pressed={loopEnabled}
-                  aria-keyshortcuts="L" title={loopEnabled ? 'Disable loop (L)' : 'Enable loop (L)'} disabled={timelineLocked} onclick={() => toggleLoop()}>
+                  aria-keyshortcuts="L" title={loopEnabled ? 'Disable loop (L)' : 'Enable loop (L)'} disabled={timelineLocked && !retainingFadeControls} aria-disabled={timelineLocked} onclick={() => { if (!timelineLocked) toggleLoop(); }}>
                   <Repeat size={15}/>
                 </Button>
                 <span class="time">{readout}</span>
@@ -3862,7 +4067,7 @@
                   {/each}
                   <Menu bind:open={waveformMenuOpen} controller={studioMenus.waveform}
                     onOpenChange={open => { if (open) copiedTreatment = readCopiedTreatment(); }}>
-                    <MenuTrigger id="studio-waveform-options" data-slot="dropdown-menu-trigger" class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} aria-label="Waveform options" title="Waveform options" disabled={timelineLocked}><Ellipsis size={18}/></MenuTrigger>
+                    <MenuTrigger id="studio-waveform-options" data-slot="dropdown-menu-trigger" class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} aria-label="Waveform options" title="Waveform options" disabled={timelineLocked} data-fade-lock="true"><Ellipsis size={18}/></MenuTrigger>
                     <MenuContent class="app-select-menu studio-waveform-options" align="end" onkeydowncapture={event => popupKeys(event, 'waveform')}>
                       <MenuItem onSelect={() => jump(-1)}><ChevronLeft size={15}/> {join ? 'Previous join' : 'Previous cut'} <MenuShortcut>[</MenuShortcut></MenuItem>
                       <MenuItem onSelect={() => jump(1)}><ChevronRight size={15}/> {join ? 'Next join' : 'Next cut'} <MenuShortcut>]</MenuShortcut></MenuItem>
@@ -3895,20 +4100,21 @@
                     onkeydown={event => editKeys(event, edit)} onblur={() => finishEdit(edit, true)}/>
                 </label>
               {/if}
-              <AudioSplitWaveform bind:this={joinWaveform} start={shownViewport.start} end={shownViewport.end}
-                total={shownExtent} {sampleRate} tile={timelineLocked || (start === 0 && end === total) ? null : tile}
+              <AudioSplitWaveform projectingCrossfade={showCrossfadeClips} retainControls={retainingFadeControls} bind:this={joinWaveform} start={shownViewport.start} end={shownViewport.end}
+                total={shownExtent} {sampleRate} tile={timelineLocked && !preservingJoinDetail || (start === 0 && end === total) ? null : tile}
                 overview={removalPreview?.overview ?? overview} stereoOverview={removalPreview?.stereoOverview ?? stereoOverview}
                 overviewRms={removalPreview?.overviewRms ?? overviewRms} stereoOverviewRms={removalPreview?.stereoOverviewRms ?? stereoOverviewRms}
                 stereo={stereoView} playhead={removalPreview?.playhead ?? playhead} visualPlayhead={removalPreview?.playhead ?? visualPlayhead}
                 {playing} tracks={orderedJoinTracks} selected={shownSelected} readonly={timelineLocked} {removalMotion} rebuild={waveformRebuild} {cachedOrder} {cachedClips}
                 {clipEnds} {trimWave} {restoreCue} originalExtent={total}
-                projectClips={!!orderedJoinTimeline || !!cachedClips && !joined?.clips.some(clip => clip.fadeFrames)}
-                tabOrder={orderedJoinTimeline ? orderedJoinTracks : undefined} tabSelection={join ? orderPreview?.ids ?? pickedJoinIds : undefined}
+                edgeFade={joinEdgeFade} {rawJoinTiles}
+                projectClips={!preservingJoinDetail && (!!orderedJoinTimeline || !!cachedClips && !joined?.clips.some(clip => clip.fadeFrames))}
+                tabOrder={orderedJoinTimeline && !retainingFadeControls ? orderedJoinTracks : undefined} tabSelection={join ? shownJoinSelection : undefined}
                 grabbedTabs={joinDrag?.ids}
                 onTabPointer={join && canReorder && !removalPreview ? (event, id) => startClipPointer(event, id, 'x') : undefined}
                 onTabMove={join ? moveClipPointer : undefined} onTabEnd={join ? finishClipPointer : undefined}
                 onTrimPointer={join ? startJoinTrim : undefined} onTrimKey={join ? joinTrimKeys : undefined}
-                loopRegion={timelineLocked ? null : loopRegion} {loopEnabled} onloop={setLoop}
+                loopRegion={timelineLocked && !retainingFadeControls ? null : loopRegion} {loopEnabled} onloop={setLoop}
                 ontrack={(track, event) => {
                   if (timelineLocked || swallowJoinClick && event.detail !== 0) return;
                   if (join) joinRowClick(event, track);
@@ -3921,25 +4127,19 @@
                 onrestoremarker={id => updateTrack(id, { include: true })}
                 onmovetoplayhead={moveToPlayhead} canmove={id => canMoveToPlayhead(tracks.findIndex(track => track.id === id))}
                 join={join ? { range: removalPreview ? null : joinEditRange, disabled: !canEdit, onrange: range => { joinEditRange = range; },
-                  oncut: cutJoinedRange, ontrim: trimJoinSilence, onaudition: id => navigateJoin(tracks.findIndex(track => track.id === id), true) } : undefined}/>
-              {#if join && tracks.length > 1}
-                <div class="join-seam-toolbar">
-                  <Button variant="ghost" size="icon-sm" aria-label="Previous join" title="Previous join" onclick={() => navigateJoin(seamIndex - 1)} disabled={!canEdit || seamIndex <= 1}><ChevronLeft size={16}/></Button>
-                  <Button variant="ghost" size="icon-sm" aria-label="Next join" title="Next join" onclick={() => navigateJoin(seamIndex + 1)} disabled={!canEdit || seamIndex >= tracks.length - 1}><ChevronRight size={16}/></Button>
-                  <span class="seam-label">{waveformTrackTitle(tracks[seamIndex - 1])} <span aria-hidden="true">→</span> {waveformTrackTitle(tracks[seamIndex])}</span>
-                  <Button variant="ghost" size="sm" onclick={() => navigateJoin(seamIndex, true)} disabled={!canEdit}><Play size={14}/> Audition join</Button>
-                  <Button variant="ghost" size="sm" onclick={zoomJoinSeam} disabled={!canEdit}>{seamView ? 'Return to overview' : 'Zoom to join'}</Button>
-                  <Button variant="ghost" size="sm" onclick={() => configureJoin('fade', seamIndex)} disabled={!canEdit}>Crossfade</Button>
-                </div>
-              {/if}
+                  oncut: cutJoinedRange, ontrim: trimJoinSilence, onaudition: id => navigateJoin(tracks.findIndex(track => track.id === id), true),
+                  onzoom: zoomJoinSeam, zoomedSeam: start !== 0 || end !== total ? zoomedSeam : '',
+                  editingFade: !!joinProjection && !trimmedClipId && !joinSettings,
+                  fades: (orderedJoinTimeline ?? joined)?.clips ?? [], onfade: editTimelineFade,
+                  onfadesettings: id => configureJoin('fade', joinClips.findIndex(clip => clip.id === id)) } : undefined}/>
               {#if joinSettings}
                 <div class="join-settings" aria-label={joinSettings.kind === 'fade' ? 'Crossfade settings' : 'Clip gain settings'}>
                   {#if joinSettings.kind === 'fade'}
                     {@const effectiveFade = (orderedJoinTimeline ?? joined)?.clips.find(clip => clip.id === joinSettings?.clipId)?.fadeFrames ?? 0}
-                    <label>Overlap <input type="range" min="0" max="5000" step="1" value={joinSettings.duration}
+                    <label>Overlap <input type="range" min="0" max={overlapLimit} step="1" value={joinSettings.duration}
                       oninput={event => updateJoinSettings({ duration: event.currentTarget.valueAsNumber })}/>
-                      <input type="number" aria-label="Overlap in milliseconds" min="0" max="5000" step="1" value={joinSettings.duration}
-                        onchange={event => updateJoinSettings({ duration: Math.max(0, Math.min(5000, Math.round(event.currentTarget.valueAsNumber || 0))) })}/> ms
+                      <input type="number" aria-label="Overlap in milliseconds" min="0" max={overlapLimit} step="1" value={joinSettings.duration}
+                        onchange={event => updateJoinSettings({ duration: Math.max(0, Math.min(overlapLimit, Math.round(event.currentTarget.valueAsNumber || 0))) })}/> ms
                     </label>
                     {#if joinSettings.duration > Math.round(effectiveFade * 1000 / sampleRate)}
                       <small>Fits {Math.round(effectiveFade * 1000 / sampleRate)} ms</small>
@@ -3975,7 +4175,7 @@
                 <p class="waveform-hint" role="status">{toolWindowError}</p>
               {/if}
               {#if showHelp && join}
-                <p class="help">Shift-drag on the waveform to select audio, then right-click to cut it or remove silence from clip edges. Space plays or pauses, and L toggles the loop. Drag clips to reorder them, or use Ctrl/Command+Up or Down.</p>
+                <p class="help">Click a join to hear it, or hover it to zoom. Drag a clip edge to fade it, or drag the crossfade icon left to overlap two clips. Drag the up/down arrows to shape the curve. Hold Shift for finer adjustments. Shift-drag elsewhere to select audio for a cut. Space plays or pauses, and L toggles the loop.</p>
               {:else if showHelp}
                 <p class="help">Scroll to zoom, middle-drag to pan, and Shift-drag to mark a loop. Space plays or pauses. L toggles the loop, B compares Original and Treated, F fits the cut or loop, and 0 fits the recording. Shift+Space auditions the cut and M adds a cut. In the track list, Shift-click or Shift+Up/Down selects a range, F2 edits tags, and Delete removes a split.</p>
               {/if}
@@ -3994,7 +4194,7 @@
                     <Button variant="ghost" size="sm" aria-pressed={snapJoinEdges} onclick={() => snapJoinEdges = !snapJoinEdges}>Snap trims</Button>
                     <Button class="join-names" variant="ghost" size="sm" aria-label="Show filenames" aria-pressed={showJoinFilenames}
                       onclick={() => showJoinFilenames = !showJoinFilenames}>Filename</Button>
-                    <Button variant="secondary" size="sm" disabled={!canEdit} onclick={chooseJoin}><FilePlus2 size={15}/> Add recordings…</Button>
+                    <Button variant="secondary" size="sm" disabled={!canEdit} data-fade-lock="true" onclick={chooseJoin}><FilePlus2 size={15}/> Add recordings…</Button>
                   </div>
                 </div>
                 <p class="join-selection-summary">{joinEditRange ? 'Audio range' : pickedJoinIds.length === 1 ? '1 clip selected' : `${pickedJoinIds.length} clips selected`} <span>{timeLabel(selectionLength, sampleRate, 1)}</span>
@@ -4008,7 +4208,7 @@
                     {@const name = joinFileName(track)}
                     <div class="join-clip-row" animate:flip={{ duration: reduceClipMotion ? 0 : 160 }} data-lifted={joinDrag?.ids.includes(track.id) || undefined}>
                       <SdkButton type="button" id={`studio-row-${track.id}`} data-track-id={track.id} class="track"
-                        aria-pressed={(orderPreview?.ids ?? pickedJoinIds).includes(track.id)} data-current={shownSelected === track.id}
+                        aria-pressed={shownJoinSelection.includes(track.id)} data-current={shownSelected === track.id}
                         aria-disabled={!canReorder} aria-haspopup="menu" aria-keyshortcuts="Shift+F10 Shift+ArrowUp Shift+ArrowDown Control+ArrowUp Control+ArrowDown Meta+ArrowUp Meta+ArrowDown Delete"
                         onpointerdown={event => startClipPointer(event, track.id)}
                         onclick={event => joinRowClick(event, track)} onkeydown={event => joinTrackKeys(event, track.id)}>
@@ -4022,7 +4222,7 @@
                         <span class="track-time"><span class="sr-only">Length </span>{timeLabel(clipEnd - track.startFrame, sampleRate, 1)}</span>
                       </SdkButton>
                       <Button class="join-remove" variant="ghost" size="icon-sm" disabled={!canEdit || orderedJoinTracks.length < 2}
-                        aria-label={`Remove clip ${index + 1}`} onclick={() => removeJoinedClip(track.id)}><X size={14}/></Button>
+                        data-fade-lock={orderedJoinTracks.length >= 2} aria-label={`Remove clip ${index + 1}`} onclick={() => removeJoinedClip(track.id)}><X size={14}/></Button>
                     </div>
                   {/each}
                 </div>
@@ -4111,10 +4311,10 @@
               {/if}
               <section class="tag-panel" aria-label="Recording tags">
                 <div class="toolbar draft-actions" role="group" aria-label="Draft actions">
-                  <Button variant="ghost" size="icon-sm" onclick={() => history(false)} title={'Undo ' + (previous.at(-1)?.label ?? 'draft change')} aria-label="Undo draft change" disabled={!previous.length || !canEdit}><Undo2 size={16}/></Button>
-                  <Button variant="ghost" size="icon-sm" onclick={() => history(true)} title={'Redo ' + (next.at(-1)?.label ?? 'draft change')} aria-label="Redo draft change" disabled={!next.length || !canEdit}><Redo2 size={16}/></Button>
-                  <Button variant="ghost" size="sm" onclick={saveWithToolEdits} disabled={!canEdit || settlingTools} aria-keyshortcuts="Control+s Meta+s">Save draft</Button>
-                  <Button variant="ghost" size="sm" onclick={reopen} disabled={!hasSaved || !canEdit}>{hasSaved && !dirty && !previous.length ? 'Continue draft' : 'Reopen draft'}</Button>
+                  <Button variant="ghost" size="icon-sm" onclick={() => history(false)} title={'Undo ' + (previous.at(-1)?.label ?? 'draft change')} aria-label="Undo draft change" disabled={!previous.length || !canEdit} data-fade-lock={!!previous.length}><Undo2 size={16}/></Button>
+                  <Button variant="ghost" size="icon-sm" onclick={() => history(true)} title={'Redo ' + (next.at(-1)?.label ?? 'draft change')} aria-label="Redo draft change" disabled={!next.length || !canEdit} data-fade-lock={!!next.length}><Redo2 size={16}/></Button>
+                  <Button variant="ghost" size="sm" onclick={saveWithToolEdits} disabled={!canEdit || settlingTools} data-fade-lock="true" aria-keyshortcuts="Control+s Meta+s">Save draft</Button>
+                  <Button variant="ghost" size="sm" onclick={reopen} disabled={!hasSaved || !canEdit} data-fade-lock={hasSaved}>{hasSaved && !dirty && !previous.length ? 'Continue draft' : 'Reopen draft'}</Button>
                 </div>
                 <div class="recording-editor">
                   {#snippet recordingField(key: string, label: string)}
@@ -4129,18 +4329,18 @@
                           <Textarea id={inputId} class="field-input" data-slot="textarea" aria-label={accessibleLabel} {value}
                             spellcheck={false} placeholder={override && !value ? 'Cleared' : ''} maxlength={512}
                             onkeydown={event => recordingTagKeys(event, value)} onblur={event => changeRecordingTag(key, event.currentTarget.value)}
-                            disabled={!canEdit}/>
+                            disabled={!canEdit} data-fade-lock="true"/>
                         {:else}
                           <Input id={inputId} class="field-input" data-slot="input" aria-label={accessibleLabel} {value}
                             spellcheck={false} placeholder={override && !value ? 'Cleared' : ''}
                             inputmode={key === 'year' || key === 'disc' ? 'numeric' : key === 'bpm' ? 'decimal' : 'text'}
                             maxlength={512} onkeydown={event => recordingTagKeys(event, value)}
                             onblur={event => changeRecordingTag(key, event.currentTarget.value)}
-                            {@attach key === 'genre' ? connectGenre : undefined} disabled={!canEdit}/>
+                            {@attach key === 'genre' ? connectGenre : undefined} disabled={!canEdit} data-fade-lock="true"/>
                         {/if}
                         {#if override}
                           <SdkButton type="button" class="tag-reset" aria-label={`Reset recording ${label.toLowerCase()}`} title="Use source value"
-                            onclick={() => resetRecordingTag(key)} disabled={!canEdit}><RotateCcw size={13}/></SdkButton>
+                            onclick={() => resetRecordingTag(key)} disabled={!canEdit} data-fade-lock="true"><RotateCcw size={13}/></SdkButton>
                         {/if}
                       </div>
                     </div>
@@ -4158,7 +4358,7 @@
                     <div class="cover-compact-header">
                       <h3>Cover art</h3>
                       <Menu controller={studioMenus.cover}>
-                        <MenuTrigger class="cover-edit" aria-label="Edit cover art" title="Edit cover art" disabled={!canEdit}><Pencil size={14}/></MenuTrigger>
+                        <MenuTrigger class="cover-edit" aria-label="Edit cover art" title="Edit cover art" disabled={!canEdit} data-fade-lock="true"><Pencil size={14}/></MenuTrigger>
                         <MenuContent class="app-select-menu studio-cover-menu" align="end" onkeydowncapture={event => popupKeys(event, 'cover')}>
                           <MenuItem onSelect={() => { void browseArtwork(); }}>Replace cover…</MenuItem>
                           {#if artworkPath}
@@ -4169,11 +4369,11 @@
                     </div>
                     {#snippet coverTarget(image: string)}
                       {#if image}
-                        <SdkButton type="button" class="cover-main-image" aria-label="Replace front cover" title={artworkPath ? leaf(artworkPath) : 'Recording cover'} onclick={browseArtwork} disabled={!canEdit}>
+                        <SdkButton type="button" class="cover-main-image" aria-label="Replace front cover" title={artworkPath ? leaf(artworkPath) : 'Recording cover'} onclick={browseArtwork} disabled={!canEdit} data-fade-lock="true">
                           <img src={image} alt="Front cover" draggable="false"/>
                         </SdkButton>
                       {:else}
-                        <SdkButton type="button" class="cover-empty-target" aria-label="Choose front cover…" title={artworkPath ? leaf(artworkPath) : undefined} onclick={browseArtwork} disabled={!canEdit}>
+                        <SdkButton type="button" class="cover-empty-target" aria-label="Choose front cover…" title={artworkPath ? leaf(artworkPath) : undefined} onclick={browseArtwork} disabled={!canEdit} data-fade-lock="true">
                           <ImagePlus size={20} aria-hidden="true"/>
                           <span>{artworkPath ? leaf(artworkPath) : 'Choose cover…'}</span>
                         </SdkButton>
@@ -4214,10 +4414,10 @@
         {/if}
       </div>
       <footer class="footer">
-        <div class="notice" role="status">{pendingRemoval?.message ?? (pendingJoinOrder && !joinDrag ? 'Updating waveform…' : notice)}</div>
+        <div class="notice" role="status">{pendingRemoval?.message ?? (pendingJoinOrder && !joinDrag && !pendingJoinOrder.keepDetail && !pendingJoinOrder.crossfade ? 'Updating waveform…' : notice)}</div>
         <div class="toolbar">
           {#if pendingRemoval}<Button variant="ghost" size="sm" onclick={cancelJoinTask}>Cancel removal</Button>{/if}
-          {#if pendingJoinOrder && !joinDrag}<Button variant="ghost" size="sm" onclick={cancelJoinTask}>Cancel update</Button>{/if}
+          {#if pendingJoinOrder && !joinDrag && !committingFade}<Button variant="ghost" size="sm" onclick={cancelJoinTask}>Cancel update</Button>{/if}
           {#if phase === 'export'}
             <Button variant="secondary" size="sm" onclick={stopExport} disabled={stopping}><CircleStop size={16}/>{stopping ? 'Stopping…' : 'Stop export'}</Button>
           {:else if phase === 'finished'}
@@ -4238,7 +4438,7 @@
             {/if}
           {:else}
             {#if split && source}<Button variant="secondary" size="sm" onclick={writeCue} disabled={working}>Export CUE…</Button>{/if}
-            <Button size="sm" onclick={reviewAndSave} disabled={loading || settlingTools || !canEnterReview}>Review &amp; save</Button>
+            <Button size="sm" onclick={reviewAndSave} disabled={loading || settlingTools || !canEnterReview} data-fade-lock="true">Review &amp; save</Button>
           {/if}
         </div>
       </footer>
@@ -4288,6 +4488,7 @@
 </Dialog.Root>
 
 <style>
+  .studio[data-retain-fade-controls=true] :global([data-fade-lock=true]:disabled) { opacity:1; }
   .recipe-save, .recipe-list li { display:flex; align-items:center; gap:var(--sp-2); }
   .recipe-save :global(input) { min-width:0; flex:1; }
   .recipe-list { list-style:none; margin:0; padding:0; max-height:min(260px,35dvh); overflow:auto; }
@@ -4369,10 +4570,7 @@
   .join-drag-stack { position:absolute; z-index:2; inset-inline:var(--sp-2); inset-block-start:0; display:grid; gap:var(--sp-1); pointer-events:none; }
   .join-drag-card { display:flex; align-items:center; gap:var(--sp-2); padding-inline:var(--sp-2); color:var(--text); background:var(--row-sel); border-radius:var(--r-compact); box-shadow:0 4px 12px #0004; animation:clip-lift 140ms ease-out; }
   .join-drag-card span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .join-seam-toolbar,.join-settings { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-1) var(--sp-2); }
-  .join-seam-toolbar { padding-block-start:var(--sp-1); }
-  .seam-label { flex:1; min-width:5rem; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:var(--text-xs); color:var(--muted); }
-  .seam-label span { color:var(--accent); }
+  .join-settings { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-1) var(--sp-2); }
   .join-settings,.join-preflight { padding:var(--sp-2) var(--sp-3); border-radius:var(--r-compact); background:var(--panel); }
   .join-settings { margin-block-start:var(--sp-1); }
   .join-settings label { display:flex; align-items:center; gap:var(--sp-2); font-size:var(--text-xs); }

@@ -91,18 +91,19 @@ test.beforeEach(async ({ page }) => {
               const id = 'joined-' + (joinSources.size + 1);
               const sampleRate = args.sampleRate ?? 48000;
               const lengths = args.clips.map(clip => Math.max(1, Math.round((clip.endFrame - clip.startFrame) * sampleRate / 48000)));
+              let preceding = 0;
               const frames = args.clips.reduce((sum, clip, index) => {
-                const overlap = index && clip.fadeIn ? Math.min(
-                  Math.floor(clip.fadeIn.durationMs * sampleRate / 1000), Math.floor(lengths[index - 1] / 2), Math.floor(lengths[index] / 2),
+                preceding = index && clip.fadeIn ? Math.min(
+                  Math.floor(clip.fadeIn.durationMs * sampleRate / 1000), lengths[index - 1] - preceding, lengths[index],
                 ) : 0;
-                return sum + lengths[index] - overlap;
+                return sum + lengths[index] - preceding;
               }, 0);
               const clipWaveforms = args.clips.map(clip => ({
                 overview: peaks.map(value => value * (clip.path.endsWith('first.wav') ? 0.55 : 0.9)),
                 overviewRms: [],
               }));
               const source = { id, path: '/private/join/' + id + '.wav', frames, sampleRate,
-                channels: 2, sourceStamp: id, overview: peaks, clipWaveforms, tags: { album: 'Fixture session' } };
+                channels: 2, sourceStamp: id, overview: peaks, clipWaveforms, joinClipDetail: !!window.studioFixture.rawClipDetail, tags: { album: 'Fixture session' } };
               joinSources.set(id, source);
               return source;
             }
@@ -123,7 +124,14 @@ test.beforeEach(async ({ page }) => {
               return;
             case 'audio_split_reveal': return;
             case 'audio_split_peaks': {
-              if (!args.stereo) return Float32Array.from(peaks).buffer;
+              if (args.clipIndex !== undefined) {
+                const count = Math.min(args.bins, args.endFrame - args.startFrame);
+                return Float32Array.from({ length: count * 3 }, (_, index) => index < count * 2 ? (index % 2 ? 0.35 : -0.35) : 0.12).buffer;
+              }
+              if (!args.stereo) {
+                const count = args.id.startsWith('joined-') ? Math.min(args.bins, args.endFrame - args.startFrame) * 2 : peaks.length;
+                return Float32Array.from({ length: count }, (_, index) => peaks[index % peaks.length]).buffer;
+              }
               const tile = stereoWaveform(args.startFrame, args.endFrame, Math.min(args.bins, args.endFrame - args.startFrame));
               return Float32Array.from(args.energy ? [...tile.peaks, ...tile.rms] : tile.peaks).buffer;
             }
@@ -474,8 +482,8 @@ test('a failed or cancelled Join removal restores the visible timeline', async (
   await expect(names).toHaveText(['second']);
   await expect(studio.locator('.removed-region')).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => typeof window.studioFixture.rejectJoin)).toBe('function');
-  await page.evaluate(() => window.studioFixture.rejectJoin('Could not rebuild the timeline'));
-  await expect(studio.getByRole('alert')).toContainText('Could not rebuild the timeline');
+  await page.evaluate(() => window.studioFixture.rejectJoin('Join length mismatch: expected 48000 frames, got 47100 from the audio engine'));
+  await expect(studio.getByRole('alert')).toHaveText('Could not apply the edit. Your timeline is unchanged. Try again.');
   await expect(studio.getByText('Timeline restored.')).toBeVisible();
   await expect(names).toHaveText(['first', 'second']);
   await expect(studio.getByRole('button', { name: 'Undo draft change' })).toBeDisabled();
@@ -562,10 +570,11 @@ test('Join previews fades and gain without committing and trims edges reversibly
   })));
   const studio = page.getByRole('dialog', { name: 'Join recordings' });
   const tabs = studio.getByRole('group', { name: 'Timeline tracks' });
-  await studio.getByRole('button', { name: 'Crossfade', exact: true }).click();
+  await studio.getByRole('button', { name: /^Join at/ }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Crossfade settings…' }).click();
   const overlap = studio.getByRole('spinbutton', { name: 'Overlap in milliseconds' });
   await overlap.fill('1000');
-  await overlap.press('Tab');
+  await overlap.blur();
   await expect(studio.locator('#audio-split-summary')).toContainText('0:29.0');
   expect(await calls(page, 'join_open')).toHaveLength(1);
   await studio.getByRole('button', { name: 'Preview', exact: true }).click();
@@ -590,6 +599,297 @@ test('Join previews fades and gain without committing and trims edges reversibly
   await studio.getByRole('button', { name: 'Apply', exact: true }).click();
   await expect(studio.getByText('Clip gain updated.')).toBeVisible();
   expect((await calls(page, 'join_open')).at(-1).args.clips[0].gainDb).toBe(2);
+});
+
+test('Join shows seam controls on hover and edits fades from the waveform', async ({ page }) => {
+  await page.evaluate(() => {
+    window.studioFixture.rawClipDetail = true;
+    document.dispatchEvent(new CustomEvent('tagrex:audio-studio', {
+      detail: { mode: 'join', paths: ['/music/first.wav', '/music/second.wav', '/music/third.wav'] },
+    }));
+  });
+  const studio = page.getByRole('dialog', { name: 'Join recordings' });
+  const seam = studio.locator('.join-seam').first();
+  const zoom = seam.getByRole('button', { name: 'Zoom to join' });
+  const leftId = await studio.getByRole('slider', { name: 'Fade out clip 1', exact: true }).getAttribute('data-fade-clip');
+  const rightId = await studio.getByRole('slider', { name: 'Fade in clip 2', exact: true }).getAttribute('data-fade-clip');
+  const leftClip = studio.locator(`.cached-wave[data-clip-id="${leftId}"]`);
+  await expect(leftClip).toHaveCSS('transition-property', 'opacity');
+  const checkSeamAlignment = () => page.evaluate(async ({ leftId, rightId }) => {
+    const left = document.querySelector(`.cached-wave[data-clip-id="${leftId}"]`);
+    const right = document.querySelector(`.cached-wave[data-clip-id="${rightId}"]`);
+    const marker = document.querySelector(`[data-cut-id="${rightId}"] .marker-line`);
+    let gap = 0;
+    for (let frame = 0; frame < 8; frame++) {
+      await new Promise(requestAnimationFrame);
+      const edge = left.getBoundingClientRect().right;
+      const line = marker.getBoundingClientRect();
+      gap = Math.max(gap, Math.abs(edge - right.getBoundingClientRect().left), Math.abs(edge - (line.left + line.width / 2)));
+    }
+    return gap;
+  }, { leftId, rightId });
+  await expect(zoom).toHaveCSS('opacity', '0');
+  const marker = seam.getByRole('button', { name: /^Join at/ });
+  await marker.hover();
+  await expect(marker).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(marker.locator('.marker-line')).toHaveCSS('width', '1px');
+  await expect(seam).toHaveAttribute('data-tooltip-disabled', '');
+  await expect(studio.locator('.marker-time:visible')).toHaveCount(0);
+  await expect(zoom).toHaveCSS('opacity', '1');
+  await zoom.hover();
+  await expect(zoom).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await zoom.click();
+  expect(await checkSeamAlignment()).toBeLessThanOrEqual(1);
+  const out = seam.getByRole('button', { name: 'Zoom out to overview' });
+  await expect(out).toBeAttached();
+  await expect(studio.getByRole('slider', { name: 'Waveform overview' })).toHaveAttribute('aria-valuemax', '1152000');
+  const cached = studio.locator('.cached-waves');
+  await expect(cached).toHaveAttribute('data-visible', 'false');
+  await expect.poll(async () => (await calls(page, 'peaks')).some(call => call.args.clipIndex === 0)).toBe(true);
+  const edge = await studio.getByRole('slider', { name: 'Fade out clip 1', exact: true }).boundingBox();
+  const wave = studio.locator('.detail > canvas');
+  const readWave = () => wave.evaluate((canvas, edgeX) => {
+    const bounds = canvas.getBoundingClientRect();
+    const scale = canvas.width / bounds.width;
+    const edge = Math.round((edgeX - bounds.left) * scale);
+    const context = canvas.getContext('2d');
+    const energy = (x, width) => context.getImageData(x, 0, width, canvas.height).data
+      .reduce((sum, value, index) => index % 4 === 3 ? sum + value : sum, 0);
+    return {
+      near: energy(edge - Math.round(16 * scale), Math.max(1, Math.round(10 * scale))),
+      outside: energy(Math.floor(canvas.width / 4), 8),
+    };
+  }, edge.x + edge.width);
+  const original = await readWave();
+  await page.mouse.move(edge.x + edge.width / 2, edge.y + edge.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(edge.x - 45, edge.y + edge.height / 2);
+  await expect(studio.locator('.fade-curve[data-kind=out]')).toBeVisible();
+  await expect(cached).toHaveAttribute('data-visible', 'false');
+  await expect(wave).toHaveAttribute('data-tapering', 'true');
+  await expect.poll(async () => (await readWave()).near).toBeLessThan(original.near);
+  const faded = await readWave();
+  expect(faded.outside).toEqual(original.outside);
+  await page.mouse.move(edge.x - 75, edge.y + edge.height / 2);
+  await expect.poll(async () => (await readWave()).near).toBeLessThan(faded.near);
+  expect(await calls(page, 'join_open')).toHaveLength(1);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await expect(studio.locator('.fade-curve[data-kind=out]')).toHaveCount(0);
+  await expect(wave).toHaveAttribute('data-tapering', 'false');
+  await expect.poll(readWave).toEqual(original);
+  await page.evaluate(() => { window.studioFixture.slowJoin = true; });
+  await page.mouse.move(edge.x + edge.width / 2, edge.y + edge.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(edge.x - 75, edge.y + edge.height / 2);
+  await expect.poll(async () => (await readWave()).near).toBeLessThan(faded.near);
+  await page.mouse.up();
+  await expect.poll(async () => (await calls(page, 'join_open')).length).toBe(2);
+  await expect(studio.getByRole('progressbar', { name: 'Updating waveform' })).toHaveCount(0);
+  expect((await readWave()).near).toBeLessThan(faded.near);
+  await page.evaluate(() => {
+    window.studioFixture.slowJoin = false;
+    window.studioFixture.finishJoin();
+  });
+  await expect(studio.getByText('Fade-out updated.')).toBeVisible();
+  await expect.poll(async () => (await readWave()).near).toBeLessThan(faded.near);
+  const fadeHandle = await studio.getByRole('slider', { name: 'Fade out clip 1', exact: true }).boundingBox();
+  await page.mouse.move(fadeHandle.x + fadeHandle.width / 2, fadeHandle.y + fadeHandle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(edge.x + edge.width, edge.y + edge.height / 2);
+  await expect(studio.locator('.fade-curve[data-kind=out]')).toHaveCount(0);
+  const reset = await readWave();
+  expect(reset.near).toBeGreaterThan(faded.near);
+  expect(reset.near).toBeLessThanOrEqual(original.near);
+  await page.mouse.up();
+  await expect.poll(async () => (await calls(page, 'join_open')).length).toBe(3);
+  await expect(wave).toHaveAttribute('data-tapering', 'false');
+  await expect.poll(readWave).toEqual(original);
+  const existingOpens = (await calls(page, 'join_open')).length;
+  await seam.getByRole('button', { name: /^Join at/ }).hover();
+  await out.click();
+  expect(await checkSeamAlignment()).toBeLessThanOrEqual(1);
+  await expect(studio.getByRole('slider', { name: 'Waveform overview' })).toHaveAttribute('aria-valuemax', '0');
+  await expect(studio.getByRole('button', { name: 'Audition join' })).toHaveCount(0);
+  await seam.getByRole('button', { name: /^Join at/ }).click();
+  await expect.poll(async () => (await calls(page, 'transport')).some(call => call.args.action === 'play' && call.args.frame === 432000)).toBe(true);
+
+  const crossfade = studio.getByRole('slider', { name: 'Crossfade into clip 2', exact: true });
+  const box = await crossfade.boundingBox();
+  const width = (await studio.getByRole('group', { name: 'Waveform detail' }).boundingBox()).width;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  const drag = async () => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x - width / 30, y);
+    await expect(studio.locator('.fade-curve[data-kind=crossfade]')).toBeVisible();
+    expect(await calls(page, 'join_open')).toHaveLength(existingOpens);
+  };
+  await drag();
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await expect(studio.locator('.fade-curve[data-kind=crossfade]')).toHaveCount(0);
+  await drag();
+  const previewMs = Number(await crossfade.getAttribute('aria-valuenow'));
+  expect(previewMs).toBeGreaterThanOrEqual(950);
+  expect(previewMs).toBeLessThanOrEqual(1050);
+  await page.mouse.up();
+  await expect(studio.getByText('Crossfade updated.')).toBeVisible();
+  expect((await calls(page, 'join_open')).at(-1).args.clips[1].fadeIn).toEqual({ durationMs: previewMs, curve: 'equalPower' });
+
+  await studio.getByRole('slider', { name: 'Fade in clip 1', exact: true }).press('ArrowRight');
+  await expect(studio.getByText('Fade-in updated.')).toBeVisible();
+  expect((await calls(page, 'join_open')).at(-1).args.clips[0].fadeStartMs).toBe(100);
+  await studio.getByRole('slider', { name: 'Fade out clip 3' }).press('ArrowRight');
+  await expect(studio.getByText('Fade-out updated.')).toBeVisible();
+  expect((await calls(page, 'join_open')).at(-1).args.clips[2].fadeEndMs).toBe(100);
+});
+
+test('A zoomed crossfade uses detailed peaks and keeps the edit in view', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.evaluate(() => {
+    window.studioFixture.rawClipDetail = true;
+    document.dispatchEvent(new CustomEvent('tagrex:audio-studio', {
+      detail: { mode: 'join', paths: ['/music/first.wav', '/music/second.wav', '/music/third.wav'] },
+    }));
+  });
+  const studio = page.getByRole('dialog', { name: 'Join recordings' });
+  const duration = studio.getByRole('slider', { name: 'Crossfade into clip 3', exact: true });
+  const seam = duration.locator('..');
+  await seam.getByRole('button', { name: /^Join at/ }).hover();
+  const zoom = seam.getByRole('button', { name: 'Zoom to join' });
+  expect((await duration.boundingBox()).x).toBeLessThan((await zoom.boundingBox()).x);
+  await zoom.click();
+  const ruler = studio.locator('.audio-split-wave .ruler');
+  const ticks = await ruler.textContent();
+  const fine = studio.locator('.cached-wave canvas[data-peak-detail="fine"]');
+  const coarse = studio.locator('.cached-wave canvas[data-peak-detail="overview"]:visible');
+  await expect(fine).toHaveCount(2);
+  const chrome = await studio.evaluate(dialog => {
+    const selectors = ['.transport', '.track-panel', '.tag-panel', '.footer', '.draft-actions [aria-keyshortcuts]',
+      '.join-panel .column-top button:last-child', '.tag-panel input', '.studio-cover button', '#studio-waveform-options',
+      '.footer .toolbar button:last-child'];
+    const snapshot = () => ({
+      controls: selectors.map(selector => {
+        const element = dialog.querySelector(selector);
+        const bounds = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return [bounds.y, bounds.height, style.opacity, style.color, style.backgroundColor];
+      }),
+      selectedClips: [...dialog.querySelectorAll('.track[aria-pressed=true], .track-header[aria-pressed=true]')]
+        .map(element => element.getAttribute('id') || element.getAttribute('aria-label')),
+      footerButtons: dialog.querySelectorAll('.footer button').length,
+    });
+    window.studioFixture.joinChrome = snapshot;
+    return snapshot();
+  });
+  const button = await duration.boundingBox();
+  await page.mouse.move(button.x + button.width / 2, button.y + button.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(button.x - 90, button.y + button.height / 2);
+  await expect(studio.locator('.fade-curve[data-kind=crossfade]')).toBeVisible();
+  await expect(fine).toHaveCount(2);
+  await expect(coarse).toHaveCount(0);
+  await expect(ruler).toHaveText(ticks);
+  await page.evaluate(() => { window.studioFixture.slowJoin = true; });
+  const beforeRelease = await page.evaluate(() => {
+    const fixture = window.studioFixture;
+    const readFade = () => [...document.querySelectorAll('.fade-curve[data-kind=crossfade] path')].map(path => path.getAttribute('d'));
+    fixture.fadeFrames = [];
+    fixture.captureFadeFrames = true;
+    const captureFrame = () => {
+      if (!fixture.captureFadeFrames) return;
+      fixture.fadeFrames.push({ chrome: fixture.joinChrome(), envelope: readFade() });
+      requestAnimationFrame(captureFrame);
+    };
+    requestAnimationFrame(captureFrame);
+    return readFade();
+  });
+  await page.mouse.up();
+  await expect.poll(async () => (await calls(page, 'join_open')).length).toBe(2);
+  expect(await page.evaluate(() => window.studioFixture.joinChrome())).toEqual(chrome);
+  await expect(studio.getByRole('button', { name: 'Cancel update' })).toHaveCount(0);
+  await page.evaluate(() => {
+    window.studioFixture.slowJoin = false;
+    window.studioFixture.finishJoin();
+  });
+  await expect(studio.getByText('Crossfade updated.')).toBeVisible();
+  expect(await page.evaluate(() => window.studioFixture.joinChrome())).toEqual(chrome);
+  const frames = await page.evaluate(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    window.studioFixture.captureFadeFrames = false;
+    return window.studioFixture.fadeFrames;
+  });
+  expect(frames.length).toBeGreaterThan(1);
+  expect(frames.every(frame => JSON.stringify(frame.chrome) === JSON.stringify(chrome)
+    && JSON.stringify(frame.envelope) === JSON.stringify(beforeRelease))).toBe(true);
+  await expect(ruler).toHaveText(ticks);
+  await expect(coarse).toHaveCount(0);
+  const tension = studio.getByRole('slider', { name: 'Crossfade into clip 3 tension' });
+  const point = await tension.boundingBox();
+  await page.mouse.move(point.x + 12, point.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(point.x + 12, point.y - 30);
+  await expect(tension).toHaveAttribute('aria-valuenow', /^[1-9]/);
+  await page.mouse.up();
+  await expect.poll(async () => (await calls(page, 'join_open')).at(-1).args.clips[2].fadeIn.tension).toBeGreaterThan(0);
+  await expect(ruler).toHaveText(ticks);
+  await duration.press('End');
+  await expect.poll(async () => (await calls(page, 'join_open')).at(-1).args.clips[2].fadeIn.durationMs).toBe(10_000);
+});
+
+test('Dragging an edge fade repaints only its cached clip', async ({ page }) => {
+  await page.evaluate(() => {
+    const paths = Array.from({ length: 24 }, (_, index) => `/music/clip-${index + 1}.wav`);
+    document.dispatchEvent(new CustomEvent('tagrex:audio-studio', { detail: { mode: 'join', paths } }));
+  });
+  const studio = page.getByRole('dialog', { name: 'Join recordings' });
+  const handle = studio.getByRole('slider', { name: 'Fade in clip 1', exact: true });
+  await expect(handle).toBeAttached();
+  const box = await handle.boundingBox();
+  const width = (await studio.getByRole('group', { name: 'Waveform detail' }).boundingBox()).width;
+  await page.evaluate(() => {
+    const clears = [];
+    const clear = CanvasRenderingContext2D.prototype.clearRect;
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      clears.push(this.canvas.closest('[data-clip-id]')?.dataset.clipId ?? 'timeline');
+      return clear.apply(this, args);
+    };
+    window.studioFixture.waveClears = clears;
+  });
+  await page.mouse.move(box.x + 4, box.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 4 + width / 120, box.y + 8);
+  await expect(studio.locator('.fade-curve[data-kind=in]')).toBeVisible();
+  const firstClip = await handle.getAttribute('data-fade-clip');
+  const repainted = await page.evaluate(() => [...new Set(window.studioFixture.waveClears)]);
+  expect(repainted).toEqual([firstClip]);
+  expect(await calls(page, 'join_open')).toHaveLength(1);
+  await page.mouse.up();
+  await expect(studio.getByText('Fade-in updated.')).toBeVisible();
+});
+
+test('Join reuses detailed cached peaks when returning to a seam', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.evaluate(() => document.dispatchEvent(new CustomEvent('tagrex:audio-studio', {
+    detail: { mode: 'join', paths: ['/music/first.wav', '/music/second.wav', '/music/third.wav'] },
+  })));
+  const studio = page.getByRole('dialog', { name: 'Join recordings' });
+  const seams = studio.locator('.join-seam');
+  const zoom = async (seam, state) => {
+    await seam.getByRole('button', { name: /^Join at/ }).hover();
+    await seam.getByRole('button', { name: state, exact: true }).click();
+  };
+  await zoom(seams.first(), 'Zoom to join');
+  await expect(studio.locator('.cached-waves')).toHaveAttribute('data-visible', 'false');
+  await zoom(seams.first(), 'Zoom out to overview');
+  await zoom(seams.nth(1), 'Zoom to join');
+  await expect.poll(async () => (await calls(page, 'peaks')).length).toBe(2);
+  await zoom(seams.first(), 'Zoom out to overview');
+  await zoom(seams.first(), 'Zoom to join');
+  await expect(studio.locator('.cached-waves')).toHaveAttribute('data-visible', 'false');
+  expect(await calls(page, 'peaks')).toHaveLength(2);
 });
 
 test('reopening a low-rate Join draft picks a compatible MP3 bitrate', async ({ page }) => {

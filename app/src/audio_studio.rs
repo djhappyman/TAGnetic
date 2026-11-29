@@ -309,6 +309,8 @@ static JOIN_MEASURE: blocking::Queue = blocking::Queue::new();
 static JOIN_CACHE_CHECKED: std::sync::Once = std::sync::Once::new();
 static PEAKS: blocking::Queue = blocking::Queue::new();
 static LATEST_PEAKS: blocking::Latest = blocking::Latest::new();
+static JOIN_CLIP_PEAKS: blocking::Queue = blocking::Queue::new();
+static LATEST_JOIN_CLIP_PEAKS: blocking::Latest = blocking::Latest::new();
 static TREATMENT: blocking::Queue = blocking::Queue::new();
 static LATEST_TREATMENT: blocking::Latest = blocking::Latest::new();
 static PROBE: blocking::Queue = blocking::Queue::new();
@@ -524,6 +526,7 @@ pub(super) fn audio_split_cancel_open(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Keep the existing flat Tauri waveform arguments.
 pub(super) async fn audio_split_peaks(
     studio: State<'_, StudioState>,
     id: String,
@@ -532,23 +535,31 @@ pub(super) async fn audio_split_peaks(
     bins: usize,
     stereo: Option<bool>,
     energy: Option<bool>,
+    clip_index: Option<usize>,
 ) -> Result<tauri::ipc::Response, ErrorDto> {
     let studio = studio.inner().clone();
-    PEAKS
-        .run_latest(&LATEST_PEAKS, move |cancel| {
-            let peaks = studio
-                .peaks(
-                    &id,
-                    tagrex_commands::audio_studio::FrameRange {
-                        start: start_frame,
-                        end: end_frame,
-                    },
-                    bins,
-                    stereo.unwrap_or_default(),
-                    energy.unwrap_or_default(),
-                    || cancel.cancelled(),
-                )
-                .map_err(shell_error)?;
+    let (queue, lane) = if clip_index.is_some() {
+        (&JOIN_CLIP_PEAKS, &LATEST_JOIN_CLIP_PEAKS)
+    } else {
+        (&PEAKS, &LATEST_PEAKS)
+    };
+    queue
+        .run_latest(lane, move |cancel| {
+            let range = tagrex_commands::audio_studio::FrameRange {
+                start: start_frame,
+                end: end_frame,
+            };
+            let stereo = stereo.unwrap_or_default();
+            let energy = energy.unwrap_or_default();
+            let peaks = match clip_index {
+                Some(index) => {
+                    studio.join_clip_peaks(&id, index, range, bins, (stereo, energy), || {
+                        cancel.cancelled()
+                    })
+                }
+                None => studio.peaks(&id, range, bins, stereo, energy, || cancel.cancelled()),
+            }
+            .map_err(shell_error)?;
             let bytes: Vec<u8> = peaks.into_iter().flat_map(f32::to_le_bytes).collect();
             Ok(tauri::ipc::Response::new(bytes))
         })

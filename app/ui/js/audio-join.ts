@@ -18,14 +18,34 @@ export type JoinClip = {
   startFrame: number;
   endFrame: number;
   gainDb?: number;
-  fadeIn?: { fromId: string; durationMs: number; curve: 'linear' | 'equalPower' };
+  fadeIn?: { fromId: string; durationMs: number; curve: 'linear' | 'equalPower'; tension?: number };
+  fadeStartMs?: number;
+  fadeEndMs?: number;
+  fadeStartTension?: number;
+  fadeEndTension?: number;
 };
 
 export type JoinTimelineClip = JoinClip & {
   timelineStartFrame: number;
   timelineEndFrame: number;
   fadeFrames: number;
+  fadeStartFrames: number;
+  fadeEndFrames: number;
 };
+
+export type JoinFade = 'in' | 'out' | 'crossfade';
+export type JoinEdgeFadePreview = { id: string; kind: Exclude<JoinFade, 'crossfade'>; frames: number; previous: number; tension?: number };
+
+export function joinFadeLimit(clips: readonly JoinTimelineClip[], index: number, kind: JoinFade, rate: number) {
+  const clip = clips[index];
+  const prior = clips[index - 1];
+  const outgoing = clips[index + 1]?.fadeFrames ?? 0;
+  const length = clip.timelineEndFrame - clip.timelineStartFrame;
+  const frames = kind === 'crossfade'
+    ? prior ? Math.min(length - outgoing, prior.timelineEndFrame - prior.timelineStartFrame - prior.fadeFrames) : 0
+    : length - clip.fadeFrames - outgoing;
+  return Math.min(0xffffffff, Math.ceil(frames * 1000 / rate));
+}
 
 export type JoinTimeline = {
   sampleRate: number;
@@ -48,24 +68,37 @@ export function joinTimeline(clips: readonly JoinClip[], sampleRate = clips[0]?.
   let frames = 0;
   let channels = minimumChannels;
   const lengths = clips.map(clip => Math.max(1, nearestFrame(clip.endFrame - clip.startFrame, sampleRate, clip.source.sampleRate)));
+  const overlaps: number[] = [];
+  const fadeFrames = (ms = 0) => Math.floor(ms * sampleRate / 1000);
   const placed = clips.map((clip, index) => {
     const fade = clip.fadeIn;
-    const fadeFrames = index && fade && fade.fromId === clips[index - 1].id
-      ? Math.min(Math.floor(fade.durationMs * sampleRate / 1000), Math.floor(lengths[index - 1] / 2), Math.floor(lengths[index] / 2))
+    const overlap = index && fade?.fromId === clips[index - 1].id
+      ? Math.min(fadeFrames(fade.durationMs), lengths[index - 1] - overlaps[index - 1], lengths[index])
       : 0;
-    const timelineStartFrame = frames - fadeFrames;
+    overlaps.push(overlap);
+    const timelineStartFrame = frames - overlap;
     frames = timelineStartFrame + lengths[index];
     channels = Math.max(channels, clip.source.channels);
-    return { ...clip, timelineStartFrame, timelineEndFrame: frames, fadeFrames };
+    return { ...clip, timelineStartFrame, timelineEndFrame: frames, fadeFrames: overlap, fadeStartFrames: 0, fadeEndFrames: 0 };
   });
+  for (const [index, clip] of placed.entries()) {
+    const outgoing = overlaps[index + 1] ?? 0;
+    const exclusive = lengths[index] - clip.fadeFrames - outgoing;
+    if (!clip.fadeFrames) clip.fadeStartFrames = Math.min(fadeFrames(clip.fadeStartMs), exclusive);
+    if (!outgoing) clip.fadeEndFrames = Math.min(fadeFrames(clip.fadeEndMs), exclusive);
+  }
   return { sampleRate, channels, frames, clips: placed };
 }
 
 export function joinRequests(clips: readonly JoinClip[]) {
-  return clips.map(({ source, startFrame, endFrame, gainDb, fadeIn }, index) => ({
+  return clips.map(({ source, startFrame, endFrame, gainDb, fadeIn, fadeStartMs, fadeEndMs, fadeStartTension, fadeEndTension }, index) => ({
     path: source.path, sourceStamp: source.sourceStamp, startFrame, endFrame,
     ...(gainDb ? { gainDb } : {}),
-    ...(index && fadeIn && fadeIn.fromId === clips[index - 1].id ? { fadeIn: { durationMs: fadeIn.durationMs, curve: fadeIn.curve } } : {}),
+    ...(fadeStartMs ? { fadeStartMs } : {}),
+    ...(fadeEndMs ? { fadeEndMs } : {}),
+    ...(fadeStartTension ? { fadeStartTension } : {}),
+    ...(fadeEndTension ? { fadeEndTension } : {}),
+    ...(index && fadeIn && fadeIn.fromId === clips[index - 1].id ? { fadeIn: { durationMs: fadeIn.durationMs, curve: fadeIn.curve, ...(fadeIn.tension ? { tension: fadeIn.tension } : {}) } } : {}),
   }));
 }
 
@@ -95,10 +128,10 @@ export function projectJoinPeaks(values: Float32Array, stride: number, total: nu
 export type JoinWaveSlice = FrameRange & {
   id: string; previousId: string; sourceStart: number;
   gain: number; clipStart: number; clipEnd: number;
-  fadeIn: number; fadeOut: number; equalPowerIn: boolean; equalPowerOut: boolean;
+  fadeIn: number; fadeOut: number; equalPowerIn: boolean; equalPowerOut: boolean; tensionIn?: number; tensionOut?: number;
 };
 
-export function joinWaveSlices(before: JoinTimeline, after: JoinTimeline): JoinWaveSlice[] {
+export function joinWaveSlices(before: JoinTimeline, after: JoinTimeline, rawClips = false): JoinWaveSlice[] {
   const origins = new Map(before.clips.map(clip => [clip.id, clip]));
   return after.clips.flatMap((clip, index) => {
     const old = origins.get(clip.id) ?? before.clips.find(candidate => sameOrigin(candidate, clip)
@@ -114,21 +147,32 @@ export function joinWaveSlices(before: JoinTimeline, after: JoinTimeline): JoinW
       start: sourceToTimeline(clip, after.sampleRate, first), end: sourceToTimeline(clip, after.sampleRate, last),
       sourceStart: sourceToTimeline(old, before.sampleRate, first),
       gain: 10 ** (((clip.gainDb ?? 0) - (old.gainDb ?? 0)) / 20),
-      clipStart: clip.timelineStartFrame, clipEnd: clip.timelineEndFrame, fadeIn: clip.fadeFrames, fadeOut: next?.fadeFrames ?? 0,
-      equalPowerIn: clip.fadeIn?.curve === 'equalPower', equalPowerOut: next?.fadeIn?.curve === 'equalPower',
+      clipStart: clip.timelineStartFrame, clipEnd: clip.timelineEndFrame,
+      fadeIn: clip.fadeFrames || (rawClips ? clip.fadeStartFrames : 0),
+      fadeOut: next?.fadeFrames || (rawClips ? clip.fadeEndFrames : 0),
+      equalPowerIn: !!clip.fadeFrames && clip.fadeIn?.curve === 'equalPower',
+      equalPowerOut: !!next?.fadeFrames && next.fadeIn?.curve === 'equalPower',
+      tensionIn: clip.fadeFrames ? clip.fadeIn?.tension : clip.fadeStartTension,
+      tensionOut: next?.fadeFrames ? next.fadeIn?.tension : clip.fadeEndTension,
     }];
   });
+}
+
+export function joinFadeGain(position: number, equalPower = false, tension = 0) {
+  const t = Math.max(0, Math.min(1, position));
+  const gain = equalPower ? Math.sin(t * Math.PI / 2) : t;
+  return tension === 0 ? gain : gain ** (2 ** (-2 * Math.max(-1, Math.min(1, tension))));
 }
 
 export function joinWaveGain(slice: JoinWaveSlice, frame: number) {
   let gain = slice.gain;
   if (slice.fadeIn && frame < slice.clipStart + slice.fadeIn) {
-    const position = Math.max(0, (frame - slice.clipStart) / slice.fadeIn);
-    gain *= slice.equalPowerIn ? Math.sin(position * Math.PI / 2) : position;
+    const position = Math.max(0, Math.min(1, (frame - slice.clipStart) / Math.max(1, slice.fadeIn - 1)));
+    gain *= joinFadeGain(position, slice.equalPowerIn, slice.tensionIn);
   }
-  if (slice.fadeOut && frame > slice.clipEnd - slice.fadeOut) {
-    const position = Math.max(0, (slice.clipEnd - frame) / slice.fadeOut);
-    gain *= slice.equalPowerOut ? Math.sin(position * Math.PI / 2) : position;
+  if (slice.fadeOut && frame >= slice.clipEnd - slice.fadeOut) {
+    const position = Math.max(0, Math.min(1, (slice.clipEnd - 1 - frame) / Math.max(1, slice.fadeOut - 1)));
+    gain *= joinFadeGain(position, slice.equalPowerOut, slice.tensionOut);
   }
   return gain;
 }
@@ -224,8 +268,8 @@ export function cutJoinRange(clips: readonly JoinClip[], timeline: JoinTimeline,
     if (end <= start) return [clip];
     changed = true;
     const parts: JoinClip[] = [];
-    if (start > clip.startFrame) parts.push({ ...clip, endFrame: start });
-    if (end < clip.endFrame) parts.push({ ...clip, id: parts.length ? makeId() : clip.id, startFrame: end });
+    if (start > clip.startFrame) parts.push({ ...clip, endFrame: start, fadeEndMs: undefined });
+    if (end < clip.endFrame) parts.push({ ...clip, id: parts.length ? makeId() : clip.id, startFrame: end, fadeStartMs: undefined, fadeIn: undefined });
     return parts;
   });
   return changed ? result : clips;
@@ -379,12 +423,22 @@ export function readJoinClips(value: unknown): JoinClip[] | null {
     ids.add(id);
     const gainDb = clip.gainDb;
     const fade = clip.fadeIn;
+    const { fadeStartMs, fadeEndMs, fadeStartTension, fadeEndTension } = clip;
+    const validTension = (value: unknown): value is number | undefined => value === undefined ||
+      typeof value === 'number' && Number.isFinite(value) && value >= -1 && value <= 1;
+    if (!validTension(fadeStartTension) || !validTension(fadeEndTension)) return null;
     if (gainDb !== undefined && (typeof gainDb !== 'number' || !Number.isFinite(gainDb) || gainDb < -24 || gainDb > 12)) return null;
     if (fade !== undefined && (!record(fade) || typeof fade.fromId !== 'string' ||
-      !validInt(fade.durationMs, 0, 5000) || (fade.curve !== 'linear' && fade.curve !== 'equalPower'))) return null;
+      !validInt(fade.durationMs, 0, 0xffffffff) || !validTension(fade.tension) || (fade.curve !== 'linear' && fade.curve !== 'equalPower'))) return null;
+    if (fadeStartMs !== undefined && !validInt(fadeStartMs, 0, 0xffffffff)
+        || fadeEndMs !== undefined && !validInt(fadeEndMs, 0, 0xffffffff)) return null;
     clips.push({ id, originId, startFrame, endFrame,
       ...(typeof gainDb === 'number' ? { gainDb } : {}),
-      ...(record(fade) ? { fadeIn: { fromId: String(fade.fromId), durationMs: Number(fade.durationMs), curve: fade.curve as 'linear' | 'equalPower' } } : {}),
+      ...(typeof fadeStartMs === 'number' ? { fadeStartMs } : {}),
+      ...(typeof fadeEndMs === 'number' ? { fadeEndMs } : {}),
+      ...(fadeStartTension ? { fadeStartTension } : {}),
+      ...(fadeEndTension ? { fadeEndTension } : {}),
+      ...(record(fade) ? { fadeIn: { fromId: String(fade.fromId), durationMs: Number(fade.durationMs), curve: fade.curve as 'linear' | 'equalPower', ...(typeof fade.tension === 'number' ? { tension: fade.tension } : {}) } } : {}),
       source: { path, frames, sampleRate, channels, sourceStamp, tags: cleanTags } });
   }
   return clips;

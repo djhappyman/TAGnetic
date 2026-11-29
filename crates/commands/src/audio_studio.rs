@@ -339,6 +339,8 @@ pub struct OpenedRecording {
     tags: Values,
     #[serde(skip_serializing_if = "Option::is_none")]
     clip_waveforms: Option<Vec<join::ClipWaveform>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    join_clip_detail: Option<bool>,
 }
 
 impl OpenedRecording {
@@ -856,6 +858,7 @@ impl Studio {
                 .map(|peaks| flat_stereo(peaks.iter().copied())),
             tags: public_tags(&source.tags),
             clip_waveforms: None,
+            join_clip_detail: None,
         };
         state.sources.insert(id, source);
         Ok(opened)
@@ -1015,7 +1018,38 @@ impl Studio {
                 cancelled,
             )
         };
-        let peaks = peaks.map_err(StudioError::new)?;
+        Self::view_peak_values(peaks.map_err(StudioError::new)?, stereo, energy)
+    }
+
+    pub fn join_clip_peaks(
+        &self,
+        id: &str,
+        clip_index: usize,
+        range: FrameRange,
+        bins: usize,
+        (stereo, energy): (bool, bool),
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<f32>> {
+        if !(1..=4096).contains(&bins) {
+            return Err(StudioError::new("Invalid waveform viewport"));
+        }
+        let source = self.source(id)?;
+        let clip = source
+            .joined
+            .as_ref()
+            .and_then(|join| join.clip_order.get(clip_index))
+            .ok_or_else(|| StudioError::new("The clip is no longer on the timeline"))?;
+        let peaks = clip
+            .viewport_peaks(range, bins, cancelled)
+            .map_err(StudioError::new)?;
+        Self::view_peak_values(peaks, stereo, energy)
+    }
+
+    fn view_peak_values(
+        peaks: audio::WaveformPeaks,
+        stereo: bool,
+        energy: bool,
+    ) -> Result<Vec<f32>> {
         let mut values = if stereo {
             peaks.stereo.map(flat_stereo).ok_or_else(|| {
                 StudioError::new("Separate left and right waveforms require stereo audio")

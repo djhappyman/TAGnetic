@@ -18,6 +18,14 @@ pub struct JoinClip {
     gain_db: f32,
     #[serde(default)]
     fade_in: audio::JoinBlend,
+    #[serde(default)]
+    fade_start_ms: u32,
+    #[serde(default)]
+    fade_end_ms: u32,
+    #[serde(default)]
+    fade_start_tension: f64,
+    #[serde(default)]
+    fade_end_tension: f64,
 }
 
 impl JoinClip {
@@ -84,6 +92,7 @@ pub(super) struct JoinedTimeline {
     _scratch: tempfile::TempDir,
     origins: Vec<JoinOrigin>,
     prepared: BTreeMap<ClipCacheKey, Arc<audio::PreparedJoinClip>>,
+    pub(super) clip_order: Vec<Arc<audio::PreparedJoinClip>>,
     pub(super) warnings: Vec<String>,
     pub(super) has_mp3: bool,
 }
@@ -287,7 +296,13 @@ impl Studio {
                     range,
                     gain_db: clip.gain_db,
                 },
-                clip.fade_in,
+                audio::JoinBlend {
+                    fade_start_ms: clip.fade_start_ms,
+                    fade_end_ms: clip.fade_end_ms,
+                    fade_start_tension: clip.fade_start_tension,
+                    fade_end_tension: clip.fade_end_tension,
+                    ..clip.fade_in
+                },
             ));
         }
         check_cancelled(&mut cancelled)?;
@@ -417,6 +432,7 @@ impl Studio {
             _scratch: scratch,
             origins,
             prepared,
+            clip_order: rendered.into_iter().map(|(clip, _)| clip).collect(),
             warnings,
             has_mp3,
         };
@@ -452,6 +468,7 @@ impl Studio {
         }
         let mut opened = self.register_recording(&mut state, Arc::new(source))?;
         opened.clip_waveforms = Some(clip_waveforms);
+        opened.join_clip_detail = Some(true);
         Ok(opened)
     }
 }

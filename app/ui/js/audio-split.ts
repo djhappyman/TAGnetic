@@ -18,6 +18,7 @@ export type Source = {
   overviewRms?: number[];
   stereoOverviewRms?: number[];
   clipWaveforms?: ClipWaveform[];
+  joinClipDetail?: boolean;
   tags?: Tags;
 };
 export type ClipWaveform = { overview: number[]; overviewRms: number[]; stereoOverview?: number[] | null; stereoOverviewRms?: number[] | null };

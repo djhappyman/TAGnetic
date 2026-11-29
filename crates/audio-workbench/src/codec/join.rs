@@ -43,6 +43,15 @@ pub enum JoinCurve {
 pub struct JoinBlend {
     pub duration_ms: u32,
     pub curve: JoinCurve,
+    pub tension: f64,
+    #[serde(skip)]
+    pub fade_start_tension: f64,
+    #[serde(skip)]
+    pub fade_end_tension: f64,
+    #[serde(skip)]
+    pub fade_start_ms: u32,
+    #[serde(skip)]
+    pub fade_end_ms: u32,
 }
 
 #[derive(serde::Serialize)]
@@ -67,6 +76,22 @@ impl PreparedJoinClip {
             },
             bins,
         )
+    }
+
+    pub fn viewport_peaks(
+        &self,
+        range: FrameRange,
+        bins: usize,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<super::WaveformPeaks, MediaError> {
+        if range.start >= range.end || range.end > self.info.frames || bins == 0 {
+            return Err(MediaError::Range("Invalid clip waveform viewport"));
+        }
+        if (range.end - range.start) / bins as u64 >= self.waveform.frames_per_bucket() {
+            return self.waveform.channel_peaks(range, bins);
+        }
+        let pcm = self.pcm()?;
+        super::waveform_channels_file_indexed(pcm.try_clone()?, range, bins, None, cancelled)
     }
 
     fn pcm(&self) -> Result<MutexGuard<'_, File>, MediaError> {
@@ -495,18 +520,13 @@ pub fn assemble_prepared_join(
         return Err(MediaError::Range("The join intermediate must start empty"));
     }
     peaks::validate_bin_count(bins)?;
-    let fades: Vec<u64> = clips
-        .iter()
-        .enumerate()
-        .map(|(i, (present, blend))| {
-            if i == 0 {
-                return 0;
-            }
-            (u64::from(blend.duration_ms.min(5000)) * u64::from(first.sample_rate) / 1000)
-                .min(present.info.frames / 2)
-                .min(clips[i - 1].0.info.frames / 2)
-        })
-        .collect();
+    let fade_frames = |ms: u32| u64::from(ms) * u64::from(first.sample_rate) / 1000;
+    let mut fades = vec![0_u64; clips.len()];
+    for i in 1..clips.len() {
+        fades[i] = fade_frames(clips[i].1.duration_ms)
+            .min(clips[i - 1].0.info.frames - fades[i - 1])
+            .min(clips[i].0.info.frames);
+    }
     let frames =
         clips.iter().map(|(clip, _)| clip.info.frames).sum::<u64>() - fades.iter().sum::<u64>();
     let data_bytes = wave_data_size(frames, first.channels)?;
@@ -524,40 +544,33 @@ pub fn assemble_prepared_join(
     };
     waveform.report(&mut progress)?;
     let mut block = vec![0_u8; 64 * 1024 / frame_bytes * frame_bytes];
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     for (i, (clip, blend)) in clips.iter().enumerate() {
         check_cancelled(&mut cancelled)?;
         let overlap = fades[i];
         if overlap != 0 {
             let prev = &clips[i - 1].0;
-            let left = read_cached_pcm(prev, prev.info.frames - overlap, overlap, frame_bytes)?;
-            let right = read_cached_pcm(clip, 0, overlap, frame_bytes)?;
+            left.resize(block.len(), 0);
+            right.resize(block.len(), 0);
             let mut index = WaveformIndex::default();
             let mut mixed = vec![0_i32; block.len() / 3];
             let mut frame = 0;
-            for (lhs, rhs) in left
-                .chunks_exact(block.len())
-                .zip(right.chunks_exact(block.len()))
-            {
-                write_blend(
-                    lhs,
-                    rhs,
-                    &mut block,
-                    &mut mixed,
-                    &mut index,
-                    &mut frame,
-                    overlap,
-                    channels,
-                    blend.curve,
-                );
-                writer.write_all(&block[..lhs.len()])?;
+            let power = fade_power(blend.tension);
+            while frame < overlap {
                 check_cancelled(&mut cancelled)?;
-            }
-            let tail = left.len() % block.len();
-            if tail != 0 {
-                let start = left.len() - tail;
+                let count =
+                    ((overlap - frame) * frame_bytes as u64).min(block.len() as u64) as usize;
+                read_cached_pcm(
+                    prev,
+                    prev.info.frames - overlap + frame,
+                    frame_bytes,
+                    &mut left[..count],
+                )?;
+                read_cached_pcm(clip, frame, frame_bytes, &mut right[..count])?;
                 write_blend(
-                    &left[start..],
-                    &right[start..],
+                    &left[..count],
+                    &right[..count],
                     &mut block,
                     &mut mixed,
                     &mut index,
@@ -565,8 +578,9 @@ pub fn assemble_prepared_join(
                     overlap,
                     channels,
                     blend.curve,
+                    power,
                 );
-                writer.write_all(&block[..tail])?;
+                writer.write_all(&block[..count])?;
             }
             index.prepare_summaries();
             waveform.index.append(
@@ -578,29 +592,95 @@ pub fn assemble_prepared_join(
             );
             waveform.frames += overlap;
         }
-        let end = clip.info.frames - fades.get(i + 1).copied().unwrap_or_default();
-        waveform.index.append(
-            clip.waveform.clone(),
-            FrameRange {
-                start: overlap,
-                end,
-            },
-        );
+        let next_overlap = fades.get(i + 1).copied().unwrap_or_default();
+        let end = clip.info.frames - next_overlap;
+        // A crossfade owns its edge. The other edge may still have a standalone fade.
+        let fade_in = if overlap == 0 {
+            fade_frames(blend.fade_start_ms).min(end - overlap)
+        } else {
+            0
+        };
+        let fade_out = if next_overlap == 0 {
+            fade_frames(blend.fade_end_ms).min(end - overlap)
+        } else {
+            0
+        };
         let mut pcm = clip.pcm()?;
         pcm.seek(SeekFrom::Start(
             u64::from(WAVE_HEADER) + overlap * frame_bytes as u64,
         ))?;
-        let mut remaining = (end - overlap) * frame_bytes as u64;
-        while remaining != 0 {
-            check_cancelled(&mut cancelled)?;
-            let count = remaining.min(block.len() as u64) as usize;
-            pcm.read_exact(&mut block[..count])?;
-            writer.write_all(&block[..count])?;
-            remaining -= count as u64;
-            waveform.frames += (count / frame_bytes) as u64;
-            if waveform.last_report.elapsed() >= Duration::from_millis(250) {
-                waveform.report(&mut progress)?;
-                waveform.last_report = Instant::now();
+        let fade_in_end = overlap + fade_in;
+        let fade_out_start = end - fade_out;
+        let start_power = fade_power(blend.fade_start_tension);
+        let end_power = fade_power(blend.fade_end_tension);
+        let mut bounds = [overlap, fade_in_end, fade_out_start, end];
+        bounds.sort_unstable();
+        for [start, stop] in bounds.windows(2).map(|pair| [pair[0], pair[1]]) {
+            if start == stop {
+                continue;
+            }
+            let fading_in = start < fade_in_end;
+            let fading_out = start >= fade_out_start;
+            let fading = fading_in || fading_out;
+            let mut shaped = fading.then(WaveformIndex::default);
+            let mut samples = fading.then(|| vec![0; block.len() / 3]);
+            if !fading {
+                waveform
+                    .index
+                    .append(clip.waveform.clone(), FrameRange { start, end: stop });
+            }
+            let mut at = start;
+            while at < stop {
+                check_cancelled(&mut cancelled)?;
+                let count = ((stop - at) * frame_bytes as u64).min(block.len() as u64) as usize;
+                pcm.read_exact(&mut block[..count])?;
+                if let (Some(index), Some(samples)) = (&mut shaped, &mut samples) {
+                    for (frame, bytes) in block[..count].chunks_exact_mut(frame_bytes).enumerate() {
+                        let position = at + frame as u64;
+                        let mut gain = 1.0;
+                        if fading_in {
+                            gain *= tension_gain(
+                                (position - overlap) as f64
+                                    / fade_in.saturating_sub(1).max(1) as f64,
+                                start_power,
+                            );
+                        }
+                        if fading_out {
+                            gain *= tension_gain(
+                                (end - 1 - position) as f64
+                                    / fade_out.saturating_sub(1).max(1) as f64,
+                                end_power,
+                            );
+                        }
+                        for (channel, sample) in bytes.as_chunks_mut::<3>().0.iter_mut().enumerate()
+                        {
+                            let value = i32::from_le_bytes([0, sample[0], sample[1], sample[2]]);
+                            let scaled = quantize((f64::from(value) * gain).round() as i32);
+                            sample.copy_from_slice(&scaled.to_le_bytes()[..3]);
+                            samples[frame * channels + channel] = scaled << 8;
+                        }
+                    }
+                    index.push(&samples[..count / 3], channels);
+                }
+                writer.write_all(&block[..count])?;
+                let written = (count / frame_bytes) as u64;
+                at += written;
+                waveform.frames += written;
+                if shaped.is_none() && waveform.last_report.elapsed() >= Duration::from_millis(250)
+                {
+                    waveform.report(&mut progress)?;
+                    waveform.last_report = Instant::now();
+                }
+            }
+            if let Some(mut index) = shaped {
+                index.prepare_summaries();
+                waveform.index.append(
+                    Arc::new(index),
+                    FrameRange {
+                        start: 0,
+                        end: stop - start,
+                    },
+                );
             }
         }
     }
@@ -631,16 +711,31 @@ pub fn assemble_prepared_join(
 fn read_cached_pcm(
     clip: &PreparedJoinClip,
     start: u64,
-    frames: u64,
     frame_bytes: usize,
-) -> Result<Vec<u8>, MediaError> {
+    data: &mut [u8],
+) -> Result<(), MediaError> {
     let mut pcm = clip.pcm()?;
     pcm.seek(SeekFrom::Start(
         u64::from(WAVE_HEADER) + start * frame_bytes as u64,
     ))?;
-    let mut data = vec![0; frames as usize * frame_bytes];
-    pcm.read_exact(&mut data)?;
-    Ok(data)
+    pcm.read_exact(data)?;
+    Ok(())
+}
+
+fn fade_power(tension: f64) -> f64 {
+    if tension.is_finite() {
+        (-2.0 * tension.clamp(-1.0, 1.0)).exp2()
+    } else {
+        1.0
+    }
+}
+
+fn tension_gain(gain: f64, power: f64) -> f64 {
+    if power == 1.0 {
+        gain
+    } else {
+        gain.powf(power)
+    }
 }
 
 #[expect(
@@ -657,17 +752,23 @@ fn write_blend(
     frames: u64,
     channels: usize,
     curve: JoinCurve,
+    power: f64,
 ) {
     let left_samples = left.as_chunks::<3>().0;
     let right_samples = right.as_chunks::<3>().0;
+    let mut gains = (1.0, 0.0);
     for (i, (lhs, rhs)) in left_samples.iter().zip(right_samples).enumerate() {
-        let t = (*frame + (i / channels) as u64) as f64 / frames.saturating_sub(1).max(1) as f64;
-        let (a, b) = match curve {
-            JoinCurve::Linear => (1.0 - t, t),
-            JoinCurve::EqualPower => ((t * PI / 2.0).cos(), (t * PI / 2.0).sin()),
-        };
+        if i % channels == 0 {
+            let t =
+                (*frame + (i / channels) as u64) as f64 / frames.saturating_sub(1).max(1) as f64;
+            let (a, b) = match curve {
+                JoinCurve::Linear => (1.0 - t, t),
+                JoinCurve::EqualPower => ((t * PI / 2.0).cos(), (t * PI / 2.0).sin()),
+            };
+            gains = (tension_gain(a, power), tension_gain(b, power));
+        }
         let decode = |s: &[u8]| f64::from(i32::from_le_bytes([0, s[0], s[1], s[2]]));
-        let sample = quantize((decode(lhs) * a + decode(rhs) * b).round() as i32);
+        let sample = quantize((decode(lhs) * gains.0 + decode(rhs) * gains.1).round() as i32);
         bytes[3 * i..3 * i + 3].copy_from_slice(&sample.to_le_bytes()[..3]);
         mixed[i] = sample << 8;
     }
@@ -968,6 +1069,7 @@ mod tests {
                     JoinBlend {
                         duration_ms: 2,
                         curve: JoinCurve::Linear,
+                        ..JoinBlend::default()
                     },
                 ),
             ],
@@ -987,6 +1089,113 @@ mod tests {
             assert!(neighbours[0][0] < neighbours[1][0]);
             assert!(neighbours[0][1] > neighbours[1][1]);
         }
+    }
+
+    #[test]
+    fn long_crossfades_stream_across_blocks_and_apply_curve_tension() {
+        let rate = 8_000;
+        let frames = 64_000;
+        let clip = Arc::new(
+            prepare_join_clip(
+                JoinInput {
+                    file: pcm(rate, 1, &vec![1 << 23; frames as usize]),
+                    range: FrameRange {
+                        start: 0,
+                        end: frames,
+                    },
+                    gain_db: 0.0,
+                },
+                tempfile::tempfile().unwrap(),
+                rate,
+                1,
+                || false,
+            )
+            .unwrap(),
+        );
+        let output = tempfile::tempfile().unwrap();
+        let analysis = assemble_prepared_join(
+            &[
+                (clip.clone(), JoinBlend::default()),
+                (
+                    clip,
+                    JoinBlend {
+                        duration_ms: 6_000,
+                        tension: -0.5,
+                        ..JoinBlend::default()
+                    },
+                ),
+            ],
+            output.try_clone().unwrap(),
+            100,
+            || false,
+            |_| {},
+        )
+        .unwrap();
+        let (info, samples) = read(output);
+        assert_eq!(analysis.source.frames, 80_000);
+        assert_eq!(info.frames, 80_000);
+        assert_eq!(samples[15_999], 1 << 23);
+        assert!((samples[40_000] - (1 << 22)).abs() < 512);
+        assert_eq!(samples[64_000], 1 << 23);
+    }
+
+    #[test]
+    fn standalone_fades_keep_the_timeline_length_and_leave_the_cached_clip_intact() {
+        let original = [8192, -12288].repeat(40);
+        let clip = Arc::new(
+            prepare_join_clip(
+                JoinInput {
+                    file: pcm(8_000, 2, &original),
+                    range: FrameRange { start: 0, end: 40 },
+                    gain_db: 0.0,
+                },
+                tempfile::tempfile().unwrap(),
+                8_000,
+                2,
+                || false,
+            )
+            .unwrap(),
+        );
+        let output = tempfile::tempfile().unwrap();
+        let analysis = assemble_prepared_join(
+            &[(
+                clip.clone(),
+                JoinBlend {
+                    fade_start_ms: 2,
+                    fade_end_ms: 2,
+                    ..JoinBlend::default()
+                },
+            )],
+            output.try_clone().unwrap(),
+            40,
+            || false,
+            |_| {},
+        )
+        .unwrap();
+        let (info, samples) = read(output);
+        assert_eq!(info.frames, 40);
+        assert_eq!(&samples[..2], &[0, 0]);
+        assert_eq!(&samples[30..50], &original[30..50]);
+        assert_eq!(&samples[78..], &[0, 0]);
+        assert!(samples[16] > 0 && samples[16] < original[16]);
+        assert!(samples[17] < 0 && samples[17] > original[17]);
+        assert!(analysis.rms[0] < analysis.rms[20]);
+        assert!(analysis.rms[39] < analysis.rms[20]);
+        let dry_peaks = clip
+            .viewport_peaks(FrameRange { start: 0, end: 40 }, 40, || false)
+            .unwrap();
+        assert_eq!(dry_peaks.rms[0], dry_peaks.rms[20]);
+        assert!(dry_peaks.rms[0] > analysis.rms[0]);
+        let unchanged = tempfile::tempfile().unwrap();
+        assemble_prepared_join(
+            &[(clip, JoinBlend::default())],
+            unchanged.try_clone().unwrap(),
+            40,
+            || false,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(read(unchanged).1, original);
     }
 
     #[test]
