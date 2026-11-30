@@ -1321,12 +1321,16 @@ body .transform-table-footer button { display:flex; width:100%; height:16px; min
 body .transform-table-footer button:is(:hover,:focus-visible) > span { background:var(--accent); }
 body .transform-table-footer button:focus-visible { outline:1px solid var(--accent); outline-offset:-2px; }
 
-body .docked-transformations #groups-menu { flex:none; min-height:0; overflow:visible; padding:var(--sp-1); }
+body .docked-transformations #groups-menu { flex:none; min-height:0; max-height:none; overflow:visible; padding:var(--sp-1); }
+#groups-menu .transform-group-heading { margin:0; padding:var(--sp-1) var(--sp-2); color:var(--muted); font-size:var(--type-meta-size); font-weight:var(--fw-medium); }
 body #groups-menu .preset-row { display:grid; grid-template-columns:20px minmax(0,1fr); align-items:center; gap:var(--sp-1); padding:0 var(--sp-1); min-height:28px; border-radius:4px; }
-body #groups-menu .transform-chain-item:nth-child(even) > .preset-row { background:color-mix(in srgb,var(--panel) 45%,var(--bg)); }
+body #groups-menu :where(:nth-child(even of .transform-chain-item)) > .preset-row { background:color-mix(in srgb,var(--panel) 45%,var(--bg)); }
 body #groups-menu .preset-row:hover { background:var(--row-hover); }
 body #groups-menu button.preset-apply { display:grid; grid-template-columns:minmax(0,1fr) 88px; flex-direction:row; align-items:center; justify-content:stretch; gap:var(--sp-2); width:100%; min-height:28px; height:28px; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; color:var(--text); font-size:var(--type-help-size); font-weight:var(--fw-normal); line-height:var(--lh-tight); text-align:start; }
-body #groups-menu button.preset-apply > span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#groups-menu .transform-preset-label { display:flex; align-items:center; min-width:0; gap:var(--sp-2); }
+#groups-menu .transform-preset-label > span:last-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#groups-menu .preset-icon { display:flex; flex:none; color:var(--muted); }
+#groups-menu .preset-icon .ico { width:14px; height:14px; }
 .preset-target { display:grid; grid-template-columns:16px minmax(0,1fr); align-items:center; gap:var(--sp-1); color:var(--muted); font-size:var(--type-meta-size); font-weight:var(--fw-normal); text-align:start; }
 .preset-target > span::before { content:'--'; }
 .preset-target > .ico { width:14px; height:14px; }

@@ -1,4 +1,4 @@
-import { describeRule } from "./preset-presentation.js";
+import { describeRule, presetIcon } from "./preset-presentation.js";
 import { createComponentElement } from "../lib/component-elements.js";
 // The transformation rule chain and the action groups behind it (#144 lifted
 // this out of generator.js, where it was wired to that panel's element ids).
@@ -13,7 +13,7 @@ import { createComponentElement } from "../lib/component-elements.js";
 // gets back is an object it renders and reads. Nothing here knows about a
 // preview, a plan or a panel.
 import { el, ico, toast } from "./dom.js";
-import { t, tn, tOr } from "./i18n.js";
+import { currentLang, t, tn, tOr } from "./i18n.js";
 import { invoke } from "./invoke.js";
 import { enablePointerReorder } from "./reorder.js";
 import { EXTENDED_FIELDS, fieldLabel } from "./fields.js";
@@ -723,29 +723,40 @@ function createRuleChain({ ids }) {
 
 // The ordered sidebar chain uses the runner's existing saved-preset order.
 // Expanding a row inspects its rules; only its checkbox changes enabled state.
-function createPresetChecklist({ menu, context, isActive, setActive, appliesTo, ruleCount, onInspect, isInspected, matches = () => true, renderDetails, onRender }) {
-  function render() {
-    const box = el(menu);
+function createPresetChecklist({ menu, context, isActive, setActive, appliesTo, ruleCount, onInspect, isInspected, renderDetails, onRender }) {
+  const box = el(menu);
+  let rows = [], language, lastContext;
+
+  function rebuildRows(groups) {
     const focused = box.contains(document.activeElement) ? document.activeElement : null;
     const focusName = focused?.closest('[data-preset-name]')?.dataset.presetName;
     const focusKind = focused?.classList.contains('preset-apply') ? '.preset-apply' : '.group-tick';
-    box.replaceChildren();
+    const content = document.createDocumentFragment();
+    function appendHeading(key) {
+      const heading = document.createElement('h4');
+      heading.className = 'transform-group-heading';
+      heading.textContent = t(key);
+      content.append(heading);
+    }
+    appendHeading('presets.yours');
     // This is the same order the runner consumes: personal, then built-in.
-    for (const group of [...actionGroups, ...builtinGroups].filter(matches)) {
+    rows = groups.map((group, index) => {
+      if (group === builtinGroups[0]) appendHeading('chain.builtIn');
       const item = document.createElement('section'); item.className = 'transform-chain-item';
       item.dataset.presetName = group.name; item.dataset.builtin = String(!!group.builtin);
       const row = document.createElement('div'); row.className = 'col-menu-row preset-row preset-check';
       row.dataset.presetName = group.name; row.dataset.builtin = String(!!group.builtin);
-      const applies = appliesTo(group, context()), expanded = !!isInspected?.(group);
-      row.classList.toggle('off', !applies);
       const tick = createComponentElement('input', {type:'checkbox'});
-      tick.className = 'group-tick'; tick.checked = isActive(group); tick.disabled = !applies && !tick.checked;
+      tick.className = 'group-tick';
       tick.setAttribute('aria-label', presetLabel(group));
       tick.addEventListener('change', () => setActive(group, tick.checked));
       const name = createComponentElement('button', {variant:'ghost',size:'sm'});
       name.type = 'button'; name.className = 'preset-apply';
-      name.setAttribute('aria-expanded', String(expanded));
+      const presetName = document.createElement('span'); presetName.className = 'transform-preset-label';
+      const icon = document.createElement('span'); icon.className = 'preset-icon'; icon.setAttribute('aria-hidden', 'true');
+      icon.innerHTML = ico(presetIcon(group));
       const label = document.createElement('span'); label.textContent = presetLabel(group);
+      presetName.append(icon, label);
       const scopes = [...new Set((group.rules || []).map(rule => rule.scope || group.scope || 'tags'))];
       const files = scopes.some(scope => scope === 'filename' || scope === 'fileext');
       const tags = scopes.some(scope => scope !== 'filename' && scope !== 'fileext');
@@ -753,18 +764,40 @@ function createPresetChecklist({ menu, context, isActive, setActive, appliesTo, 
       target.innerHTML = ico('arrow-right');
       const targetName = document.createElement('span'); targetName.textContent = scopes.includes('tags') || (files && tags) ? 'ALL' : files ? 'FILENAME' : 'TAG';
       target.append(targetName);
-      name.title = `${tn('unit.rule',ruleCount(group,context()))} · ${scopes.map(scope => scope === 'tags' ? t('chain.scopeAll') : scope === 'filename' ? t('presets.target.file') : scope === 'fileext' ? t('presets.target.extension') : fieldLabel(scope)).join(', ')}`;
-      name.append(label,target);
-      const details = renderDetails(group); details.hidden = !expanded;
-      details.id = `transform-rules-${box.children.length}`;
+      const scopeLabels = scopes.map(scope => scope === 'tags' ? t('chain.scopeAll') : scope === 'filename' ? t('presets.target.file') : scope === 'fileext' ? t('presets.target.extension') : fieldLabel(scope)).join(', ');
+      name.append(presetName,target);
+      const details = renderDetails(group);
+      details.id = `transform-rules-${index}`;
       name.setAttribute('aria-controls', details.id);
-      name.addEventListener('click', () => onInspect(group));
-      row.append(tick,name); item.append(row,details); box.append(item);
+      name.addEventListener('click', () => onInspect(group, details));
+      row.append(tick,name); item.append(row,details); content.append(item);
+      return { group, row, tick, name, details, scopeLabels };
+    });
+    if (!groups.length) {
+      const empty = document.createElement('p'); empty.className = 'preset-none'; empty.textContent = t('workbench.emptyChain'); content.append(empty);
     }
-    if (!box.children.length) {
-      const empty = document.createElement('p'); empty.className = 'preset-none'; empty.textContent = t('workbench.emptyChain'); box.append(empty);
-    }
+    box.replaceChildren(content);
     if (focusName) [...box.querySelectorAll('.preset-row')].find(row => row.dataset.presetName === focusName)?.querySelector(focusKind)?.focus({preventScroll:true});
+  }
+
+  function render() {
+    const groups = [...actionGroups, ...builtinGroups];
+    const lang = currentLang(), job = context();
+    // Keep the live controls mounted when enabling a preset or opening its rules.
+    const rebuild = language !== lang || groups.length !== rows.length || groups.some((group, index) => group !== rows[index].group);
+    if (rebuild) rebuildRows(groups);
+    for (const { group, row, tick, name, details, scopeLabels } of rows) {
+      const applies = appliesTo(group, job), checked = isActive(group), expanded = !!isInspected?.(group);
+      row.classList.toggle('off', !applies);
+      if (tick.checked !== checked) tick.checked = checked;
+      const disabled = !applies && !checked;
+      if (tick.disabled !== disabled) tick.disabled = disabled;
+      if (name.getAttribute('aria-expanded') !== String(expanded)) name.setAttribute('aria-expanded', String(expanded));
+      if (details.hidden === expanded) details.hidden = !expanded;
+      if (rebuild || lastContext !== job) name.title = `${tn('unit.rule',ruleCount(group,job))} · ${scopeLabels}`;
+    }
+    language = lang;
+    lastContext = job;
     onRender?.();
   }
   render();

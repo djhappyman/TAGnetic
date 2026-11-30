@@ -64,6 +64,15 @@ body .topbar-main button[data-slot='button'].toolbar-trigger:hover,
 body .command-toolbar button[data-slot='button'].toolbar-trigger:hover { background:var(--row-hover); }
 body .library-header #lib-action { width:28px; height:28px; min-width:28px; min-height:28px; padding:4px; border:0; border-radius:var(--r-compact); align-self:center; }
 body .library-header #root-field { flex:1; min-width:0; height:38px; border:0; border-radius:var(--r-control); background:var(--bg); box-shadow:none; padding:0 4px 0 7px; }
+/* The address bar shares its top edge with the selected bookmark. */
+body .library-header #root-field:focus-within { outline:none; }
+body .library-header #root-field:has(#root:focus)::after {
+  content:''; position:absolute; inset:3px 0; border:2px solid var(--accent);
+  border-radius:inherit; pointer-events:none;
+}
+body .library-header #root-field :is(.path-open, #lib-action, .field-tools > button):focus-visible {
+  outline:2px solid var(--accent); outline-offset:-2px; box-shadow:none;
+}
 body .library-header .path { display:flex; flex:1; min-width:0; }
 body .library-header .path-open { min-width:0; height:36px; justify-content:flex-start; padding:5px 6px; border:0; border-radius:var(--r-compact); background:transparent; }
 body .library-header .path-open .path-parent { color:var(--muted); }

@@ -1,4 +1,4 @@
-import { describeRule, presetExample, sampleRequest, previewFields } from "./preset-presentation.js";
+import { describeRule, presetExample, presetIcon, sampleRequest, previewFields } from "./preset-presentation.js";
 import { createComponentElement } from "../lib/component-elements.js";
 // The preset editor (#391): where presets are made, not where they are used.
 //
@@ -312,8 +312,7 @@ function presetRow(group) {
   const row = createComponentElement("button"); row.type = "button"; row.className = "pe-list-row";
   const name = document.createElement("span"); name.className = "pe-list-name"; name.textContent = presetLabel(group);
   const icon = document.createElement("span"); icon.className = "pe-preset-icon"; icon.setAttribute("aria-hidden", "true");
-  const builtinIcons = { "standard values": "sliders", "discogs cleanup": "db", "normalize english": "rename", "general latin": "doc", "no dash": "eraser", "no underscore": "eraser", "lower case": "rename", "file extension": "doc", "ftp format": "folder" };
-  icon.innerHTML = ico(group.builtin ? builtinIcons[group.name.toLowerCase()] || "lock" : "presets");
+  icon.innerHTML = ico(presetIcon(group));
   row.append(icon, name); row.addEventListener("click", () => select(group.name, !!group.builtin));
   const more = createComponentElement("button"); more.type = "button"; more.className = "icon pe-preset-more"; more.innerHTML = ico("more");
   more.setAttribute("aria-label", t("presets.options", { name: presetLabel(group) })); more.setAttribute("aria-haspopup", "menu"); more.setAttribute("aria-controls", "pe-preset-menu");
