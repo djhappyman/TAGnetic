@@ -6,8 +6,8 @@
   import { Button } from '$lib/components/ui/button/index.js';
   import { subscribeArtworkWheel } from '$lib/artwork-wheel';
 
-  let { src, width, height, label, rotation = 0, onrotate }: {
-    src: string; width: number; height: number; label: string; rotation?: number;
+  let { src, width, height, label, rotation = 0, fitOnMount = false, onrotate }: {
+    src: string; width: number; height: number; label: string; rotation?: number; fitOnMount?: boolean;
     onrotate: (rotation: number) => void;
   } = $props();
   let area = $state({ width: 0, height: 0 });
@@ -16,7 +16,7 @@
   let atFit = true;
   let moved = false;
   let drag: { id: number; x: number; y: number; deltaX: number; deltaY: number } | null = null;
-  let dragLayer: HTMLDivElement;
+  let hero: HTMLImageElement;
   const view = new Tween({ scale: 1, x: 0, y: 0 }, { duration: 240, easing: cubicOut });
   const angle = new Tween(untrack(() => rotation), { duration: 240, easing: cubicOut });
   const motionDuration = () => prefersReducedMotion.current ? 0 : 240;
@@ -24,6 +24,7 @@
     const swapped = Math.abs(Math.round(rotationAngle / 90)) % 2;
     return Math.min(Math.max(1, area.width - 36) / (swapped ? height : width), Math.max(1, area.height - 36) / (swapped ? width : height), 1);
   };
+  const imageScale = $derived(area.width && area.height ? fit(0) : 1);
   const zoomPercent = $derived(`${Math.round(view.current.scale * 100)}%`);
 
   export function reset() {
@@ -40,13 +41,13 @@
   }
   export function actualSize() { zoomTo(1); controls = true; }
 
-  function zoomTo(next: number, point = { x: 0, y: 0 }) {
+  function zoomTo(next: number, point = { x: 0, y: 0 }, duration = motionDuration()) {
     const scale = Math.max(Math.min(fit() * .25, .1), Math.min(16, next));
     const old = view.target;
     const factor = scale / old.scale;
     atFit = Math.abs(scale - fit()) < .001;
     const dx = drag?.deltaX || 0, dy = drag?.deltaY || 0;
-    view.set({ ...old, scale, x: point.x - (point.x - old.x - dx) * factor - dx, y: point.y - (point.y - old.y - dy) * factor - dy }, { duration: motionDuration() });
+    view.set({ ...old, scale, x: point.x - (point.x - old.x - dx) * factor - dx, y: point.y - (point.y - old.y - dy) * factor - dy }, { duration });
   }
   export function zoomStep(direction: number) {
     const steps = [...new Set([fit() * .25, fit() * .5, fit(), 1, 1.5, 2, 3, 4, 6, 8, 12, 16])].sort((a, b) => a - b);
@@ -59,26 +60,45 @@
 
   function attachViewer(node: HTMLDivElement) {
     let initialized = false;
-    const observer = new ResizeObserver(([entry]) => {
-      area = { width: entry.contentRect.width, height: entry.contentRect.height };
+    function resize(width: number, height: number) {
+      area = { width, height };
       if (atFit) view.set({ ...view.target, scale: fit(), x: 0, y: 0 }, { duration: initialized ? motionDuration() : 0 });
       initialized = true;
+    }
+    // The Inspector lightbox measures the landing rectangle before the first
+    // observer delivery. Other canvas hosts may mount before becoming visible.
+    if (fitOnMount && node.clientWidth && node.clientHeight) {
+      untrack(() => resize(node.clientWidth, node.clientHeight));
+    }
+    const observer = new ResizeObserver(([{ contentRect }]) => {
+      resize(contentRect.width, contentRect.height);
     });
     observer.observe(node);
+    let wheelFrame = 0;
+    let wheelAmount = 0;
+    let wheelX = 0, wheelY = 0;
     const wheel = (event: WheelEvent) => {
       if (!(event.target instanceof Node) || !node.contains(event.target) || node.closest('[inert]')) return;
       event.preventDefault();
-      const bounds = node.getBoundingClientRect();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? area.height : 1;
-      const amount = Math.max(-180, Math.min(180, event.deltaY * unit));
-      zoomTo(view.target.scale * Math.exp(-amount * .0025), { x: event.clientX - bounds.left - bounds.width / 2, y: event.clientY - bounds.top - bounds.height / 2 });
+      wheelAmount += Math.max(-180, Math.min(180, event.deltaY * unit));
+      wheelX = event.clientX;
+      wheelY = event.clientY;
       controls = true;
+      if (!wheelFrame) wheelFrame = requestAnimationFrame(() => {
+        wheelFrame = 0;
+        const bounds = node.getBoundingClientRect();
+        zoomTo(view.target.scale * Math.exp(-wheelAmount * .0025),
+          { x: wheelX - bounds.left - bounds.width / 2, y: wheelY - bounds.top - bounds.height / 2 },
+          prefersReducedMotion.current ? 0 : 115);
+        wheelAmount = 0;
+      });
     };
     // Capture at the document so WebKit routes wheel input through JavaScript
     // even when the preview is a compositor-only, non-scrolling layer. Scope
     // handling to this live canvas; the gallery and surrounding UI still scroll.
     const unsubscribe = subscribeArtworkWheel(node.ownerDocument, wheel);
-    return () => { observer.disconnect(); unsubscribe(); };
+    return () => { observer.disconnect(); unsubscribe(); cancelAnimationFrame(wheelFrame); };
   }
 
   function pointerDown(event: PointerEvent) {
@@ -99,9 +119,9 @@
       atFit = false;
       drag.deltaX = x;
       drag.deltaY = y;
-      // Pointer motion stays off the reactive/tween path: one compositor-only
-      // write, with no layout reads or component rendering for each event.
-      dragLayer.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      // Keep the image under the pointer without going through a framework
+      // render or translating a second viewport-sized layer.
+      hero.style.setProperty('--aw-drag', `translate3d(${x}px, ${y}px, 0)`);
     }
   }
   function pointerUp(event: PointerEvent) {
@@ -111,7 +131,7 @@
       const dx = drag.deltaX, dy = drag.deltaY;
       // Fold the transient drag into the stored view once, without a jump.
       flushSync(() => { view.set({ ...current, x: current.x + dx, y: current.y + dy }, { duration: 0 }); });
-      dragLayer.style.transform = 'translate3d(0, 0, 0)';
+      hero.style.removeProperty('--aw-drag');
       if (current.scale !== target.scale) {
         view.set({ ...target, x: target.x + dx, y: target.y + dy }, { duration: motionDuration() });
       }
@@ -150,10 +170,10 @@
     onauxclick={(event) => { if (event.button === 1) event.preventDefault(); }}
     onclick={(event) => { if (event.detail < 2 && (event.detail === 0 || !moved)) controls = !controls; }}
     ondblclick={() => { if (!moved) { reset(); controls = true; } }}>
-    <div class="aw-drag-layer" {@attach (node) => { dragLayer = node; }}>
-    <img class="aw-hero" {src} alt={label} draggable="false" style:width={`${width}px`} style:height={`${height}px`}
-      style:transform={`translate(-50%, -50%) translate(${view.current.x}px, ${view.current.y}px) rotate(${angle.current}deg) scale(${view.current.scale})`} />
-    </div>
+    <img class="aw-hero" {src} alt={label} draggable="false" {@attach (node) => { hero = node; }}
+      style:width={`${width * imageScale}px`} style:height={`${height * imageScale}px`}
+      style:margin-left={`${-width * imageScale / 2}px`} style:margin-top={`${-height * imageScale / 2}px`}
+      style:transform={`var(--aw-drag, translate3d(0,0,0)) translate(${view.current.x}px, ${view.current.y}px) rotate(${angle.current}deg) scale(${view.current.scale / imageScale})`} />
   </button>
   <div class={['aw-tools', { visible: controls }]} role="toolbar" aria-label={t('artwork.controls')} aria-hidden={!controls} inert={!controls}>
     <Button variant="ghost" size="icon-sm" aria-label={t('artwork.zoomOut')} title={t('artwork.zoomOut')} onclick={() => zoomStep(-1)}>{@render toolIcon('minus')}</Button>
@@ -171,7 +191,6 @@
   .aw-surface { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; padding: 0; border-radius: 0; background: transparent; box-shadow: none; overflow: hidden; cursor: grab; touch-action: none; }
   .aw-surface:hover:not(:disabled) { background: transparent; }
   .aw-surface.dragging { cursor: grabbing; }
-  .aw-drag-layer { position: absolute; inset: 0; transform: translate3d(0, 0, 0); will-change: transform; pointer-events: none; }
   .aw-hero { position: absolute; left: 50%; top: 50%; max-width: none; max-height: none; object-fit: contain; pointer-events: none; user-select: none; will-change: transform; border-radius: 2px; box-shadow: 0 8px 30px rgb(0 0 0 / .2); }
   .aw-tools { position: absolute; bottom: 12px; right: 12px; display: flex; align-items: center; gap: 2px; padding: 5px; border: 1px solid var(--border); border-radius: 12px; background: color-mix(in srgb, var(--bg) 94%, transparent); box-shadow: 0 4px 16px rgb(0 0 0 / .12); opacity: 0; transform: translateY(6px); transition: opacity 180ms, transform 220ms cubic-bezier(.2,.8,.2,1); pointer-events: none; }
   .aw-tools.visible { opacity: 1; transform: translateY(0); pointer-events: auto; }

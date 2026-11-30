@@ -24,17 +24,15 @@
   $effect(() => {
     if (!lightbox || !decoded || !stage) return;
     const host = stage;
-    let secondFrame = 0;
     const frame = requestAnimationFrame(() => {
-      secondFrame = requestAnimationFrame(() => {
-        const origin = thumbnail?.querySelector('img');
-        if (!origin) { opening = false; return; }
+      const origin = thumbnail?.querySelector('img');
+      if (origin) {
         motion = artworkLightboxMotion(host, origin);
         void motion.enter();
-        opening = false;
-      });
+      }
+      opening = false;
     });
-    return () => { cancelAnimationFrame(frame); cancelAnimationFrame(secondFrame); motion?.destroy(); motion = undefined; };
+    return () => { cancelAnimationFrame(frame); motion?.destroy(); motion = undefined; };
   });
   async function closePreview() {
     if (!lightbox || closing) return;
@@ -71,7 +69,7 @@
   }
   function action(name: string) { menuOpen = false; model.action(name); }
   async function preview() {
-    if (!image || model.loading) return;
+    if (!image || model.loading || lightbox && !failure) return;
     const current = image;
     const version = ++generation;
     returnFocus = thumbnail || null;
@@ -134,7 +132,7 @@
     <Dialog.Description class="sr-only">{t('artwork.canvas')}</Dialog.Description>
     <div class="cover-lightbox-stage" bind:this={stage} style:opacity={opening ? 0 : 1}>
       {#if decoded}
-        <ArtworkCanvas src={decoded.src} width={decoded.width} height={decoded.height} label={t('editor.coverArt')} onrotate={previewRotation} />
+        <ArtworkCanvas src={decoded.src} width={decoded.width} height={decoded.height} label={t('editor.coverArt')} fitOnMount onrotate={previewRotation} />
       {:else if failure}<p role="alert">{failure}</p><Button variant="outline" onclick={preview}>{t('artwork.retry')}</Button>
       {/if}
     </div>

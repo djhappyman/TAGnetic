@@ -16,10 +16,11 @@ body .mode-col button.cover-empty-target:disabled { cursor:default; }
 .cover-compact-note { min-height:1.5em; line-height:1.5; text-align:center; color:var(--muted); font-size:var(--type-help-size); margin:8px 0 0; }
 .cover-edit-menu { min-width:140px; }
 /* The inspection lightbox is an image over a veil, without a dialog card. */
-[data-slot="dialog-overlay"].cover-lightbox-veil { background:rgb(0 0 0 / .8); backdrop-filter:none; animation-duration:200ms; }
-[data-slot="dialog-content"].cover-lightbox { inset:0; translate:none!important; transform:none; width:100vw; max-width:100vw; height:100dvh; max-height:100dvh; display:block; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; --tw-ring-shadow:0 0 transparent; animation:none!important; }
-.cover-lightbox-stage { position:absolute; inset:48px; min-height:0; min-width:0; border-radius:var(--r-media); background:transparent; display:grid; place-content:center; transform-origin:center; }
+[data-slot="dialog-overlay"].cover-lightbox-veil { background:rgb(0 0 0 / .8); backdrop-filter:none; animation-duration:170ms; }
+[data-slot="dialog-content"].cover-lightbox { inset:0; translate:none!important; transform:none; width:100vw; max-width:100vw; height:100dvh; max-height:100dvh; display:block; overflow:hidden; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; --tw-ring-shadow:0 0 transparent; animation:none!important; }
+.cover-lightbox-stage { position:absolute; inset:48px; min-height:0; min-width:0; border-radius:var(--r-media); background:transparent; display:grid; place-content:center; }
 .cover-lightbox-stage .aw-viewer { background:transparent; }
+.cover-lightbox-stage .aw-viewer .aw-surface { overflow:visible; }
 .cover-lightbox > [data-slot="dialog-close"] { top:16px; right:16px; background:var(--panel); color:var(--text); }
 @media(max-width:600px), (max-height:500px) { .cover-lightbox-stage { inset:48px 16px 16px; } }
 .mode-col #cover-well.dragover .cover-main-image,
