@@ -3123,7 +3123,8 @@ async function undo() {
     endHistoryProgress(outcome, activityError);
     undoing = false;
     releaseMutationSurfaces();
-    syncRibbonSelection();
+    if (outcome === "success") syncSelectionUI({ refreshGrid: false });
+    else syncRibbonSelection();
     resumeAutomaticTransformPreview({ dismiss: !hasLiveInputs() });
   }
 }
@@ -3162,7 +3163,8 @@ async function redo() {
     endHistoryProgress(outcome, activityError);
     undoing = false;
     releaseMutationSurfaces();
-    syncRibbonSelection();
+    if (outcome === "success") syncSelectionUI({ refreshGrid: false });
+    else syncRibbonSelection();
     resumeAutomaticTransformPreview({dismiss:!hasLiveInputs()});
     await refreshHistory();
   }

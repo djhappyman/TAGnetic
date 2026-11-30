@@ -217,6 +217,7 @@ test('compact Apply freezes mutation inputs while leaving Stop reachable',async(
 
 test('manual cover removal composes with pending Editor values and transformations in one Apply',async({page})=>{
   const path=await selected(page);await tick(page);
+  const originalCover = await page.locator('.cover-main-image img').getAttribute('src');
   await field(page,'title').fill('Tags and cover');await ready(page);
   await page.locator('#cover-well .cover-edit').scrollIntoViewIfNeeded();
   await page.locator('#cover-well .cover-edit').click();
@@ -232,6 +233,15 @@ test('manual cover removal composes with pending Editor values and transformatio
   expect(await calls(page,'apply_plan')).toBe(0);
   await page.locator('#diff-apply').click();await expect.poll(()=>calls(page,'apply_plan')).toBe(1);
   await expect.poll(()=>page.evaluate(()=>window.tagrex.tracks[0].tags.title)).toBe('Still one plan!');
+  await expect(page.locator('#undo')).toBeEnabled();
+  await page.locator('#tracks-body tr[data-path] .file').first().click();
+  await expect(page.locator('.cover-empty-target')).toContainText('No cover');
+  await page.locator('#undo').click();
+  await expect(page.locator('#editor-field-title')).toHaveValue('Desert Rain');
+  await expect(page.locator('.cover-main-image img')).toHaveAttribute('src', originalCover);
+  await page.locator('#redo').click();
+  await expect(page.locator('#editor-field-title')).toHaveValue('Still one plan!');
+  await expect(page.locator('.cover-empty-target')).toContainText('No cover');
 });
 
 
