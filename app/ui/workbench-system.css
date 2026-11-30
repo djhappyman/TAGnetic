@@ -74,8 +74,6 @@ body .library-header .field-sep { display:none; }
 body #files-view { background:var(--bg); border:0; border-radius:0; margin-bottom:var(--sp-2); mask-image:linear-gradient(to bottom,#000 0,#000 calc(100% - 8px),transparent 100%); }
 body #tracks thead th, body #tracks thead th[data-sort], body #tracks thead th.artwork-col { height:28px; font-size:var(--text-xs); font-weight:400; color:var(--label); background:var(--bg); border:0; }
 body #tracks [data-slot='table-header'], body #tracks thead tr { border:0; }
-body #tracks .col-resize::after { background:transparent; }
-body #tracks .col-resize:hover::after, body.resizing-col #tracks .col-resize::after { background:var(--border); }
 body #tracks tbody td { border:0; }
 body #tracks tbody tr[data-path]:not(.selected):not(:hover):is([aria-rowindex$='0'],[aria-rowindex$='2'],[aria-rowindex$='4'],[aria-rowindex$='6'],[aria-rowindex$='8']) td:not(.dirty):not(.error):not(.sheet-range) { background:var(--row-stripe,color-mix(in srgb,var(--text) 3%,var(--bg))); }
 body #tracks td.group-cell { background:color-mix(in srgb,var(--panel) 74%,var(--bg)); border:0; padding-block:4px; font-weight:var(--fw-medium); }
@@ -275,6 +273,39 @@ body .command-ribbon .ribbon-chevron { flex:none; }
 .ribbon-tool-header { display:flex; align-items:flex-start; justify-content:space-between; gap:var(--sp-3); }
 .ribbon-tool-header > div { min-width:0; }
 .ribbon-tool-header > button { flex:none; margin:-4px -4px 0 0; }
+.ribbon-dialog-tabs { display:flex; flex:none; gap:var(--sp-1); }
+body button.ribbon-dialog-tab {
+  position:relative; flex:1; min-height:38px; padding:var(--sp-2) var(--sp-3); border:0; border-radius:var(--r-inset);
+  background:transparent; box-shadow:none; color:var(--muted); font:inherit; font-weight:var(--fw-medium);
+}
+body button.ribbon-dialog-tab[aria-selected='true'] {
+  z-index:1; border-radius:var(--r-inset) var(--r-inset) 0 0;
+  background:var(--bg); color:var(--text);
+}
+body button.ribbon-dialog-tab:hover:not(:disabled):not([aria-selected='true']) { background:transparent; color:var(--text); }
+/* Use the panel's own fill at the join, including its curved shoulders. */
+.ribbon-dialog-tab[aria-selected='true']:not(:first-child)::before,
+.ribbon-dialog-tab[aria-selected='true']:not(:last-child)::after {
+  content:''; position:absolute; bottom:0; width:var(--r-inset); height:var(--r-inset); pointer-events:none;
+}
+.ribbon-dialog-tab[aria-selected='true']:not(:first-child)::before {
+  right:100%; background:radial-gradient(circle at 0 0, transparent calc(var(--r-inset) - .5px), var(--bg) var(--r-inset));
+}
+.ribbon-dialog-tab[aria-selected='true']:not(:last-child)::after {
+  left:100%; background:radial-gradient(circle at 100% 0, transparent calc(var(--r-inset) - .5px), var(--bg) var(--r-inset));
+}
+.ribbon-tool-body:has(.ribbon-dialog-tab:first-child[aria-selected='true']) > .ribbon-dialog-fields { border-top-left-radius:0; }
+.ribbon-tool-body:has(.ribbon-dialog-tab:last-child[aria-selected='true']) > .ribbon-dialog-fields { border-top-right-radius:0; }
+body button.ribbon-dialog-tab:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+body :is(
+  :is([data-slot='dialog-content'], .modal) button:is([data-slot='dialog-close'], [data-i18n='action.cancel']),
+  :is(.ribbon-tool-header, .modal-head, .settings-head) > button[data-variant='ghost'],
+  :is(.ribbon-tool-footer, [data-slot='dialog-footer'], [data-slot='dialog-content'] footer) button[data-variant='ghost']
+) {
+  border:0; background:transparent; box-shadow:none; color:var(--muted);
+  &:hover:not(:disabled) { color:var(--text); }
+  &:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+}
 .ribbon-tool-body h2 { margin:0; font-size:var(--type-dialog-size,18px); line-height:1.35; font-weight:var(--fw-strong); color:var(--text); }
 .ribbon-selection-count { font-size:var(--text-sm); color:var(--muted); font-weight:var(--fw-normal,400); white-space:nowrap; }
 .ribbon-tool-description { margin:var(--sp-1) 0 0; color:var(--muted); font-size:var(--text-sm); line-height:1.5; }
@@ -290,6 +321,8 @@ body .command-ribbon .ribbon-chevron { flex:none; }
 .ribbon-tool-footer { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--sp-2); }
 .ribbon-tool-footer > span { color:var(--muted); font-size:var(--text-xs); }
 .ribbon-tool-footer > div { display:flex; align-items:center; gap:var(--sp-2); margin-inline-start:auto; }
+body .ribbon-tool-footer button[data-variant='secondary'] { border:0; background:var(--bg); color:var(--text); }
+body .ribbon-tool-footer button[data-variant='secondary']:hover:not(:disabled) { background:var(--row-hover); }
 .ribbon-tool-error { margin:0; color:var(--error); font-size:var(--text-sm); overflow-wrap:anywhere; }
 .ribbon-artwork-settings-icon { position:relative; display:flex; }
 .ribbon-artwork-sliders { position:absolute; right:-3px; bottom:-2px; background:var(--panel); }

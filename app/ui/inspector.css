@@ -1186,13 +1186,17 @@ body .mode-col .staged-edits {
 body button.staged-remove { flex:none; width:24px; height:24px; min-width:24px; min-height:24px; padding:5px; border:0; background:transparent; color:var(--muted); border-radius:var(--r-compact); }
 body button.staged-remove:hover { background:var(--row-hover); color:var(--text); }
 
-/* Search owns its import checklist; the popup shares the existing menu surface. */
-body .mode-col #query-box .import-fields-trigger {
+/* Float the tools on the search field's own surface. */
+body .mode-col #query-box button.import-fields-trigger {
   flex: none; width: 28px; min-width: 28px; height: 28px; padding: 5px;
-  margin-left: 2px; color: var(--muted); border: 0; background: transparent;
+  margin-inline-start: 2px;
 }
-body .mode-col #query-box .import-fields-trigger:hover,
-body .mode-col #query-box .import-fields-trigger[aria-expanded='true'] { color: var(--accent-ink); background: var(--row-hover); }
+body .mode-col #query-box :is(button.import-fields-trigger, .field-tools button) {
+  border:0; background:transparent; box-shadow:none; color:var(--muted);
+}
+body .mode-col #query-box :is(button.import-fields-trigger, .field-tools button):is(:hover, :focus-visible, [aria-expanded='true']):not(:disabled) {
+  background:transparent; color:var(--accent-ink);
+}
 body .import-fields-popover {
   width: 256px; max-width: calc(100vw - 16px); max-height: min(540px, var(--bits-popover-content-available-height, calc(100dvh - 16px)));
   display: flex; flex-direction: column; gap: 0; padding: 7px; border: 1px solid var(--border);
@@ -1245,7 +1249,7 @@ body .mode-col #query-box button.query-clear:focus-visible { opacity:1; pointer-
 @media(hover:none) { body .mode-col #query-box button.query-clear { opacity:1; pointer-events:auto; transform:none; } }
 @media(prefers-reduced-motion:reduce) { body .mode-col #query-box button.query-clear { transition:none; } }
 
-body .mode-col #query-box .field-tools button:focus-visible { outline:none; box-shadow:none; }
+body .mode-col #query-box :is(button.import-fields-trigger, .field-tools button):focus-visible { outline:none; box-shadow:none; }
 
 /* Explicit per-field removal, quiet until hover/focus. It shares the existing
    field surface and uses the same 24px hit target as locks and search tools. */

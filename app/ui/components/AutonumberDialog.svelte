@@ -83,17 +83,17 @@
       <Button variant="ghost" size="icon-sm" aria-label="Close dialog" disabled={working} onclick={close}><X size={17}/></Button>
     </div>
     <Tabs value={tab} onValueChange={chooseTab} style="display: contents">
-      <TabsList class="number-mode-switch" aria-label="Numbering action">
+      <TabsList class="ribbon-dialog-tabs" aria-label="Numbering action">
         {#each tabs as { value, label } (value)}
           <TabsTab {value} disabled={working}>
             {#snippet render({ props })}
-              <button {...props} class="number-mode-tab" id={`number-${value}-tab`} aria-controls={`number-${value}-panel`} type="button" disabled={working}>{label}</button>
+              <button {...props} class="ribbon-dialog-tab" id={`number-${value}-tab`} aria-controls={`number-${value}-panel`} type="button" disabled={working}>{label}</button>
             {/snippet}
           </TabsTab>
         {/each}
       </TabsList>
     </Tabs>
-    <div class="ribbon-dialog-fields autonumber-content" data-number-tab={tab}>
+    <div class="ribbon-dialog-fields autonumber-content">
       <div id="number-tracks-panel" class="autonumber-pane" role="tabpanel" aria-labelledby="number-tracks-tab" hidden={tab!=='tracks'}>
         <div class="autonumber-fields">
           <label class="ribbon-field" for="autonum-start">Start at<Input id="autonum-start" type="number" min="1" step="1" required bind:value={start} disabled={working}/></label>
@@ -129,7 +129,7 @@
       </div>
     </div>
     <span id="autonum-write-help" class="sr-only">Bypass staging and write numbers immediately.</span><span id="autonum-stage-help" class="sr-only">Add these numbers to Staged. Review them before using Apply to save your files.</span>
-    <div class="ribbon-tool-footer"><Button variant="ghost" disabled={working} onclick={close}>Cancel</Button><div><Button id="autonum-write" variant="ghost" disabled={!canRun} data-tooltip="Bypass staging and write numbers immediately." data-tooltip-delay="1200" aria-describedby="autonum-write-help" onclick={()=>submit('write')}>Write</Button><Button id="autonum-run" disabled={!canRun} data-tooltip="Add these numbers to Staged. Review them before using Apply to save your files." data-tooltip-delay="1600" aria-describedby="autonum-stage-help" onclick={()=>submit('stage')}>Stage Edits</Button></div></div>
+    <div class="ribbon-tool-footer"><Button variant="ghost" disabled={working} onclick={close}>Cancel</Button><div><Button id="autonum-write" variant="secondary" disabled={!canRun} data-tooltip="Bypass staging and write numbers immediately." data-tooltip-delay="1200" aria-describedby="autonum-write-help" onclick={()=>submit('write')}>Write</Button><Button id="autonum-run" disabled={!canRun} data-tooltip="Add these numbers to Staged. Review them before using Apply to save your files." data-tooltip-delay="1600" aria-describedby="autonum-stage-help" onclick={()=>submit('stage')}>Stage Edits</Button></div></div>
   </div>
 </ControllerDialog>
 
@@ -137,18 +137,8 @@
   .autonumber-dialog.modal { height:min(400px,calc(100dvh - 48px)); gap:0; overflow:hidden; }
   .ribbon-tool-header { flex:none; margin-bottom:var(--sp-4); }
   .ribbon-tool-header h2 { min-width:0; }
-  .autonumber-content { flex:1; border-radius:0 0 var(--r-inset) var(--r-inset); gap:var(--sp-4); min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; }
-  .autonumber-content[data-number-tab=tracks] { border-top-right-radius:var(--r-inset); }
-  .autonumber-content[data-number-tab=disc] { border-top-left-radius:var(--r-inset); border-top-right-radius:var(--r-inset); }
-  .autonumber-content[data-number-tab=vinyl] { border-top-left-radius:var(--r-inset); }
+  .autonumber-content { flex:1; gap:var(--sp-4); min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; }
   .autonumber-pane { display:flex; flex-direction:column; gap:var(--sp-4); }
-  .autonumber-dialog :global(.number-mode-switch) { display:flex; flex:none; gap:4px; }
-  button.number-mode-tab { position:relative; flex:1; min-height:38px; padding:8px 12px; border:0; border-radius:var(--r-inset); background:transparent; color:var(--muted); font:inherit; font-weight:500; cursor:pointer; }
-  button.number-mode-tab[aria-selected=true] { border-radius:var(--r-inset) var(--r-inset) 0 0; background:var(--bg); color:var(--text); }
-  button.number-mode-tab:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }
-  #number-tracks-tab[aria-selected=true]::after, #number-disc-tab[aria-selected=true]::before, #number-disc-tab[aria-selected=true]::after, #number-vinyl-tab[aria-selected=true]::before { content:''; position:absolute; bottom:0; width:var(--r-inset); height:var(--r-inset); pointer-events:none; }
-  #number-tracks-tab[aria-selected=true]::after, #number-disc-tab[aria-selected=true]::after { right:calc(-1 * var(--r-inset)); background:radial-gradient(circle at 100% 0,transparent calc(var(--r-inset) - .5px),var(--bg) var(--r-inset)); }
-  #number-disc-tab[aria-selected=true]::before, #number-vinyl-tab[aria-selected=true]::before { left:calc(-1 * var(--r-inset)); background:radial-gradient(circle at 0 0,transparent calc(var(--r-inset) - .5px),var(--bg) var(--r-inset)); }
   .autonumber-fields { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:var(--sp-3); }
   .autonumber-options { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:var(--sp-3) var(--sp-4); }
   .autonumber-option { display:flex; align-items:center; justify-content:space-between; gap:var(--sp-2); min-height:44px; color:var(--label); font-size:var(--text-sm); cursor:pointer; }

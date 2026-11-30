@@ -130,19 +130,32 @@ test('generator jobs support roving focus and numbering opens its shared wizard'
 
 
 test('numbering and formatting keep their draft inputs through keyboard tab changes', async ({ page }) => {
+  async function expectBookmark(tab, surface) {
+    const fill = await surface.evaluate(node => getComputedStyle(node).backgroundColor);
+    expect(fill).not.toBe('rgba(0, 0, 0, 0)');
+    await expect(tab).toHaveCSS('background-color', fill);
+    await expect(tab).toHaveCSS('box-shadow', 'none');
+    await expect(tab).toHaveCSS('border-bottom-width', '0px');
+    await expect(tab).toHaveCSS('border-bottom-left-radius', '0px');
+  }
   await page.evaluate(async () => {
     document.getElementById('root').value = '/music';
     await window.tagrex.openLibrary();
   });
+  await expectBookmark(page.locator('.file-view-tabs [aria-selected="true"]'), page.locator('#root-field'));
+  await expect(page.locator('.file-view-tabs [aria-selected="false"]')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
   await page.locator('#ribbon-autonumber').click();
   const numbering = page.getByRole('dialog', { name: /Numbering/ });
   const tracks = numbering.getByRole('tab', { name: 'Autonumber' });
   const disc = numbering.getByRole('tab', { name: 'Disc' });
+  await expectBookmark(tracks, numbering.locator('.ribbon-dialog-fields'));
+  await expect(disc).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
   const firstTrack = numbering.locator('#autonum-start');
   await firstTrack.fill('17');
   await tracks.focus();
   await page.keyboard.press('ArrowRight');
   await expect(disc).toBeFocused();
+  await expectBookmark(disc, numbering.locator('.ribbon-dialog-fields'));
   await expect(numbering.getByRole('tabpanel', { name: 'Disc' })).toBeVisible();
   await expect(firstTrack).toBeHidden();
   await page.keyboard.press('Home');
@@ -154,10 +167,13 @@ test('numbering and formatting keep their draft inputs through keyboard tab chan
   const formatting = page.getByRole('dialog', { name: 'Format fields' });
   const build = formatting.getByRole('tab', { name: 'Build a field' });
   const extract = formatting.getByRole('tab', { name: 'Extract fields' });
+  await expectBookmark(build, formatting.locator('.ribbon-dialog-fields'));
+  await expect(extract).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
   await formatting.locator('#ribbon-format-pattern').fill('A draft value');
   await build.focus();
   await page.keyboard.press('End');
   await expect(extract).toBeFocused();
+  await expectBookmark(extract, formatting.locator('.ribbon-dialog-fields'));
   await expect(formatting.getByRole('tabpanel', { name: 'Extract fields' })).toBeVisible();
   await page.keyboard.press('Home');
   await expect(build).toBeFocused();

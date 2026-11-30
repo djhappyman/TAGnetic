@@ -73,7 +73,11 @@ test('uncached artwork details load without expanding the card or shifting its n
 
 test('Artwork leads a compact anchored checklist; choices persist across close, source changes and imports',async({page})=>{
   await page.locator('#discogs-query').fill('Keep this query');
-  const trigger=page.getByRole('button',{name:'Import fields',exact:true});await trigger.click();
+  const trigger=page.getByRole('button',{name:'Import fields',exact:true});
+  await trigger.hover();
+  await expect(trigger).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(trigger).toHaveCSS('box-shadow', 'none');
+  await trigger.click();
   await expect(popup(page).getByRole('checkbox').first()).toHaveAttribute('id','import-artwork-choice');
   await expect(popup(page).getByRole('checkbox').first()).toBeChecked();
   const triggerBox=await trigger.boundingBox(),box=await popup(page).boundingBox();

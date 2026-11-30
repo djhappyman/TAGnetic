@@ -347,6 +347,9 @@ for (const [command,root,write] of [['ribbon-autonumber','ribbon-number-dialog',
   await page.locator('#'+command).click();
   const dialog = page.locator('#'+root);
   for (const name of ['Cancel',command === 'ribbon-autonumber' ? 'Stage Edits' : 'Stage','Write']) await expect(dialog.getByRole('button',{name,exact:true})).toBeVisible();
+  for (const name of ['Cancel', 'Close dialog']) {
+    await expect(dialog.getByRole('button', { name, exact: true })).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  }
   await page.locator('#'+write).click();
   await expect(dialog).toBeHidden();
   await expect(page.locator('#undo')).toBeEnabled();
@@ -596,13 +599,36 @@ test('numbering options use two columns and short subtitles without a bottom pre
 });
 
 test('valid option updates do not fade the numbering footer and immediate Stage uses the newest request',async({page})=>{
+  await page.evaluate(() => {
+    const [first, second, third] = window.tagrex.tracks;
+    Object.assign(first.tags, { track: '07', tracktotal: '20' });
+    Object.assign(second.tags, { track: '8', tracktotal: '20' });
+    third.tags.track = '9';
+    delete third.tags.tracktotal;
+    window.tagrex.renderTracks();
+  });
+  const cells = page.locator('#tracks-body td[data-field="track"]');
+  await expect(cells).toHaveText(['7/20', '8/20', '9']);
+  await expect(page.locator('#tracks th[data-key="track"]')).toHaveCSS('text-align', 'right');
+  await expect(cells.first()).toHaveCSS('text-align', 'right');
+  await expect(page.locator('#tracks-body td[data-field="title"]').first()).toHaveCSS('text-align', /^(left|start)$/);
+  await cells.first().dblclick();
+  await expect(cells.first()).toHaveAttribute('contenteditable', 'true');
+  await expect(cells.first()).toHaveText('07');
+  await page.keyboard.press('Escape');
+  await expect(cells.first()).toHaveText('7/20');
   await page.locator('#ribbon-select-all').click();await page.locator('#ribbon-autonumber').click();
   const stage=page.locator('#autonum-run');await expect(stage).toBeEnabled();
   await page.locator('#autonum-start').fill('7');
+  await page.locator('#autonum-track-format-control').click();
+  await page.getByRole('option',{name:'001',exact:true}).click();
   await page.locator('#autonum-total-control').click();
   await expect(stage).toBeEnabled();
   await stage.click();await expect(page.locator('#ribbon-number-dialog')).toBeHidden();
-  await expect.poll(()=>page.evaluate(()=>window.tagrex.previewPlan?.changes.map(change=>change.tag_changes.find(edit=>edit.field==='track')?.new))).toEqual(['7','8','9']);
+  await expect(cells).toHaveText(['007/9', '008/9', '009/9']);
+  await expect(cells.first()).toHaveCSS('text-align', 'right');
+  await expect(page.locator('#tracks [data-field="tracktotal"]')).toHaveCount(0);
+  expect(await page.evaluate(() => window.tagrex.tracks.map(track => track.tags.tracktotal))).toEqual(['20', '20', undefined]);
 });
 
 

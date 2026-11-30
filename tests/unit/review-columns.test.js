@@ -12,6 +12,10 @@ test('Staged shows only changed fields in normal order without mutating Files',(
 test('empty and artwork-only plans keep File without unrelated tags',()=>{
   for(const changes of [[],[{tag_changes:[],cover_change:{old:[],new:[{}]}}]])assert.deepEqual(reviewColumns(['file','title'],['file','title','year'],changes),['file']);
 });
+test('a change to the track total alone appears in the Track column',()=>{
+  const changes=[{tag_changes:[{field:'tracktotal',old:'20',new:'22'}]}];
+  assert.deepEqual(reviewColumns(['file','tracktotal'],['file','track'],changes),['file','track']);
+});
 test('last reverts hide columns; null/empty no-ops disappear but invalid drafts remain',()=>{
   const files=['file','title','year','artist'];
   const changes=[{tag_changes:[
