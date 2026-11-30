@@ -207,6 +207,18 @@ test('compact browser tabs have distinct states and a rounded address bar separa
     const metrics=await page.evaluate(()=>{const tab=document.getElementById('files-tab'),other=document.getElementById('staged-tab'),bar=document.getElementById('root-field'),table=document.getElementById('files-view');return {width:tab.offsetWidth,active:getComputedStyle(tab).backgroundColor,inactive:getComputedStyle(other).backgroundColor,radius:getComputedStyle(bar).borderRadius,gap:table.getBoundingClientRect().top-bar.getBoundingClientRect().bottom};});
     expect(metrics.width).toBe(116);expect(metrics.active).not.toBe(metrics.inactive);expect(metrics.radius).toBe('10px');expect(metrics.gap).toBeGreaterThanOrEqual(8);
   }
+  const address = page.locator('#root');
+  const bar = page.locator('#root-field');
+  await page.locator('#root-display').click();
+  await expect(address).toBeFocused();
+  await expect(bar).toHaveCSS('outline-style', 'none');
+  await expect(address).toHaveCSS('outline-style', 'none');
+  const ring = await bar.evaluate(node => {
+    const style = getComputedStyle(node, '::after');
+    return { border: style.borderTopStyle, top: style.top, bottom: style.bottom, left: style.left, right: style.right };
+  });
+  expect(ring).toEqual({ border: 'solid', top: '3px', bottom: '3px', left: '0px', right: '0px' });
+  await address.press('Escape');
   await page.locator('#files-tab').focus();await page.keyboard.press('ArrowRight');await expect(page.locator('#staged-tab')).toHaveAttribute('aria-selected','true');await expect(page.locator('#staged-tab')).toBeFocused();
   await expect(page.locator('#tracks-empty')).toBeVisible();await page.keyboard.press('Home');await expect(page.locator('#files-tab')).toHaveAttribute('aria-selected','true');
 });

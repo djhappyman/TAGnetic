@@ -721,10 +721,15 @@ fn spectral_selection_plays_to_its_end_once_or_repeats_from_its_start() {
             }
             assert!(fixture.player.studio_status(&owner).playing);
         } else {
-            fixture.wait("one-shot playback ends at the selected frame", |player| {
-                let status = player.studio_status(&owner);
-                !status.playing && status.position == point(end)
+            crate::test_support::wait_until("one-shot playback stops", || {
+                // Drive the fake device in blocks so playback progress does not
+                // depend on the host waking this test once per audio frame.
+                for _ in 0..64 {
+                    pcm(&mut fixture.studio);
+                }
+                !fixture.player.studio_status(&owner).playing
             });
+            assert_eq!(fixture.player.studio_status(&owner).position, point(end));
         }
     }
     fixture.drain();

@@ -20,8 +20,8 @@ use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::flac::FlacFile;
 use lofty::id3::v1::Id3v1Tag;
 use lofty::id3::v2::{
-    BinaryFrame, CommentFrame, ExtendedTextFrame, Frame, FrameId, Id3v2Tag, Id3v2Version,
-    TextInformationFrame, TimestampFrame,
+    AttachedPictureFrame, BinaryFrame, CommentFrame, ExtendedTextFrame, Frame, FrameFlags, FrameId,
+    Id3v2Tag, Id3v2Version, TextInformationFrame, TimestampFrame,
 };
 use lofty::iff::aiff::{AiffFile, AiffTextChunks};
 use lofty::iff::wav::{RiffInfoList, WavFile};
@@ -3569,6 +3569,14 @@ impl TagEngine {
                     .map(cover_from_picture)
                     .collect());
             }
+            if tag.tag_type() == TagType::Id3v2 && !tag.pictures().is_empty() {
+                if let Some(covers) = raw_id3v2_block(path, tagged.file_type())?
+                    .as_deref()
+                    .and_then(id3v2_cover_frames)
+                {
+                    return Ok(covers);
+                }
+            }
             Ok(tag.pictures().iter().map(cover_from_picture).collect())
         })
     }
@@ -3667,6 +3675,48 @@ fn cover_from_picture(picture: &Picture) -> CoverArt {
         kind: CoverKind::from_picture_type(picture.pic_type()),
         description: picture.description().unwrap_or_default().to_string(),
     }
+}
+
+/// Read the pictures in a plain ID3v2.3 or ID3v2.4 block in their stored order.
+/// Lofty coalesces identical frames while parsing a tag, even though its
+/// picture writer can emit both. Undo needs the sequence actually on disk.
+/// Other encodings keep the normal parser, which handles their format flags.
+fn id3v2_cover_frames(block: &[u8]) -> Option<Vec<CoverArt>> {
+    let header = block.get(..10)?;
+    if !header.starts_with(b"ID3") || header[5] & 0xC0 != 0 {
+        return None;
+    }
+    let version = match header[3] {
+        3 => Id3v2Version::V3,
+        4 => Id3v2Version::V4,
+        _ => return None,
+    };
+    let mut frames = block.get(10..10 + syncsafe_u32(&header[6..10]) as usize)?;
+    let mut covers = Vec::new();
+    while frames.first().is_some_and(|byte| *byte != 0) {
+        let frame = frames.get(..10)?;
+        if !frame[..4]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return None;
+        }
+        let length = match version {
+            Id3v2Version::V4 => syncsafe_u32(&frame[4..8]),
+            _ => u32::from_be_bytes(frame[4..8].try_into().ok()?),
+        } as usize;
+        let (mut body, remaining) = frames.get(10..)?.split_at_checked(length)?;
+        frames = remaining;
+        if &frame[..4] == b"APIC" {
+            if frame[9] != 0 {
+                return None;
+            }
+            let frame =
+                AttachedPictureFrame::parse(&mut body, FrameFlags::default(), version).ok()?;
+            covers.push(cover_from_picture(&frame.picture));
+        }
+    }
+    Some(covers)
 }
 
 fn picture_from_cover(cover: &CoverArt) -> Picture {

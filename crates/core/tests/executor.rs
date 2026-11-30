@@ -368,6 +368,57 @@ fn embeds_cover_and_undo_removes_it() {
     assert_eq!(TagEngine::read_cover(&track).unwrap(), None);
 }
 
+#[test]
+fn mp3_undo_distinguishes_a_saved_duplicate_cover_from_a_later_removal() {
+    use tagrex_core::journal::SqliteJournal;
+    use tagrex_core::model::{CoverArt, CoverKind};
+    use tagrex_core::plan::CoverChange;
+
+    let dir = TempDir::new("undo-duplicate-cover");
+    let track = id3v23_mp3(&dir, "track.mp3", "Original");
+    let image = |kind, byte| CoverArt {
+        mime: "image/png".into(),
+        data: vec![0x89, 0x50, 0x4e, 0x47, byte].into(),
+        kind,
+        description: String::new(),
+    };
+    let other = image(CoverKind::Other, 1);
+    let old = vec![image(CoverKind::Front, 2), other.clone()];
+    let new = vec![other.clone(), other.clone()];
+    TagEngine::write_covers(&track, &old).unwrap();
+    let mut plan = set_artist(&track, Some("Original"), Some("Applied"));
+    plan.changes[0].cover_change = Some(CoverChange {
+        old: old.clone(),
+        new: new.clone(),
+    });
+
+    let database = dir.path().join("journal.sqlite");
+    let batch_id = {
+        let mut journal = SqliteJournal::open(&database).unwrap();
+        Executor::apply(&plan, &mut journal, &roots(dir.path()))
+            .unwrap()
+            .id
+    };
+    let mut journal = SqliteJournal::open(&database).unwrap();
+    TagEngine::write_covers(&track, &[other]).unwrap();
+    let before_refusal = std::fs::read(&track).unwrap();
+    assert!(matches!(
+        Executor::undo(&mut journal, batch_id, &roots(dir.path())),
+        Err(PlanError::ChangedSinceApplied(path)) if path == track
+    ));
+    assert_eq!(std::fs::read(&track).unwrap(), before_refusal);
+    assert!(journal.batch(batch_id).unwrap().is_some());
+
+    TagEngine::write_covers(&track, &new).unwrap();
+    Executor::undo(&mut journal, batch_id, &roots(dir.path())).unwrap();
+    assert_eq!(TagEngine::read_covers(&track).unwrap(), old);
+    assert_eq!(
+        TagEngine::read(&track).unwrap().tags[&TagField::Artist],
+        "Original"
+    );
+    assert!(journal.batch(batch_id).unwrap().is_none());
+}
+
 /// #47: stripping a tag block goes through the executor like any other change —
 /// the other blocks survive it, and undo puts the stripped one back with what it
 /// held. ID3v1 beside ID3v2 is the case that matters: it is the pair most files

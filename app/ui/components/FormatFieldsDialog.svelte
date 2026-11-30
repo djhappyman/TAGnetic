@@ -105,20 +105,20 @@
       <Button variant="ghost" size="icon-sm" disabled={working} aria-label="Close dialog" onclick={close}><X size={17}/></Button>
     </div>
     <Tabs value={kind} onValueChange={chooseTab} style="display: contents">
-      <TabsList class="format-mode-switch" aria-label="Format operation">
+      <TabsList class="ribbon-dialog-tabs" aria-label="Format operation">
         <TabsTab value="build" disabled={working}>
           {#snippet render({ props })}
-            <button {...props} class="format-mode-tab" id="format-build-tab" aria-controls="format-fields-panel" type="button" disabled={working}>Build a field</button>
+            <button {...props} class="ribbon-dialog-tab" id="format-build-tab" aria-controls="format-fields-panel" type="button" disabled={working}>Build a field</button>
           {/snippet}
         </TabsTab>
         <TabsTab value="extract" disabled={working}>
           {#snippet render({ props })}
-            <button {...props} class="format-mode-tab" id="format-extract-tab" aria-controls="format-fields-panel" type="button" disabled={working}>Extract fields</button>
+            <button {...props} class="ribbon-dialog-tab" id="format-extract-tab" aria-controls="format-fields-panel" type="button" disabled={working}>Extract fields</button>
           {/snippet}
         </TabsTab>
       </TabsList>
     </Tabs>
-    <div id="format-fields-panel" class="ribbon-dialog-fields format-fields-content" data-format-kind={kind} role="tabpanel" aria-labelledby={kind === 'build' ? 'format-build-tab' : 'format-extract-tab'}>
+    <div id="format-fields-panel" class="ribbon-dialog-fields format-fields-content" role="tabpanel" aria-labelledby={kind === 'build' ? 'format-build-tab' : 'format-extract-tab'}>
       <label class="ribbon-field"><span>{kind === 'build' ? 'Apply to' : 'Pull from'}</span>
         {#if kind === 'build'}
           <NativeSelect id="ribbon-format-field" bind:value={field} disabled={working}>
@@ -161,7 +161,7 @@
     <span id="format-stage-help" class="sr-only">Add these changes to Staged. Review them before using Apply to save your files.</span>
     <div class="ribbon-tool-footer">
       <Button variant="ghost" disabled={working} onclick={close}>Cancel</Button>
-      <div><Button id="ribbon-format-write" variant="ghost" data-tooltip="Bypass staging and write changes immediately." data-tooltip-delay="1200" aria-describedby="format-write-help" disabled={!canStage} onclick={() => submit('write')}>Write</Button><Button id="ribbon-format-stage" data-tooltip="Add these changes to Staged. Review them before using Apply to save your files." data-tooltip-delay="1600" aria-describedby="format-stage-help" disabled={!canStage} onclick={() => submit('stage')}>Stage Edits</Button></div>
+      <div><Button id="ribbon-format-write" variant="secondary" data-tooltip="Bypass staging and write changes immediately." data-tooltip-delay="1200" aria-describedby="format-write-help" disabled={!canStage} onclick={() => submit('write')}>Write</Button><Button id="ribbon-format-stage" data-tooltip="Add these changes to Staged. Review them before using Apply to save your files." data-tooltip-delay="1600" aria-describedby="format-stage-help" disabled={!canStage} onclick={() => submit('stage')}>Stage Edits</Button></div>
     </div>
   </div>
 </ControllerDialog>
@@ -169,18 +169,7 @@
 <style>
   .format-fields-dialog.modal { --controller-modal-width:560px; height:min(470px,calc(100dvh - 48px)); gap:0; overflow:hidden; }
   .ribbon-tool-header { flex:none; margin-bottom:var(--sp-4); }
-  .format-fields-dialog :global(.format-mode-switch) { display:flex; flex:none; gap:4px; }
-  button.format-mode-tab { position:relative; flex:1; min-height:38px; padding:8px 12px; border:0; border-radius:var(--r-inset) var(--r-inset) 0 0; background:transparent; color:var(--muted); font:inherit; font-weight:500; cursor:pointer; }
-  button.format-mode-tab[aria-selected=true] { background:var(--bg); color:var(--text); }
-  #format-build-tab[aria-selected=true]::after, #format-extract-tab[aria-selected=true]::before { content:''; position:absolute; bottom:0; width:var(--r-inset); height:var(--r-inset); pointer-events:none; }
-  #format-build-tab[aria-selected=true]::after { right:calc(-1 * var(--r-inset)); background:radial-gradient(circle at 100% 0,transparent calc(var(--r-inset) - .5px),var(--bg) var(--r-inset)); }
-  #format-extract-tab[aria-selected=true]::before { left:calc(-1 * var(--r-inset)); background:radial-gradient(circle at 0 0,transparent calc(var(--r-inset) - .5px),var(--bg) var(--r-inset)); }
-  button.format-mode-tab[aria-selected=false] { border-radius:var(--r-inset); }
-  button.format-mode-tab:hover:not(:disabled) { color:var(--text); }
-  button.format-mode-tab:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }
-  .format-fields-content { flex:1; min-height:0; gap:var(--sp-3); border-radius:0 0 var(--r-inset) var(--r-inset); }
-  .format-fields-content[data-format-kind=build] { border-top-right-radius:var(--r-inset); }
-  .format-fields-content[data-format-kind=extract] { border-top-left-radius:var(--r-inset); }
+  .format-fields-content { flex:1; min-height:0; gap:var(--sp-3); }
   .format-fields-content > .ribbon-field { flex:none; }
   .format-result { display:flex; flex:1; flex-direction:column; gap:var(--sp-2); min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; }
   .format-result-label { font-size:var(--text-xs); color:var(--muted); }

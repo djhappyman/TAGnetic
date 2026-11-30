@@ -155,6 +155,14 @@ test('fixed sidebar ignores boundary drags without repainting table rows or savi
 test('Transformation library floats over the editor and scrolls to the last preset',async({page})=>{
  await page.goto('http://tagrex.test/app/ui/index.html');await expect.poll(()=>page.evaluate(()=>!!window.tagrex)).toBe(true);await openTagSource(page,'transformations');
  await expect(page.locator('#dock-module-transformations')).toHaveCount(0);await expect(page.locator('#groups-menu')).toBeVisible();
+ const checklist = page.locator('#groups-menu');
+ await expect(checklist.locator('.transform-group-heading')).toHaveText(['Your presets', 'Built-in']);
+ await expect(checklist.locator('.transform-group-heading + .transform-group-heading')).toHaveCount(1);
+ await expect(checklist.getByRole('button', { name: 'Clean up spaces', exact: true })).toBeVisible();
+ await expect(checklist.locator('.transform-preset-label').first()).toHaveCSS('border-top-width', '0px');
+ await expect(checklist.locator('.preset-row').first()).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+ await expect(checklist.locator('.preset-icon use')).toHaveCount(2);
+ await expect(checklist.locator('.preset-check[data-builtin="true"] input:checked')).toHaveCount(0);
  await page.evaluate(async()=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));await Promise.all(document.getAnimations().map(animation=>animation.finished.catch(()=>{})));});
  const editor=await page.locator('#editor-field-title').boundingBox();
  await page.locator('#transform-add').click();

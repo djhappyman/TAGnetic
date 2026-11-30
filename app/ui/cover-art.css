@@ -21,7 +21,7 @@ body .mode-col button.cover-empty-target:disabled { cursor:default; }
 .cover-lightbox-stage { position:absolute; inset:48px; min-height:0; min-width:0; border-radius:var(--r-media); background:transparent; display:grid; place-content:center; }
 .cover-lightbox-stage .aw-viewer { background:transparent; }
 .cover-lightbox-stage .aw-viewer .aw-surface { overflow:visible; }
-.cover-lightbox > [data-slot="dialog-close"] { top:16px; right:16px; background:var(--panel); color:var(--text); }
+.cover-lightbox > [data-slot="dialog-close"] { top:16px; right:16px; color:var(--text); }
 @media(max-width:600px), (max-height:500px) { .cover-lightbox-stage { inset:48px 16px 16px; } }
 .mode-col #cover-well.dragover .cover-main-image,
 body .mode-col #cover-well.dragover button.cover-empty-target { outline:2px dashed var(--accent); outline-offset:3px; }

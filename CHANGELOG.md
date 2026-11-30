@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-11-30
+
+- **Join Studio.** Edit fades and crossfades directly on the waveform with
+  adjustable curves. Detailed waveforms stay aligned when zooming, respond
+  during the drag, and keep the viewport steady as edits settle. Click a join
+  to audition it, or use its magnifier to switch between the join and overview.
+- **Artwork.** The cover viewer opens and moves more smoothly. Undo and Redo
+  restore the exact artwork set and refresh the editor after each operation.
+- **Track list and dialogs.** Track numbers are right-aligned and show tagged
+  totals in the same column. Dialog tabs and controls have quieter styling,
+  column resize handles stay visible, and the folder field has a full-width
+  focus outline.
+- **Transformations.** Built-in presets are always visible with icons and
+  alternating row shading. Toggling a preset keeps scroll position and focus.
+  Opening a rule scrolls just enough to show it within the panel.
+
 ## [1.5.2] - 2026-11-29
 
 - **Join Studio.** Arrange multiple recordings in the Audio Studio timeline.

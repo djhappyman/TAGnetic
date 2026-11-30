@@ -333,6 +333,12 @@ test('sidebar New opens a draft preset without changing the saved library',async
 
 test('Add enables a built-in in the chain without opening the editor or writing files',async({page})=>{
   await openTagSource(page,'transformations');
+  const checklist = page.locator('#groups-menu');
+  await expect(checklist.locator('.preset-row[data-builtin="true"] .transform-preset-label')).toHaveText(['Clean up spaces', 'Lowercase file names']);
+  const custom = checklist.getByRole('button', { name: 'Upper titles', exact: true });
+  const firstBuiltIn = checklist.getByRole('button', { name: 'Clean up spaces', exact: true });
+  expect((await custom.boundingBox()).y).toBeLessThan((await firstBuiltIn.boundingBox()).y);
+  await expect(firstBuiltIn.locator('.preset-icon use')).toHaveAttribute('href', '#i-sliders');
   await page.locator('#transform-add').click();
   const builtin=page.locator('.transform-library-preset[data-builtin="true"]').first();
   const name=await builtin.innerText();
@@ -345,6 +351,7 @@ test('Add enables a built-in in the chain without opening the editor or writing 
   expect(await calls(page,'apply_plan')).toBe(0);
   await row.getByRole('checkbox').uncheck();
   await expect(row.getByRole('checkbox')).not.toBeChecked();
+  await expect(firstBuiltIn).toBeVisible();
 });
 
 test('transformation table sits above fields, resizes without reflowing the library, and remembers its height',async({page})=>{
@@ -384,6 +391,14 @@ test('internal fades and overlay scrollbar track overflow without moving content
   const rail=page.locator('#transform-block > .inspector-scrollbar.is-vertical');
   await expect(rail).toHaveClass(/is-active/);
   expect(await port.evaluate(n=>({port:n.clientWidth,rows:document.getElementById('groups-menu').clientWidth}))).toEqual(widths);
+  const thumb = await rail.locator('.table-scrollbar-thumb').boundingBox();
+  const middle = await port.evaluate(node => node.scrollTop);
+  await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2 - 10, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(() => port.evaluate(node => node.scrollTop)).toBeLessThan(middle);
+  await page.locator('#transform-collapse').hover();
   await port.evaluate(n=>n.scrollTop=n.scrollHeight);
   await expect(port).toHaveAttribute('data-fade-bottom','false');
   await expect(rail).not.toHaveClass(/is-active/);
@@ -391,6 +406,49 @@ test('internal fades and overlay scrollbar track overflow without moving content
   expect(await port.evaluate(n=>getComputedStyle(n).scrollbarWidth)).toBe('none');
   await expect(page.locator('#editor-field-title')).toHaveValue('Keep my raw draft');
   expect(await plan(page)).toEqual(before);
+});
+
+test('enabling a transformation preserves the mini table and its scroll position', async ({ page }) => {
+  const port = page.locator('#transform-scroll');
+  await page.locator('#transform-resize').press('Home');
+  await port.hover();
+  await page.mouse.wheel(0, 58);
+  await expect.poll(() => port.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+  await waitForScrollIdle(port);
+
+  const row = port.locator('.preset-row').filter({ has: page.getByRole('button', { name: 'Append title mark', exact: true }) });
+  const details = row.getByRole('button');
+  const checkbox = row.getByRole('checkbox');
+  await details.click();
+  await expect(details).toHaveAttribute('aria-expanded', 'true');
+  await expect(port.locator('.transform-rule-details:visible li')).toHaveCount(1);
+  await checkbox.focus();
+  await waitForScrollIdle(port);
+  const scrollBefore = await port.evaluate(node => node.scrollTop);
+  expect(scrollBefore).toBeGreaterThan(0);
+  await checkbox.evaluate(node => { window.keptTransformationCheckbox = node; });
+  await page.keyboard.press('Space');
+  await expect(checkbox).toBeChecked();
+  await changed(page);
+  await expect(details).toHaveAttribute('aria-expanded', 'true');
+  await expect(checkbox).toBeFocused();
+  expect(await port.evaluate(node => node.scrollTop)).toBe(scrollBefore);
+  expect(await checkbox.evaluate(node => node === window.keptTransformationCheckbox)).toBe(true);
+});
+
+test('opening rules at the bottom of the mini table reveals them inside the table', async ({ page }) => {
+  const port = page.locator('#transform-scroll');
+  const outer = page.locator('#subtab-editor .editor-scroll');
+  await page.locator('#transform-resize').press('Home');
+  await port.hover();
+  await page.mouse.wheel(0, 500);
+  await expect.poll(() => port.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBe(0);
+  const outerBefore = await outer.evaluate(node => node.scrollTop);
+
+  await port.getByRole('button', { name: 'Lowercase file names', exact: true }).click();
+  const rule = port.locator('.transform-rule-details:visible li');
+  await expect(rule).toBeInViewport({ ratio: 1 });
+  expect(await outer.evaluate(node => node.scrollTop)).toBe(outerBefore);
 });
 
 test('the combined editor scrolls under fixed tabs with fades on both edges',async({page})=>{

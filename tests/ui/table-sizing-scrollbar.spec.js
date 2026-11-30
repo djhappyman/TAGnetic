@@ -51,11 +51,18 @@ test('rows fill spare viewport width while data columns retain their chosen widt
 
 test('manual columns can be very narrow or wider than the old auto-fit cap',async({page})=>{
   const header=page.locator('#tracks th[data-sort="file"]');
-  let grip=await header.locator('.col-resize').boundingBox();
+  const handle=header.locator('.col-resize');
+  const colour=()=>handle.evaluate(node=>getComputedStyle(node,'::after').backgroundColor);
+  await page.mouse.move(0,0);
+  const resting=await colour();
+  expect(resting).not.toBe('rgba(0, 0, 0, 0)');
+  await handle.hover();
+  expect(await colour()).not.toBe(resting);
+  let grip=await handle.boundingBox();
   await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2);await page.mouse.down();
   await page.mouse.move(grip.x-200,grip.y+grip.height/2);await page.mouse.up();
   expect((await header.boundingBox()).width).toBeLessThanOrEqual(24);
-  grip=await header.locator('.col-resize').boundingBox();
+  grip=await handle.boundingBox();
   await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2);await page.mouse.down();
   await page.mouse.move(grip.x+650,grip.y+grip.height/2);await page.mouse.up();
   expect((await header.boundingBox()).width).toBeGreaterThan(600);

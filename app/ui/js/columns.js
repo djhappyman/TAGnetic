@@ -49,7 +49,7 @@ const COLUMN_MIN_WIDTH = 20;
 function allColumnKeys() {
   return [...new Set([
     ...STANDARD_COLUMN_ORDER,
-    ...EXTENDED_FIELDS.map(([key]) => key),
+    ...EXTENDED_FIELDS.filter(([key]) => key !== 'tracktotal').map(([key]) => key),
     ...Object.keys(KNOWN_CUSTOM_LABELS).map(key => 'custom:' + key),
     ...VIRTUAL_COLUMNS.map(([key]) => key),
     ...customColumns.map((c) => customColumnKey(c.id)),
@@ -686,8 +686,9 @@ function loadColumns() {
   const saved = readStoredJson(COLUMNS_STORAGE_KEY);
   if (!Array.isArray(saved) || !saved.length) return;
   const known = new Set(allColumnKeys());
-  const cols = saved.filter((k) => known.has(k) && k !== "file");
-  cols.unshift("file");
+  // A saved standalone total becomes Track if the layout had hidden Track.
+  const restored = saved.includes('track') ? saved : saved.map(key => key === 'tracktotal' ? 'track' : key);
+  const cols = ["file", ...new Set(restored.filter(key => known.has(key) && key !== "file"))];
   if (cols.length > 1 || saved.includes("file")) setVisibleColumns(cols);
 }
 

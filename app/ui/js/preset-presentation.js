@@ -34,6 +34,16 @@ const examples = {
   'ftp format': 'Björk Jóga',
 };
 
+const builtinIcons = new Map([
+  ['standard values', 'sliders'], ['discogs cleanup', 'db'], ['normalize english', 'rename'],
+  ['general latin', 'doc'], ['no dash', 'eraser'], ['no underscore', 'eraser'],
+  ['lower case', 'rename'], ['file extension', 'doc'], ['ftp format', 'folder'],
+]);
+
+export function presetIcon(group) {
+  return group.builtin ? builtinIcons.get(group.name.toLowerCase()) ?? 'lock' : 'presets';
+}
+
 export function presetExample(group) {
   return (group?.builtin && examples[group.name.toLowerCase()]) || 'Blue Moon';
 }

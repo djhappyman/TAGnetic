@@ -8,7 +8,7 @@ import { workingField, patchCellText, retireRevertedRawFields } from './js/worki
 import { captureFileOrder, restoreFileOrder } from "./js/file-order.js";
 import { interpretQueryText } from './js/query-language.js';
 import { connectRibbonActions } from './js/ribbon-actions.js';
-import { formatNumber } from './js/number-format.js';
+import { formatNumber, formatTrackNumber } from './js/number-format.js';
 import { indexedMovableDirections, movableDirections, shiftSelectedOrder } from './js/row-order.js';
 import { createApplyFeedback } from './js/apply-feedback.js';
 import { initStaging, renderStaging } from "./js/staging.js";
@@ -437,6 +437,7 @@ function fieldValue(track, key) {
   const derived = virtualCellText(track, key, edits.get(track.path));
   if (derived !== null) return derived;
   if (customColumnOf(key)) return customColumnValue(key, track.path);
+  if (key === 'track') return formatTrackNumber(tag(track, 'track'), tag(track, 'tracktotal'));
   return formatNumber(track.tags[key] || "", key);
 }
 
@@ -904,8 +905,16 @@ function buildTrackRow(track, groupKey) {
     td.dataset.path = track.path;
     td.dataset.field = field;
     td.dataset.original = original;
-    td.textContent = formatNumber(value, field);
-    if (edited && value !== original) td.classList.add("dirty");
+    if (field === 'track') {
+      td.classList.add('track-number-cell');
+      const savedTotal = tag(track, 'tracktotal');
+      const total = pending?.get('tracktotal') ?? savedTotal;
+      td.textContent = formatTrackNumber(value, total);
+      td.classList.toggle('dirty', value !== original || total !== savedTotal);
+    } else {
+      td.textContent = formatNumber(value, field);
+      if (edited && value !== original) td.classList.add("dirty");
+    }
     tr.appendChild(td);
   }
   return decorateTrackArtwork(tr, track);
@@ -933,7 +942,10 @@ function fillDiffRow(tr, track) {
         td.className = "position-cell";
         td.textContent = derived;
       } else {
-        td.textContent = tag(track, field);
+        td.textContent = field === 'track'
+          ? formatTrackNumber(tag(track, field), tag(track, 'tracktotal'))
+          : tag(track, field);
+        if (field === 'track') td.classList.add('track-number-cell');
         if (automatic) markLiveEditable(td,track,field);
       }
       tr.appendChild(td);
@@ -959,6 +971,7 @@ function fillDiffRow(tr, track) {
     const cell = diffCell(change, field, track);
     const td = document.createElement("td");
     td.className = cell.cls;
+    if (field === 'track') td.classList.add('track-number-cell');
     if (cell.title) td.title = cell.title;
     td.textContent = cell.text;
     if (automatic) markLiveEditable(td,track,field);
@@ -1937,16 +1950,21 @@ function patchMountedFields(keys = null, {rawInput = true} = {}) {
     for (const [index, field] of columns.entries()) {
       if (field === 'file' || customColumnOf(field)) continue;
       const cell = row.cells[index + TABLE_DATA_COLUMN_OFFSET]; if (!cell) continue;
-      if (fields && !fields.has(field) && !(field==='position' && ['track','disc','media'].some(key=>fields.has(key)))) continue;
+      if (fields && !fields.has(field) && !(field === 'track' && fields.has('tracktotal')) &&
+          !(field==='position' && ['track','disc','media'].some(key=>fields.has(key)))) continue;
       const derived = virtualCellText(track, field, edits.get(path));
       if (derived !== null) { patchCellText(cell, derived); continue; }
       const projected = workingField(path, field);
-      const presentation = change ? diffCell(change, field, track) : { text: formatNumber(projected.value, field), cls: projected.dirty ? 'dirty' : '' };
+      const total = field === 'track' ? workingField(path, 'tracktotal') : null;
+      const display = total ? formatTrackNumber(projected.value, total.value) : formatNumber(projected.value, field);
+      const dirty = projected.dirty || total?.dirty;
+      const presentation = change ? diffCell(change, field, track) : { text: display, cls: dirty ? 'dirty' : '' };
       // The raw overlay wins until native validation returns. Computed output
       // remains separate while the active editor owns its raw text.
-      if (keys && rawInput && projected.raw !== undefined) {
-        presentation.text = projected.raw;
-        presentation.cls = projected.invalid ? 'error' : projected.dirty ? `dirty${projected.raw === '' ? ' cleared' : ''}` : '';
+      if (keys && rawInput && (projected.raw !== undefined || total?.raw !== undefined)) {
+        presentation.text = total ? display : projected.raw;
+        presentation.cls = projected.invalid || total?.invalid ? 'error'
+          : dirty ? `dirty${presentation.text === '' ? ' cleared' : ''}` : '';
       }
       patchCellText(cell, presentation.text, stagedView ? presentation.old : '');
       const classes = presentation.cls.split(' ');
@@ -2263,6 +2281,22 @@ function diffDir(path) {
 // The state + text of one field cell for one file: unchanged | dirty | error |
 // cleared. `track` supplies the current value for an unchanged cell.
 function diffCell(change, field, track) {
+  const cell = tagDiffCell(change, field, track);
+  if (field !== 'track') return cell;
+  const total = tagDiffCell(change, 'tracktotal', track);
+  const text = formatTrackNumber(cell.text, total.text);
+  if (cell.old === undefined && total.old === undefined) {
+    return { text, cls: text ? 'unchanged' : 'unchanged empty' };
+  }
+  const old = formatTrackNumber(cell.old ?? cell.text, total.old ?? total.text);
+  const error = cell.cls === 'error' ? cell : total.cls === 'error' ? total : null;
+  if (error) return { text, old, cls: 'error', title: error.title };
+  return text
+    ? { text, old, cls: 'dirty', title: msg('app.was', { old: old || '∅' }) }
+    : { text, old, cls: 'dirty cleared', title: msg('app.clearedWas', { old }) };
+}
+
+function tagDiffCell(change, field, track) {
   const tc = (change.tag_changes || []).find((t) => t.field === field);
   const current = track ? (track.tags[field] || "") : "";
   if (!tc) return { text: current, cls: "unchanged" + (current ? "" : " empty") };
@@ -3123,7 +3157,8 @@ async function undo() {
     endHistoryProgress(outcome, activityError);
     undoing = false;
     releaseMutationSurfaces();
-    syncRibbonSelection();
+    if (outcome === "success") syncSelectionUI({ refreshGrid: false });
+    else syncRibbonSelection();
     resumeAutomaticTransformPreview({ dismiss: !hasLiveInputs() });
   }
 }
@@ -3162,7 +3197,8 @@ async function redo() {
     endHistoryProgress(outcome, activityError);
     undoing = false;
     releaseMutationSurfaces();
-    syncRibbonSelection();
+    if (outcome === "success") syncSelectionUI({ refreshGrid: false });
+    else syncRibbonSelection();
     resumeAutomaticTransformPreview({dismiss:!hasLiveInputs()});
     await refreshHistory();
   }

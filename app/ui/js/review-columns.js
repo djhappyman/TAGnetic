@@ -3,7 +3,7 @@
 export function reviewColumns(files, available, changes) {
   const changed = new Set(changes.flatMap(change => (change.tag_changes || [])
     .filter(field => field.invalid || (field.old ?? '') !== (field.new ?? ''))
-    .map(field => field.field)));
+    .map(({field}) => field === 'tracktotal' ? 'track' : field)));
   return [...new Set(['file', ...files, ...available, ...[...changed].sort()])]
     .filter(key => key === 'file' || changed.has(key));
 }

@@ -9,16 +9,23 @@ import { presetLabel } from './chain.js';
 import { openPresetEditor, openNewPreset } from './presets.js';
 
 // The sidebar configures the chain; Staged is its only results surface.
-export function createTransformationWorkbench({ rerender, isActive, enable }) {
-  initTransformationPane(el('transform-block'),el('transform-scroll'),el('transform-resize'));
+export function createTransformationWorkbench({ rerender, enable }) {
+  const port = el('transform-scroll');
+  initTransformationPane(el('transform-block'),port,el('transform-resize'));
   let selected = null;
-  const added = new Set();
   const identity = group => `${!!group.builtin}:${group.name}`;
   const groups = () => [...actionGroups, ...builtinGroups];
   const isInspected = group => identity(group) === selected;
   const targetLabel = key => key === 'tags' ? t('chain.scopeAll') : key === 'filename' ? t('presets.target.file') : key === 'fileext' ? t('presets.target.extension') : fieldLabel(key);
-  function matches(group) { return !group.builtin || isActive(group) || added.has(identity(group)); }
-  function inspect(group) { selected = isInspected(group) ? null : identity(group); rerender(); }
+  function inspect(group, details) {
+    selected = isInspected(group) ? null : identity(group);
+    rerender();
+    if (!selected) return;
+    // Reveal clipped rules in this scrollport without moving the editor around it.
+    const view = port.getBoundingClientRect(), rules = details.getBoundingClientRect();
+    const overflow = rules.top < view.top ? rules.top - view.top : Math.min(rules.top - view.top, rules.bottom - view.bottom);
+    if (rules.top < view.top || overflow > 0) port.scrollTop += overflow;
+  }
   function renderDetails(group) {
     const details = document.createElement('div'); details.className = 'transform-rule-details';
     const rules = document.createElement('ol');
@@ -46,7 +53,7 @@ export function createTransformationWorkbench({ rerender, isActive, enable }) {
         const button = createComponentElement('button', {variant:'ghost',size:'sm'});
         button.type = 'button'; button.className = 'transform-library-preset'; button.dataset.builtin = String(!!group.builtin); button.textContent = presetLabel(group);
         button.addEventListener('click', () => {
-          added.add(identity(group)); selected = identity(group); closeLibrary(); enable(group);
+          selected = identity(group); closeLibrary(); enable(group);
         });
         list.append(button);
       }
@@ -94,5 +101,5 @@ export function createTransformationWorkbench({ rerender, isActive, enable }) {
     closeOptions();
     openPresetEditor(groups().find(isInspected)?.name);
   });
-  return { inspect, refresh, matches, isInspected, renderDetails };
+  return { inspect, refresh, isInspected, renderDetails };
 }

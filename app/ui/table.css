@@ -4,6 +4,7 @@ body #files-view { border:0; border-radius:0; contain:layout paint; container-ty
 body #tracks { border:0; border-spacing:0; }
 body #tracks thead th { padding:4px 8px; height:25px; font-family:var(--font-ui); font-weight:500; letter-spacing:normal; text-transform:none; background:var(--panel); border:0; border-bottom:1px solid var(--border); }
 body #tracks tbody td { padding:2px 8px; border:0; line-height:var(--lh-tight); }
+body #tracks :is(th[data-key='track'], td.track-number-cell) { text-align:right; font-variant-numeric:tabular-nums; }
 body #tracks tbody tr[data-path]:not(.selected):not(:hover):is([aria-rowindex$='0'],[aria-rowindex$='2'],[aria-rowindex$='4'],[aria-rowindex$='6'],[aria-rowindex$='8']) td:not(.dirty):not(.error):not(.sheet-range) { background:color-mix(in srgb,var(--text) 4%,var(--bg)); }
 body #tracks tbody tr:hover { background:var(--row-hover); }
 body #tracks td.group-cell { padding:3px 8px; border:0; background:color-mix(in srgb,var(--accent) 13%,var(--bg)); font-weight:600; overflow:visible; }
@@ -91,7 +92,7 @@ body.diffing #tracks tbody tr.selected td:not(.dirty):not(.error) { background:v
 body.diffing #tracks tbody tr.selected:hover td:not(.dirty):not(.error) { background:var(--row-sel-hover); }
 body #tracks .col-resize::after { background:color-mix(in srgb,var(--text) 13%,transparent); }
 body #tracks .col-resize:hover::after,
-body.resizing-col #tracks .col-resize::after { background:color-mix(in srgb,var(--text) 35%,transparent); }
+body.resizing-col #tracks .col-resize::after { background:color-mix(in srgb,var(--text) 40%,transparent); }
 body #columns-menu.columns-at-pointer { position:fixed; right:auto; z-index:80; width:264px; min-width:0; max-width:calc(100vw - 16px); overflow:visible; }
 body #columns-menu .controller-popover-content { display:flex; flex-direction:column; max-height:var(--column-menu-height,calc(100dvh - 16px)); overflow:hidden; }
 body #columns-menu .column-fit-options { flex:none; padding:0 0 5px; margin-bottom:4px; border-bottom:1px solid var(--border); }
@@ -136,31 +137,37 @@ body.staged-view #tracks tbody tr[data-path] > td.file:not(.dirty),
 body.staged-view #tracks tbody tr[data-path] > td.position-cell { color:var(--muted); opacity:.65; }
 body.staged-view #tracks tbody tr[data-path] > td:is(.dirty,.error) { opacity:1; }
 
-/* Browser tab silhouette: compact tabs on the dark chrome, with the active
-   tab joining the lighter folder bar through inverse lower corners. */
+/* The selected view sits on a bookmark with the same fill as the folder field. */
 body .files-col .file-view-tabs {
   display:flex; align-items:end; flex:none; gap:4px; height:36px;
-  padding:4px 8px 0; background:var(--panel); isolation:isolate;
+  padding:4px 8px 0; background:var(--panel);
 }
 body .files-col .file-view-tabs button[data-slot='button'] {
   position:relative; display:flex; justify-content:flex-start; gap:8px;
   flex:0 0 auto; width:max-content; max-width:none; min-width:116px; white-space:nowrap;
   height:32px; min-height:32px; padding:0 14px;
-  border:0; border-radius:10px 10px 0 0; box-shadow:none;
-  background:color-mix(in srgb,var(--panel) 88%,black); color:var(--muted); transform:none;
+  border:0; border-radius:var(--r-compact); box-shadow:none;
+  background:transparent; color:var(--muted);
   font-family:var(--font-ui); font-size:var(--type-body-size); font-weight:var(--fw-medium);
 }
-body .files-col .file-view-tabs button[data-slot='button']:hover { background:color-mix(in srgb,var(--bg) 50%,var(--panel)); color:var(--text); }
-body .files-col .file-view-tabs button[data-slot='button'][aria-selected='true'] { z-index:1; background:var(--bg); color:var(--text); }
+body .files-col .file-view-tabs button[data-slot='button'][aria-selected='true'] {
+  z-index:1; border-radius:var(--r-control) var(--r-control) 0 0; background:var(--bg); color:var(--text);
+}
 body .files-col .file-view-tabs button[aria-selected='true']::before,
-body .files-col .file-view-tabs button[aria-selected='true']::after { content:''; position:absolute; bottom:0; width:8px; height:8px; pointer-events:none; background:transparent; }
-body .files-col .file-view-tabs button[aria-selected='true']::before { right:100%; border-radius:0 0 8px 0; box-shadow:4px 0 0 0 var(--bg); }
-body .files-col .file-view-tabs button[aria-selected='true']::after { left:100%; border-radius:0 0 0 8px; box-shadow:-4px 0 0 0 var(--bg); }
+body .files-col .file-view-tabs button[aria-selected='true']::after {
+  content:''; position:absolute; bottom:0; width:var(--r-compact); height:var(--r-compact); pointer-events:none;
+}
+body .files-col .file-view-tabs button[aria-selected='true']::before {
+  right:100%; background:radial-gradient(circle at 0 0, transparent calc(var(--r-compact) - .5px), var(--bg) var(--r-compact));
+}
+body .files-col .file-view-tabs button[aria-selected='true']::after {
+  left:100%; background:radial-gradient(circle at 100% 0, transparent calc(var(--r-compact) - .5px), var(--bg) var(--r-compact));
+}
+body .files-col .file-view-tabs button[data-slot='button']:hover:not([aria-selected='true']) { background:transparent; color:var(--text); }
 body .files-col .file-view-tabs button[data-slot='button']:focus-visible { outline:2px solid var(--accent); outline-offset:-4px; }
 body .files-col:has(.file-view-tabs) .library-header { margin:0; padding:0 0 var(--sp-2); background:var(--panel); border-radius:0; }
 body .files-col:has(.file-view-tabs) .library-header #root-field { border-radius:var(--r-control); background:var(--bg); }
 body .files-col .staged-tab-count { margin-left:auto; font-size:var(--type-help-size); color:var(--muted); font-variant-numeric:tabular-nums; }
-:root[data-theme='light'] .files-col .file-view-tabs button[data-slot='button']:not([aria-selected='true']) { background:color-mix(in srgb,var(--panel) 90%,var(--text)); }
 
 /* Tabs show only their file count; selection belongs to the floating summary. */
 body .files-col .files-tab-counts { display:inline-flex; align-items:center; gap:2px; margin-left:auto; color:var(--muted); font-size:var(--type-help-size); font-variant-numeric:tabular-nums; }

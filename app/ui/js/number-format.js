@@ -18,3 +18,9 @@ export function formatNumber(value, key) {
   const text = String(value ?? '');
   return key in widths && /^\d+$/.test(text) ? text.padStart(widths[key], '0') : text;
 }
+
+export function formatTrackNumber(value, total) {
+  const number = String(value ?? '');
+  const display = /^\d+$/.test(number) ? number.replace(/^0+(?=\d)/, '').padStart(widths.track, '0') : number;
+  return total ? `${display}/${total}` : display;
+}

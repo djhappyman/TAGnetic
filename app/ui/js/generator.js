@@ -675,13 +675,11 @@ function refreshTransformButton() {
 // (#248), and the wand button's dot follows.
 const workbench = createTransformationWorkbench({
   rerender: () => presetChecklist.render(),
-  isActive: group => isPresetActive(group, shownContext || 'generator'),
   enable: group => { setPresetActive(group, true, shownContext || 'generator'); refreshTransformButton(); presetChecklist.render(); },
 });
 const presetChecklist = createPresetChecklist({
   onInspect: workbench.inspect,
   isInspected: workbench.isInspected,
-  matches: workbench.matches,
   onRender: workbench.refresh,
   renderDetails: workbench.renderDetails,
   menu: "groups-menu",
