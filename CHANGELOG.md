@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-02
+
+- **Artwork optimiser.** Review space savings across selected tracks, with
+  shared cover images grouped by album and disc. Resize embedded front covers
+  or choose a target size, then stage the changes alongside your other edits.
+- **Artwork format conversion.** Convert JPEG and PNG covers, choose a
+  background for transparent artwork going to JPEG, and compare the original
+  and converted image before staging. Apply and Undo use the existing history.
+- **Command ribbon.** Artwork optimisation sits beside the other artwork
+  commands. At narrow widths, the ribbon wraps whole groups to keep every
+  command within reach.
+
 ## [1.5.3] - 2026-11-30
 
 - **Join Studio.** Edit fades and crossfades directly on the waveform with
