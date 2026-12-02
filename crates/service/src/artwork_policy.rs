@@ -626,6 +626,7 @@ mod tests {
             ..CoverArtDto::default()
         };
         let change = CoverChangeDto {
+            require_unchanged: false,
             old: vec![image.clone()],
             new: vec![image],
         };

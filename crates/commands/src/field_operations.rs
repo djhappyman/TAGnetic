@@ -543,6 +543,7 @@ impl App {
                     None => cover_arts_to_dto(&TagEngine::read_covers(path)?),
                 };
                 change.cover_change = (!old.is_empty()).then_some(CoverChangeDto {
+                    require_unchanged: false,
                     old,
                     new: Vec::new(),
                 });

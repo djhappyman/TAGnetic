@@ -633,6 +633,7 @@ export const ru = {
   "cover.embedHint": "<b>Встроить обложку…</b><br>или перетащите изображение сюда",
   "cover.frontCover": "Лицевая обложка",
   "cover.sharedAcross": "общая для всех ({files})",
+  "cover.optimise": "Оптимизировать обложку",
   "cover.replace": "Заменить…",
   "cover.exportSaved": "Экспортировать сохранённую обложку",
   "cover.export": "Выгрузить",

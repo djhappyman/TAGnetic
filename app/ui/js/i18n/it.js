@@ -633,6 +633,7 @@ export const it = {
   "cover.embedHint": "<b>Incorpora copertina…</b><br>o trascina un'immagine qui",
   "cover.frontCover": "Copertina frontale",
   "cover.sharedAcross": "condivisa su {files}",
+  "cover.optimise": "Ottimizza copertina",
   "cover.replace": "Sostituisci…",
   "cover.exportSaved": "Esporta copertina salvata",
   "cover.export": "Esporta",

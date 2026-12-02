@@ -105,6 +105,7 @@
       <Menu.Content class="cover-edit-menu" align="end" sideOffset={5}>
         <Menu.Item data-cover="replace" onSelect={() => menuAction('replace')}>{t('cover.replace')}</Menu.Item>
         <Menu.Item data-cover="export" disabled={!(model.canExport ?? !!model.withCover)} onSelect={() => menuAction('export')}>{t(model.pendingArtwork ? 'cover.exportSaved' : 'cover.export')}</Menu.Item>
+        <Menu.Item data-cover="optimise" disabled={!model.withCover} onSelect={() => menuAction('optimise')}>{t('cover.optimise')}</Menu.Item>
         <Menu.Item data-cover="remove" disabled={!model.withCover} onSelect={() => menuAction('remove')}>{model.mixed ? t('cover.removeAll') : t('action.remove')}</Menu.Item>
         {#if model.external}<Menu.Item data-cover="external" onSelect={() => menuAction('external')}>{t('cover.useFolder')}</Menu.Item>{/if}
       </Menu.Content>

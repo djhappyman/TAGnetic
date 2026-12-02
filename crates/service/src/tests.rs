@@ -3156,6 +3156,7 @@ fn artwork_delta_flags_an_invalid_cover_without_bytes() {
             copy: false,
             tag_changes: Vec::new(),
             cover_change: Some(CoverChangeDto {
+                require_unchanged: false,
                 old: Vec::new(),
                 new: vec![CoverArtDto {
                     mime: "text/plain".into(),

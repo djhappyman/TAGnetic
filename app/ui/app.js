@@ -207,7 +207,7 @@ import {
 import {
   selectionVersion, captureSelection, isSelectionCurrent,
   tracks, setTracks, reindexTracks, invalidateTrackContent, contentRevision,
-  previewPlan, setPreviewPlan, resolvedPreviewPlan, setPreviewDecorator, withoutPreviewPublication, setSharedStagingEnabled,
+  previewPlan, previewInputPlan, setPreviewPlan, resolvedPreviewPlan, setPreviewDecorator, withoutPreviewPublication, setSharedStagingEnabled,
   previewSource, setPreviewSource,
   pendingImportCover, setPendingImportCover,
   diffByPath, setDiffByPath,
@@ -3629,7 +3629,8 @@ function syncRibbonSelection() {
   const blocks = new Map();
   const paths = selectedPaths();
   for (const path of paths) for (const block of trackAt(path)?.tag_blocks || []) blocks.set(block.kind, {kind:block.kind, label:block.label});
-  document.dispatchEvent(new CustomEvent('tagrex:ribbon-state', {detail:{count:paths.length, busy:applying || undoing || commandMode==='duplicates', blocks:[...blocks.values()]}}));
+  const hiddenSelected = paths.reduce((count, path) => count + Number(!viewPathIndex.has(path)), 0);
+  document.dispatchEvent(new CustomEvent('tagrex:ribbon-state', {detail:{count:paths.length, hiddenSelected, busy:applying || undoing || commandMode==='duplicates', blocks:[...blocks.values()]}}));
 }
 function ribbonOrderGroups() {
   return groupBy ? [...groupPaths.values()] : [viewPaths];
@@ -3768,6 +3769,25 @@ connectRibbonActions(async (action, options) => {
   if (applying || undoing) throw new Error('Wait for the current operation to finish.');
   if (action.startsWith('numbering-')) return numberingActions(action, options);
   if (action.startsWith('field-format-')) return fieldFormatActions(action, options);
+  if (action === 'stage-optimised-artwork') {
+    const plan = options.plan;
+    if (plan.changes.some(({ path }) => diffByPath?.get(path)?.cover_change || diffByPath?.get(path)?.block_changes?.length)) {
+      throw new Error('Pending artwork changed. Reopen the optimiser to review the current files.');
+    }
+    if (previewPlan && !isAutomaticTransformPreview()) {
+      const base = previewInputPlan ?? previewPlan;
+      const changes = new Map(base.changes.map(change => [change.path, change]));
+      for (const change of plan.changes) {
+        const staged = changes.get(change.path);
+        changes.set(change.path, staged ? { ...staged, cover_change: change.cover_change } : change);
+      }
+      setPreviewPlan({ ...base, changes: [...changes.values()] });
+      renderPreview(previewPlan, { preserveView: true });
+    } else {
+      adoptLiveCoverPlan(plan, plan.changes.map(change => change.path));
+    }
+    return;
+  }
   if (action === 'artwork-settings') {
     await openSettings();
     const groups = [...document.querySelectorAll('.settings-group')];

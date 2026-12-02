@@ -754,6 +754,7 @@ export const en = {
   "cover.embedHint": "<b>Click to embed a cover</b><br>or drag an image here",
   "cover.frontCover": "Front cover",
   "cover.sharedAcross": "shared across {files}",
+  "cover.optimise": "Optimise artwork",
   "cover.replace": "Replace",
   "cover.exportSaved": "Export saved cover",
   "cover.export": "Export",

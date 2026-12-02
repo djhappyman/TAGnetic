@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Eraser, FolderPen, TextCursorInput, ListOrdered, ImagePlus, ImageUp, Image as ImageIcon, SlidersHorizontal, FileMusic, AudioLines, GitMerge, Scissors, X } from '@lucide/svelte';
+  import { Eraser, FolderPen, TextCursorInput, ListOrdered, ImagePlus, ImageUp, Image as ImageIcon, Minimize2, SlidersHorizontal, FileMusic, AudioLines, GitMerge, Scissors, X } from '@lucide/svelte';
+  import ArtworkOptimiserDialog from './ArtworkOptimiserDialog.svelte';
   import ControllerDialog from './ControllerDialog.svelte';
   import FormatFieldsDialog from './FormatFieldsDialog.svelte';
   import AutonumberDialog from './AutonumberDialog.svelte';
@@ -11,6 +12,7 @@
   import type { Launch } from '../js/audio-split';
   import { runRibbonAction } from '../js/ribbon-actions.js';
   let selected = $state(0);
+  let hiddenSelected = $state(0);
   let busy = $state(false);
   let workingAction = $state<string>();
   const working = $derived(!!workingAction);
@@ -24,7 +26,7 @@
     document.dispatchEvent(new CustomEvent('tagrex:audio-entry', { detail: { mode, opener } }));
   }
   function attachState() {
-    const update = (event: Event) => { const state = (event as CustomEvent).detail; selected = state.count; busy = state.busy; blocks = state.blocks; };
+    const update = (event: Event) => { const state = (event as CustomEvent).detail; selected = state.count; hiddenSelected = state.hiddenSelected; busy = state.busy; blocks = state.blocks; };
     document.addEventListener('tagrex:ribbon-state', update);
     return () => document.removeEventListener('tagrex:ribbon-state', update);
   }
@@ -56,24 +58,25 @@
   }
 </script>
 
-<span class="ribbon-divider" aria-hidden="true"></span>
 <div class="ribbon-group" role="group" aria-label="Tag tools" {@attach attachState}>
+  <span class="ribbon-divider" aria-hidden="true"></span>
   <Button id="ribbon-remove-tags" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={!selected || busy || working} title="Remove tags from selected files" aria-label="Remove tags" onclick={() => open('remove')}><Eraser class="ico" size={17} strokeWidth={1.7}/></Button>
   <Button id="ribbon-rename-folder" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={!selected || busy || working} title="Rename folders using tag values" aria-label="Rename folders" onclick={() => perform('rename')}><FolderPen class="ico" size={17} strokeWidth={1.7}/></Button>
   <Button id="ribbon-format-values" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={!selected || busy || working} title="Build or extract tag fields" aria-label="Format fields" onclick={() => open('format')}><TextCursorInput class="ico" size={17} strokeWidth={1.7}/></Button>
 </div>
-<span class="ribbon-divider" aria-hidden="true"></span>
 <div class="ribbon-group" role="group" aria-label="Numbering">
+  <span class="ribbon-divider" aria-hidden="true"></span>
   <Button id="ribbon-autonumber" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={!selected || busy || working} title="Autonumber tracks and discs" aria-label="Autonumber" onclick={() => open('number')}><ListOrdered class="ico" size={17} strokeWidth={1.7}/></Button>
 </div>
-<span class="ribbon-divider" aria-hidden="true"></span>
 <div class="ribbon-group" role="group" aria-label="Artwork">
+  <span class="ribbon-divider" aria-hidden="true"></span>
   <Button id="ribbon-import-artwork" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={!selected || busy || working} title="Import artwork from each track’s folder" aria-label="Import artwork" onclick={() => open('import')}><ImagePlus class="ico" size={17} strokeWidth={1.7}/></Button>
   <SdkButton id="ribbon-export-artwork" data-variant="ghost" data-size="icon-sm"
     class={buttonVariants({ variant: 'ghost', size: 'icon-sm', class: 'icon ribbon-command' })}
     disabled={!selected || busy || (working && workingAction !== 'export-artwork')}
     pendingAnnouncement="Exporting artwork" title="Export embedded front covers to image files" aria-label="Export artwork"
     onclick={() => perform('export-artwork')}><ImageUp class="ico" size={17} strokeWidth={1.7}/></SdkButton>
+  <Button id="ribbon-optimise-artwork" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={!selected || busy || working} title="Optimise embedded artwork" aria-label="Optimise artwork" onclick={event => document.dispatchEvent(new CustomEvent('tagrex:artwork-optimiser-entry', { detail: event.currentTarget }))}><Minimize2 class="ico" size={17} strokeWidth={1.7}/></Button>
   <Button id="ribbon-artwork-options" variant="ghost" size="icon-sm" class="icon ribbon-command" disabled={busy || working} title="Artwork import size and quality settings" aria-label="Artwork settings" onclick={() => perform('artwork-settings')}><span class="ribbon-artwork-settings-icon"><ImageIcon class="ico" size={17} strokeWidth={1.7}/><SlidersHorizontal class="ribbon-artwork-sliders" size={9} strokeWidth={2}/></span></Button>
 </div>
 <div class="ribbon-group ribbon-audio" role="group" aria-label="Audio">
@@ -85,6 +88,7 @@
 </div>
 
 <AutonumberDialog {selected} {busy} />
+<ArtworkOptimiserDialog busy={busy || working} {hiddenSelected} />
 <ControllerDialog id="ribbon-import-dialog" labelledby="ribbon-import-title">
   <div class="modal ribbon-tool-body" {@attach attachDialog}>
     <div class="ribbon-tool-header">

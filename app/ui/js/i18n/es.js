@@ -631,6 +631,7 @@ export const es = {
   "cover.embedHint": "<b>Incrustar portada…</b><br>o arrastra una imagen aquí",
   "cover.frontCover": "Portada frontal",
   "cover.sharedAcross": "compartida por {files}",
+  "cover.optimise": "Optimizar carátula",
   "cover.replace": "Reemplazar…",
   "cover.exportSaved": "Exportar portada guardada",
   "cover.export": "Exportar",
