@@ -21,7 +21,7 @@ const paths = page => page.evaluate(() => window.tagrex.tracks.map(t => t.path))
 const selected = page => page.evaluate(() => [...window.tagrex.selection]);
 
 test('commands have eight group dividers and selection follows the filtered model', async ({ page }) => {
-  await expect(page.locator('.command-ribbon button.ribbon-command')).toHaveCount(21);
+  await expect(page.locator('.command-ribbon button.ribbon-command')).toHaveCount(22);
   await expect(page.locator('.ribbon-divider')).toHaveCount(8);
   await expect(page.locator('#more-btn')).toBeHidden();
   await page.locator('#ribbon-clear-selection').click();
@@ -135,12 +135,12 @@ test('folder commands protect staged edits; Undo invokes the existing history fl
   await expect.poll(() => page.evaluate(async () => (await window.tagrex.invoke('history', {})).length)).toBe(history.length - 1);
 });
 
-for (const mode of ['light', 'dark']) test(`ribbon stays on one scrollable row in a narrow ${mode} window`, async ({ page }) => {
+for (const mode of ['light', 'dark']) test(`ribbon wraps whole groups inside a narrow ${mode} window without scrolling`, async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 720 });
   await page.evaluate(mode => { document.documentElement.dataset.theme = mode; }, mode);
   const ribbon = page.getByRole('toolbar', { name: 'File commands' });
   expect(await ribbon.locator('button.ribbon-command:visible').evaluateAll(buttons =>
-    new Set(buttons.map(button => button.getBoundingClientRect().top)).size)).toBe(1);
+    new Set(buttons.map(button => button.getBoundingClientRect().top)).size)).toBeGreaterThan(1);
   const open = ribbon.getByRole('button', { name: 'Open folder', exact: true });
   const convert = ribbon.getByRole('button', { name: 'Convert audio', exact: true });
   await open.focus();
@@ -153,6 +153,10 @@ for (const mode of ['light', 'dark']) test(`ribbon stays on one scrollable row i
   await ribbon.locator('#group-btn').click();
   await page.locator('#group-menu [data-group="album"]').click();
   await expect(ribbon.locator('#toggle-groups')).toBeVisible();
+  expect(await ribbon.evaluate(node => node.scrollWidth - node.clientWidth)).toBe(0);
+  const artworkRows = await ribbon.getByRole('group', { name: 'Artwork', exact: true })
+    .locator('button').evaluateAll(buttons => new Set(buttons.map(button => button.getBoundingClientRect().top)).size);
+  expect(artworkRows).toBe(1);
   const dividers = await page.locator('.ribbon-divider').evaluateAll(nodes => nodes.map(n => ({ width: n.getBoundingClientRect().width, height: n.getBoundingClientRect().height })));
   expect(dividers).toEqual(Array.from({ length: 8 }, () => ({ width: 1, height: 18 })));
 });
@@ -241,6 +245,122 @@ test('artwork importer uses a string or first-image option and stages without wr
   expect(changed).toHaveLength(2);
   await expect(page.locator('#ribbon-lyrics')).toBeDisabled();
   await expect(page.locator('#ribbon-lyrics')).toHaveAttribute('aria-description',/coming later/);
+});
+
+for (const width of [1280, 390]) test(`artwork optimiser groups matching covers across discs and stages measured savings at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 800 });
+  if (width < 500) {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  }
+  await page.evaluate(() => {
+    const [first, second] = window.tagrex.tracks;
+    first.tags.disc = '1';
+    second.tags.disc = '2';
+    first.tags.albumartist = second.tags.albumartist = 'An album artist name long enough to be shortened in compact rows';
+    second.cover = first.cover;
+  });
+  await page.locator('#ribbon-select-all').click();
+  const opener = page.getByRole('button', { name: 'Optimise artwork', exact: true });
+  await opener.click();
+  const dialog = page.getByRole('dialog', { name: 'Optimise artwork' });
+  await expect(dialog.getByRole('status')).toContainText('1 cover · 2 tracks');
+  await expect(dialog.getByRole('listitem')).toHaveCount(1);
+  await expect(dialog.getByRole('status')).toContainText('Estimated savings');
+  await expect(dialog.getByRole('status')).toContainText('2.7 MB');
+  await expect(dialog.getByRole('status')).toContainText('−75%');
+  const row = dialog.getByRole('listitem');
+  const artist = row.getByText('An album artist name long enough to be shortened in compact rows');
+  await expect(artist).toHaveCSS('white-space', 'nowrap');
+  expect(await row.evaluate(node => node.scrollWidth - node.clientWidth)).toBe(0);
+  const height = (await row.boundingBox()).height;
+  const discs = dialog.getByRole('button', { name: '2 discs for La Bush' });
+  await discs.click();
+  const usage = page.getByRole('dialog', { name: 'Albums and discs for La Bush' });
+  await expect(usage.getByText('Disc 1', { exact: true })).toBeVisible();
+  await expect(usage.getByText('Disc 2', { exact: true })).toBeVisible();
+  expect((await row.boundingBox()).height).toBeCloseTo(height);
+  await page.keyboard.press('Escape');
+  await expect(usage).toBeHidden();
+  await expect(discs).toBeFocused();
+  const cover = dialog.getByRole('button', { name: 'Preview artwork for La Bush' });
+  await page.evaluate(() => {
+    const observer = new MutationObserver(records => {
+      if (records.some(record => record.target.matches('.optimiser-lightbox-stage') && record.target.hasAttribute('data-preview-motion'))) {
+        document.body.dataset.optimiserMotion = 'played';
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['data-preview-motion'] });
+  });
+  await cover.click();
+  const preview = page.getByRole('dialog', { name: 'La Bush artwork', exact: true });
+  await expect(preview.getByRole('img', { name: 'La Bush' })).toBeVisible();
+  await preview.click({ position: { x: 12, y: 12 } });
+  await expect(preview).toBeHidden();
+  await expect(cover).toBeFocused();
+  if (width >= 500) await expect(page.locator('body')).toHaveAttribute('data-optimiser-motion', 'played');
+  else await expect(page.locator('body')).not.toHaveAttribute('data-optimiser-motion', 'played');
+  await row.getByRole('checkbox').click();
+  await expect(dialog.getByRole('button', { name: 'Optimise artwork' })).toBeDisabled();
+  await row.getByRole('checkbox').click();
+  await dialog.getByRole('button', { name: 'Optimise artwork' }).click();
+  await expect(dialog.getByRole('progressbar')).toBeVisible();
+  await expect(dialog.getByRole('status')).toContainText('Artwork staged for 2 tracks');
+  await cover.click();
+  const image = preview.getByRole('img', { name: 'La Bush' });
+  await expect(image).toBeVisible();
+  const original = await image.getAttribute('src');
+  await preview.getByRole('button', { name: 'Optimised', exact: true }).click();
+  await expect(image).not.toHaveAttribute('src', original);
+  await preview.getByRole('button', { name: 'Original', exact: true }).click();
+  await expect(image).toHaveAttribute('src', original);
+  await page.keyboard.press('Escape');
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await expect(opener).toBeFocused();
+  await expect(page.locator('#diff-apply')).toBeEnabled();
+  expect(await page.evaluate(() => window.tagrex.previewPlan.changes.filter(change => change.cover_change).length)).toBe(2);
+});
+
+test('artwork estimates update in place and conversion reviews measured increases before staging', async ({ page }) => {
+  await page.locator('#ribbon-select-all').click();
+  await page.locator('#ribbon-optimise-artwork').click();
+  const dialog = page.getByRole('dialog', { name: 'Optimise artwork' });
+  const row = dialog.getByRole('listitem');
+  await expect(row.locator('img')).toBeVisible();
+  await row.evaluate(node => { node.dataset.testOriginalScan = 'yes'; });
+  await dialog.getByRole('combobox', { name: 'Maximum edge' }).click();
+  await page.getByRole('option', { name: '2400 px' }).click();
+  await expect(row).toHaveCount(0);
+  const target = dialog.getByRole('combobox', { name: 'Target size' });
+  const switchControl = dialog.getByRole('switch', { name: 'Enable target size' });
+  await expect(target).toBeDisabled();
+  const [field, toggle] = await Promise.all([target.boundingBox(), switchControl.boundingBox()]);
+  expect(Math.abs((field.y + field.height / 2) - (toggle.y + toggle.height / 2))).toBeLessThan(2);
+  await switchControl.focus();
+  await page.keyboard.press('Space');
+  await expect(target).toBeEnabled();
+  await expect(row).toHaveCount(1);
+  await row.evaluate(node => { node.dataset.testOriginalScan = 'yes'; });
+  await target.click();
+  await page.getByRole('option', { name: '400 KiB' }).click();
+  await expect(row).toHaveAttribute('data-test-original-scan', 'yes');
+  await expect(row).toContainText('409.6 KB');
+  await switchControl.click();
+  await expect(target).toBeDisabled();
+  await page.locator('#optimiser-format').evaluate(select => {
+    select.value = 'png';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect(row).toContainText('JPEG → PNG');
+  await dialog.getByRole('button', { name: 'Preview conversion' }).click();
+  await expect(dialog.getByRole('status')).toContainText('Size increase');
+  await expect(row).toContainText('2.4 MB');
+  await expect(page.locator('#diff-apply')).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Stage artwork' }).click();
+  await expect(dialog.getByRole('status')).toContainText('Artwork staged for 1 track');
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await expect(page.locator('#diff-apply')).toBeEnabled();
 });
 
 test('artwork export retains keyboard focus and prevents a second request while pending', async ({ page }) => {

@@ -400,6 +400,9 @@ function renderCoverWell(summary) {
       if (name === "replace") chooseCover();
       else if (name === "remove") previewCoverRemove();
       else if (name === "export") exportCover();
+      else if (name === "optimise") requestAnimationFrame(() => {
+        if (isCoverSubjectCurrent(subject)) document.dispatchEvent(new CustomEvent('tagrex:artwork-optimiser-entry', { detail: coverWell.querySelector('.cover-edit') }));
+      });
       else if (name === "external") embedExternalCover();
     },
   };

@@ -634,6 +634,7 @@ export const uk = {
   "cover.embedHint": "<b>Вбудувати обкладинку…</b><br>або перетягніть зображення сюди",
   "cover.frontCover": "Лицьова обкладинка",
   "cover.sharedAcross": "спільна для всіх ({files})",
+  "cover.optimise": "Оптимізувати обкладинку",
   "cover.replace": "Замінити…",
   "cover.exportSaved": "Експортувати збережену обкладинку",
   "cover.export": "Вивантажити",

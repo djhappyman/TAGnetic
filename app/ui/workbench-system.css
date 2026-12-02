@@ -261,7 +261,7 @@ body.staged-view #tracks tbody tr.selected td:not(.dirty):not(.error):not(.sheet
 body.staged-view #tracks tbody tr.selected:hover td:not(.dirty):not(.error):not(.sheet-range) { background: var(--row-hover); }
 
 /* First command-ribbon group: familiar hit targets, quiet shared chrome. */
-body .command-ribbon { flex-wrap:nowrap; min-height:32px; }
+body .command-ribbon { flex-wrap:wrap; min-height:32px; }
 body .command-ribbon .ribbon-group { display:flex; flex:none; align-items:center; gap:2px; }
 body .command-ribbon button.ribbon-command[data-slot='button'] { width:32px; height:32px; min-height:32px; padding:7px; border:0; border-radius:var(--r-compact); color:var(--muted); background:transparent; transition:background-color 140ms ease,color 140ms ease; }
 body .command-ribbon button.ribbon-command:hover:not(:disabled) { color:var(--text); background:var(--row-hover); }
@@ -337,19 +337,16 @@ body .ribbon-tool-footer button[data-variant='secondary']:hover:not(:disabled) {
 .ribbon-artwork-sliders { position:absolute; right:-3px; bottom:-2px; background:var(--panel); }
 @media (max-width:440px) { .ribbon-options-grid { grid-template-columns:minmax(0,1fr); } .ribbon-tool-body.modal { padding:var(--sp-4); } }
 
-/* One global navigation row; the fixed ribbon shares the drawer's top edge. */
+/* The ribbon shares the drawer's top edge and fits its available width. */
 body .ribbon-strip { flex:none; min-width:0; container-type:inline-size; container-name:ribbon; padding-inline:4px; margin-block-end:var(--sp-2); box-sizing:border-box; }
 
-/* Comfortable controls use the available strip, with only a modest expansion
-   after folding the sidebar. Compression is continuous rather than two jumps. */
+/* Compact the hit areas before wrapping whole command groups. Keep the menu
+   free to open below the ribbon without being clipped by an overflow box. */
 body .ribbon-strip .command-ribbon {
-  --ribbon-hit:clamp(24px,calc((100cqw - 88px) / 21),32px);
+  --ribbon-hit:clamp(24px,calc((min(100cqw, 800px) - 68px) / 22),32px);
   --ribbon-glyph:clamp(17px,calc(100cqw / 36),19px);
-  --ribbon-gap:2px;
-  width:100%; max-width:760px; justify-content:space-between; gap:var(--ribbon-gap);
-  overflow-x:auto; scrollbar-width:thin;
+  width:100%; max-width:800px; justify-content:flex-start; gap:2px 4px;
 }
-body .ribbon-strip .ribbon-audio > .ribbon-divider { margin-inline-end:var(--ribbon-gap); }
 body .ribbon-strip .command-ribbon button.ribbon-command[data-slot='button'] { width:var(--ribbon-hit); padding:5px; }
 body .ribbon-strip .command-ribbon button.ribbon-menu-trigger[data-slot='button'] { width:calc(var(--ribbon-hit) + 8px); }
 body .ribbon-strip .command-ribbon .ribbon-command .ico { width:var(--ribbon-glyph); height:var(--ribbon-glyph); }

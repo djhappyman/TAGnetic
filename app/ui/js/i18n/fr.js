@@ -633,6 +633,7 @@ export const fr = {
   "cover.embedHint": "<b>Intégrer une pochette…</b><br>ou faites glisser une image ici",
   "cover.frontCover": "Pochette avant",
   "cover.sharedAcross": "commune à {files}",
+  "cover.optimise": "Optimiser la pochette",
   "cover.replace": "Remplacer…",
   "cover.exportSaved": "Exporter la pochette enregistrée",
   "cover.export": "Exporter",

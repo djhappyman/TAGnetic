@@ -115,6 +115,59 @@ impl Default for Options {
         }
     }
 }
+
+/// Header information used to review cover changes before decoding pixels.
+pub struct OptimisationSource {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+}
+
+/// Inspect an embedded cover for a proportional, metadata-safe optimisation.
+/// The output stays in the source format so PNG transparency is retained.
+pub fn optimisation_options(
+    data: &[u8],
+    max_edge: u32,
+    jpeg_quality: u8,
+    cancel: impl Fn() -> bool,
+) -> Result<(OptimisationSource, Options), Error> {
+    let limits = Limits::default();
+    if data.len() > limits.input_bytes {
+        return Err(Error::OverBudget("input bytes"));
+    }
+    let header = inspect(data, &cancel)?;
+    dimensions(header.width, header.height, &limits)?;
+    if header.animation {
+        return Err(Error::Unsupported("animated artwork"));
+    }
+    if header.protected_metadata {
+        return Err(Error::Unsupported("embedded profile or image metadata"));
+    }
+    Ok((
+        OptimisationSource {
+            width: header.width,
+            height: header.height,
+            has_alpha: header.has_alpha,
+        },
+        Options {
+            steps: vec![Step::Fit {
+                width: max_edge,
+                height: max_edge,
+            }],
+            output: match header.codec {
+                Codec::Jpeg => Output::Jpeg,
+                Codec::Png => Output::Png,
+            },
+            jpeg_quality,
+            metadata: if header.metadata {
+                Metadata::Discard
+            } else {
+                Metadata::RejectLoss
+            },
+            ..Options::default()
+        },
+    ))
+}
 /// Public processing boundary notifications. A notification precedes its work;
 /// callers may request cancellation there without publishing a partial result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,6 +648,8 @@ struct Header {
     height: u32,
     bits: u8,
     metadata: bool,
+    protected_metadata: bool,
+    has_alpha: bool,
     animation: bool,
     orientation: Orientation,
 }
@@ -855,7 +910,9 @@ fn png_header(data: &[u8], cancel: &impl Fn() -> bool) -> Result<Header, Error> 
                         .map_err(|_| Error::Invalid("PNG height"))?,
                 ),
                 bits: payload[8],
+                has_alpha: matches!(payload[9], 4 | 6),
                 metadata: false,
+                protected_metadata: false,
                 animation: false,
                 orientation: Orientation::NoTransforms,
             });
@@ -876,6 +933,7 @@ fn png_header(data: &[u8], cancel: &impl Fn() -> bool) -> Result<Header, Error> 
             b"acTL" | b"fcTL" | b"fdAT" => header.animation = true,
             b"eXIf" => {
                 header.metadata = true;
+                header.protected_metadata = true;
                 if let Some(orientation) = exif_orientation(payload, cancel)? {
                     if orientation_seen && header.orientation != orientation {
                         return Err(Error::Unsupported("conflicting EXIF orientations"));
@@ -884,8 +942,12 @@ fn png_header(data: &[u8], cancel: &impl Fn() -> bool) -> Result<Header, Error> 
                     orientation_seen = true;
                 }
             }
-            b"IHDR" | b"PLTE" | b"tRNS" => (),
-            _ => header.metadata = true,
+            b"tRNS" => header.has_alpha = true,
+            b"IHDR" | b"PLTE" => (),
+            _ => {
+                header.metadata = true;
+                header.protected_metadata = true;
+            }
         }
         at = end;
     }
@@ -974,6 +1036,7 @@ fn jpeg_header(data: &[u8], cancel: &impl Fn() -> bool) -> Result<Header, Error>
     let mut next_check = 0usize;
     let mut header: Option<Header> = None;
     let mut metadata = false;
+    let mut protected_metadata = false;
     let mut orientation = Orientation::NoTransforms;
     let mut orientation_seen = false;
     while at < data.len() {
@@ -1008,6 +1071,7 @@ fn jpeg_header(data: &[u8], cancel: &impl Fn() -> bool) -> Result<Header, Error>
             }
             let mut header = header.ok_or(Error::Invalid("JPEG has no frame"))?;
             header.metadata = metadata;
+            header.protected_metadata = protected_metadata;
             header.orientation = orientation;
             return Ok(header);
         }
@@ -1041,7 +1105,9 @@ fn jpeg_header(data: &[u8], cancel: &impl Fn() -> bool) -> Result<Header, Error>
                 width: u32::from(u16::from_be_bytes([payload[3], payload[4]])),
                 height: u32::from(u16::from_be_bytes([payload[1], payload[2]])),
                 bits: 8,
+                has_alpha: false,
                 metadata: false,
+                protected_metadata: false,
                 animation: false,
                 orientation: Orientation::NoTransforms,
             };
@@ -1052,6 +1118,11 @@ fn jpeg_header(data: &[u8], cancel: &impl Fn() -> bool) -> Result<Header, Error>
         }
         if (0xe0..=0xef).contains(&marker) || marker == 0xfe {
             metadata = true;
+            // A plain JFIF wrapper carries no profile, density or thumbnail.
+            protected_metadata |= !(marker == 0xe0
+                && payload.len() == 14
+                && payload.starts_with(b"JFIF\0")
+                && payload[7..] == [0, 0, 1, 0, 1, 0, 0]);
         }
         if marker == 0xe1 && payload.starts_with(b"Exif\0\0") {
             if let Some(parsed) = exif_orientation(&payload[6..], cancel)? {

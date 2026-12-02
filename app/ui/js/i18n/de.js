@@ -629,6 +629,7 @@ export const de = {
   "cover.embedHint": "<b>Cover einbetten…</b><br>oder ein Bild hierher ziehen",
   "cover.frontCover": "Vorderseite",
   "cover.sharedAcross": "gemeinsam für {files}",
+  "cover.optimise": "Cover optimieren",
   "cover.replace": "Ersetzen…",
   "cover.exportSaved": "Gespeichertes Cover exportieren",
   "cover.export": "Exportieren",

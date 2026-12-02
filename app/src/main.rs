@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+mod artwork_optimiser;
 mod audio_studio;
 mod beatport_session_control;
 mod blocking;
@@ -3047,6 +3048,10 @@ fn main() {
             preview_numbering_dialog,
             preview_live_edits,
             preview_cover_embed,
+            artwork_optimiser::scan_artwork_optimiser,
+            artwork_optimiser::artwork_optimiser_thumbnail,
+            artwork_optimiser::prepare_artwork_optimiser,
+            artwork_optimiser::cancel_artwork_optimiser,
             preview_cover_embed_path,
             preview_cover_set,
             export_cover,

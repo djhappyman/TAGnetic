@@ -250,23 +250,23 @@
       <Button id="ribbon-open-folder" variant="ghost" size="icon-sm" class="icon ribbon-command" title="Open folder" aria-label="Open folder" disabled={applying}><FolderOpen class="ico" size={17} strokeWidth={1.7} /></Button>
       <Button id="ribbon-add-folder" variant="ghost" size="icon-sm" class="icon ribbon-command" title="Add folder to the current list" aria-label="Add folder" disabled={applying}><FolderPlus class="ico" size={17} strokeWidth={1.7} /></Button>
     </div>
-    <span class="ribbon-divider" aria-hidden="true"></span>
     <div class="ribbon-group" role="group" aria-label="History">
+      <span class="ribbon-divider" aria-hidden="true"></span>
     <Button variant="ghost" size="icon-sm" id="undo" class="icon ribbon-command" disabled data-i18n-title="topbar.undo" title="Undo the last applied batch" data-i18n-aria-label="topbar.undo" aria-label="Undo the last applied batch"><Undo2 class="ico" size={17} strokeWidth={1.7} /></Button>
     <Button variant="ghost" size="icon-sm" id="redo" class="icon ribbon-command" disabled data-i18n-title="topbar.redo" title="Redo the last undone batch" data-i18n-aria-label="topbar.redo" aria-label="Redo the last undone batch"><Redo2 class="ico" size={17} strokeWidth={1.7} /></Button>
     </div>
-    <span class="ribbon-divider" aria-hidden="true"></span>
     <div class="ribbon-group" role="group" aria-label="Selection">
+      <span class="ribbon-divider" aria-hidden="true"></span>
       <Button id="ribbon-select-all" variant="ghost" size="icon-sm" class="icon ribbon-command" title="Select all listed files" aria-label="Select all listed files" disabled><ListChecks class="ico" size={17} strokeWidth={1.7} /></Button>
       <Button id="ribbon-clear-selection" variant="ghost" size="icon-sm" class="icon ribbon-command" title="Clear selection" aria-label="Clear selection" disabled><ListX class="ico" size={17} strokeWidth={1.7} /></Button>
     </div>
-    <span class="ribbon-divider" aria-hidden="true"></span>
     <div class="ribbon-group" role="group" aria-label="File order">
+      <span class="ribbon-divider" aria-hidden="true"></span>
       <Button id="ribbon-move-down" variant="ghost" size="icon-sm" class="icon ribbon-command" title="Move selected files down within their group" aria-label="Move selected files down" disabled><ArrowDown class="ico" size={17} strokeWidth={1.7} /></Button>
       <Button id="ribbon-move-up" variant="ghost" size="icon-sm" class="icon ribbon-command" title="Move selected files up within their group" aria-label="Move selected files up" disabled><ArrowUp class="ico" size={17} strokeWidth={1.7} /></Button>
     </div>
-    <span class="ribbon-divider" aria-hidden="true"></span>
     <div class="ribbon-group" role="group" aria-label="List organisation">
+      <span class="ribbon-divider" aria-hidden="true"></span>
       <div class="col-picker group-ctl">
         <Button id="group-btn" variant="ghost" size="icon-sm" class="icon ribbon-command ribbon-menu-trigger" title="Group files" aria-label="Group files" aria-expanded="false" aria-controls="group-menu"><Group class="ico" size={17} strokeWidth={1.7} /><ChevronDown class="ribbon-chevron" size={10} /></Button>
         <Button variant="ghost" size="icon-sm" id="toggle-groups" class="icon ribbon-command" hidden data-i18n-title="toolbar.collapseGroups" title="Collapse every group" data-i18n-aria-label="toolbar.collapseGroups" aria-label="Collapse every group"><svg class="ico"><use href="#i-collapse-all"/></svg></Button>

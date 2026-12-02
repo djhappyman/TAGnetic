@@ -19,6 +19,7 @@ import { fileName, plural } from "./dom.js";
 // the backend, so it has to hand over both or the browser path would exercise
 // only the fallback.
 let mockBpmCancel = false;
+let artworkOptimiserEpoch = 0;
 function mockImportedCoverChange(track, image, mode) {
   if (!image || mode === 'never') return null;
   const old = track.coverSet || (track.cover ? [mockCoverImage(track.cover, 'front')] : []);
@@ -1069,6 +1070,55 @@ function mockInvoke(cmd, args) {
       }));
       return Promise.resolve(plan("Embed cover art", { code: "plan.embedCover" }, changes));
     }
+    case 'artwork_optimiser_thumbnail': {
+      const track = findTrack(args.target.path);
+      const image = track?.coverSet?.find(image => image.kind === 'front')
+        ?? (track?.cover ? mockCoverImage(track.cover, 'front') : null);
+      return Promise.resolve(image ? `data:${image.mime};base64,${image.data_base64}` : null);
+    }
+    case 'scan_artwork_optimiser':
+    case 'prepare_artwork_optimiser': {
+      const phase = cmd === 'scan_artwork_optimiser' ? 'scan' : 'encode';
+      const epoch = ++artworkOptimiserEpoch;
+      const front = path => {
+        const track = findTrack(path);
+        return track?.coverSet?.find(image => image.kind === 'front')
+          ?? (track?.cover ? mockCoverImage(track.cover, 'front') : null);
+      };
+      return new Promise(resolve => setTimeout(() => {
+        if (epoch !== artworkOptimiserEpoch) return resolve(null);
+        const total = args.paths?.length ?? args.targets.length;
+        document.dispatchEvent(new CustomEvent('tagrex://artwork-optimiser', {
+          detail: [args.request, { phase, done: 1, total, percent: 0 }],
+        }));
+        if (phase === 'scan') {
+          const groups = new Map();
+          let missing = 0;
+          for (const path of args.paths) {
+            const image = front(path);
+            if (!image) { missing++; continue; }
+            const hash = image.data_base64;
+            if (!groups.has(hash)) groups.set(hash, {
+              hash, before: 1_800_000, width: 2400, height: 2400, format: 'jpeg', has_alpha: false, paths: [],
+            });
+            groups.get(hash).paths.push(path);
+          }
+          resolve({ groups: [...groups.values()], missing, unsupported: 0, unreadable: 0, unsafe_pictures: 0 });
+        } else {
+          const changes = args.targets.map(({ path }) => {
+            const old = findTrack(path).coverSet || [front(path)];
+            const image = mockCoverImage('#475b7a', 'front');
+            return { path, tag_changes: [], cover_change: { old, new: old.map(cover => cover.kind === 'front' ? image : cover) } };
+          });
+          const after = args.settings.format === 'png' ? 2_400_000 : Math.min(210_000, args.settings.target_bytes ?? Infinity);
+          const outcomes = [...new Set(args.targets.map(target => target.hash))].map(hash => ({ hash, after }));
+          resolve({ plan: plan('Optimise artwork', null, changes), outcomes });
+        }
+      }, 120));
+    }
+    case 'cancel_artwork_optimiser':
+      artworkOptimiserEpoch++;
+      return Promise.resolve();
     case "read_cover_summary": {
       // Mock: a track's `cover` colour becomes its image set (#56) — the front
       // cover, plus whatever `coverSet` a previous preview_cover_set left on it.

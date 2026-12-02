@@ -12,6 +12,7 @@
 //! than core types, so `tagrex-core` stays serialization-agnostic. Tag map
 //! keys use [`TagField`]'s lossless storage-key codec.
 
+pub mod artwork_optimiser;
 mod cover_encoding;
 mod field_operations;
 pub use field_operations::{has_field_rules, validate_field_groups, FieldOperation};
@@ -459,6 +460,10 @@ impl CoverEmbedOptions {
 /// images at all.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CoverChangeDto {
+    /// Optimisation is based on the reviewed image set. A rebase must not
+    /// overwrite artwork changed on disk after that review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_unchanged: bool,
     #[serde(default)]
     pub old: Vec<CoverArtDto>,
     #[serde(default)]
@@ -4921,7 +4926,12 @@ impl App {
                     // import even when the file itself has no artwork yet.
                     manual_covers.insert(
                         PathBuf::from(&change.path),
-                        base.resolve_covers(&cover.new, &decoded, &inline),
+                        (
+                            cover
+                                .require_unchanged
+                                .then(|| base.resolve_covers(&cover.old, &decoded, &inline)),
+                            base.resolve_covers(&cover.new, &decoded, &inline),
+                        ),
                     );
                 }
             }
@@ -5011,12 +5021,24 @@ impl App {
                     fields.insert(key.clone(), FieldChangeDto::new(key, old, new));
                 }
             }
-            let cover_change = if let Some(new) = manual_covers.get(&path) {
+            let cover_change = if let Some((baseline, new)) = manual_covers.get(&path) {
                 // The current disk set supplies accurate staleness/Undo bytes.
                 // Compare only after choosing the explicit override, otherwise
                 // an empty-to-empty removal could let import artwork back in.
-                let old = TagEngine::read_covers(&path)?;
+                let old = if let Some(expected) = baseline {
+                    TagEngine::read_covers_preserving_types(&path)?
+                        .filter(|old| old == expected)
+                        .ok_or_else(|| {
+                            std::io::Error::other(format!(
+                            "Embedded artwork changed after review: {}. Review the artwork again.",
+                            path.display()
+                        ))
+                        })?
+                } else {
+                    TagEngine::read_covers(&path)?
+                };
                 (old != *new).then(|| CoverChangeDto {
+                    require_unchanged: baseline.is_some(),
                     old: cover_arts_to_dto(&old),
                     new: cover_arts_to_dto(new),
                 })
@@ -5264,6 +5286,7 @@ fn import_cover_change(
         return Ok(None); // already this exact cover
     }
     Ok(Some(CoverChangeDto {
+        require_unchanged: false,
         old: cover_arts_to_dto(&old),
         new: cover_arts_to_dto(&new),
     }))
@@ -5439,6 +5462,7 @@ impl App {
                 rename_to: None,
                 tag_changes: Vec::new(),
                 cover_change: Some(CoverChangeDto {
+                    require_unchanged: false,
                     old: cover_arts_to_dto(&old),
                     new: cover_arts_to_dto(&new),
                 }),
@@ -5497,6 +5521,7 @@ impl App {
                 rename_to: None,
                 tag_changes: Vec::new(),
                 cover_change: Some(CoverChangeDto {
+                    require_unchanged: false,
                     old: cover_arts_to_dto(&old),
                     new: new_dtos.clone(),
                 }),
@@ -5731,6 +5756,7 @@ impl App {
                 rename_to: None,
                 tag_changes: Vec::new(),
                 cover_change: Some(CoverChangeDto {
+                    require_unchanged: false,
                     old: cover_arts_to_dto(&old),
                     new: Vec::new(),
                 }),
@@ -9746,7 +9772,7 @@ mod tests {
         );
     }
 
-    const MINIMAL_FLAC: [u8; 76] = [
+    pub(super) const MINIMAL_FLAC: [u8; 76] = [
         0x66, 0x4c, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x0a, 0xc4, 0x42, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
@@ -10584,6 +10610,7 @@ mod tests {
         };
         let mut artwork = unchanged(&second);
         artwork.cover_change = Some(CoverChangeDto {
+            require_unchanged: false,
             old: Vec::new(),
             new: vec![cover_art_to_dto(&CoverArt {
                 mime: "image/png".into(),
@@ -10875,6 +10902,7 @@ mod tests {
             copy: false,
             tag_changes: Vec::new(),
             cover_change: Some(CoverChangeDto {
+                require_unchanged: false,
                 old: Vec::new(),
                 new: Vec::new(),
             }),

@@ -3556,28 +3556,45 @@ impl TagEngine {
 
     /// Every image the file carries (#56), in the order the tag holds them.
     pub fn read_covers(path: &Path) -> Result<Vec<CoverArt>, TagIoError> {
+        Self::with_pictures(path, |pictures| {
+            pictures.iter().map(cover_from_picture).collect()
+        })
+    }
+
+    /// Read the cover set when its original picture types can be represented
+    /// by the editor's cover model and written back without changing types.
+    pub fn read_covers_preserving_types(path: &Path) -> Result<Option<Vec<CoverArt>>, TagIoError> {
+        Self::with_pictures(path, |pictures| {
+            pictures
+                .iter()
+                .all(|picture| {
+                    let kind = picture.pic_type();
+                    kind == CoverKind::from_picture_type(kind).to_picture_type()
+                })
+                .then(|| pictures.iter().map(cover_from_picture).collect())
+        })
+    }
+
+    fn with_pictures<T>(path: &Path, read: impl FnOnce(&[Picture]) -> T) -> Result<T, TagIoError> {
         let _request = exact::suspend_source();
         guarded(path, || {
             let tagged = probe_file(path)?;
             let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
-                return Ok(Vec::new());
+                return Ok(read(&[]));
             };
             // An APE tag's pictures never reach the generic tag (#608).
             if tag.tag_type() == TagType::Ape {
-                return Ok(read_ape_pictures(path, tagged.file_type())?
-                    .iter()
-                    .map(cover_from_picture)
-                    .collect());
+                return Ok(read(&read_ape_pictures(path, tagged.file_type())?));
             }
             if tag.tag_type() == TagType::Id3v2 && !tag.pictures().is_empty() {
-                if let Some(covers) = raw_id3v2_block(path, tagged.file_type())?
+                if let Some(pictures) = raw_id3v2_block(path, tagged.file_type())?
                     .as_deref()
-                    .and_then(id3v2_cover_frames)
+                    .and_then(id3v2_pictures)
                 {
-                    return Ok(covers);
+                    return Ok(read(&pictures));
                 }
             }
-            Ok(tag.pictures().iter().map(cover_from_picture).collect())
+            Ok(read(tag.pictures()))
         })
     }
 
@@ -3681,7 +3698,7 @@ fn cover_from_picture(picture: &Picture) -> CoverArt {
 /// Lofty coalesces identical frames while parsing a tag, even though its
 /// picture writer can emit both. Undo needs the sequence actually on disk.
 /// Other encodings keep the normal parser, which handles their format flags.
-fn id3v2_cover_frames(block: &[u8]) -> Option<Vec<CoverArt>> {
+fn id3v2_pictures(block: &[u8]) -> Option<Vec<Picture>> {
     let header = block.get(..10)?;
     if !header.starts_with(b"ID3") || header[5] & 0xC0 != 0 {
         return None;
@@ -3692,7 +3709,7 @@ fn id3v2_cover_frames(block: &[u8]) -> Option<Vec<CoverArt>> {
         _ => return None,
     };
     let mut frames = block.get(10..10 + syncsafe_u32(&header[6..10]) as usize)?;
-    let mut covers = Vec::new();
+    let mut pictures = Vec::new();
     while frames.first().is_some_and(|byte| *byte != 0) {
         let frame = frames.get(..10)?;
         if !frame[..4]
@@ -3713,10 +3730,10 @@ fn id3v2_cover_frames(block: &[u8]) -> Option<Vec<CoverArt>> {
             }
             let frame =
                 AttachedPictureFrame::parse(&mut body, FrameFlags::default(), version).ok()?;
-            covers.push(cover_from_picture(&frame.picture));
+            pictures.push(frame.picture.into_owned());
         }
     }
-    Some(covers)
+    Some(pictures)
 }
 
 fn picture_from_cover(cover: &CoverArt) -> Picture {
