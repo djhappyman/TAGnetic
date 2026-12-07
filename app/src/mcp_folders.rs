@@ -16,7 +16,7 @@ use tauri::{Emitter, Manager};
 
 use super::{
     mcp_control::{trusted_window, AgentControl},
-    ssh_remote::RemoteSessions,
+    ssh_remote::{RemoteError, RemoteSessions},
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -55,6 +55,287 @@ fn shell(error: impl std::fmt::Display) -> ErrorDto {
     ErrorDto::plain(error.to_string())
 }
 
+fn remote_error(error: RemoteError) -> ServiceError {
+    if let Some((code, message)) = error.workspace_problem() {
+        return ServiceError::new(code, message);
+    }
+    ServiceError::new(error.code, error.message)
+}
+
+fn mixed_stage_roots() -> ServiceError {
+    ServiceError::new(
+        "multiple_stage_roots",
+        "Update the TAGnetic SSH helper to stage tracks from multiple workspaces in one request.",
+    )
+}
+
+struct SshFolder<'a> {
+    remote: &'a RemoteSessions,
+    connection: u32,
+    principal: &'a str,
+    origin: &'a FolderEditOrigin,
+    path: &'a str,
+    roots: &'a [String],
+}
+
+impl SshFolder<'_> {
+    fn primary(&self) -> &str {
+        self.owner(self.path)
+    }
+
+    fn owner(&self, path: &str) -> &str {
+        self.roots
+            .iter()
+            .filter(|root| wire_path_within(path, root))
+            .max_by_key(|root| root.len())
+            .map_or(self.path, String::as_str)
+    }
+
+    fn related_roots(&self) -> BTreeSet<&str> {
+        let mut related = BTreeSet::from([self.primary()]);
+        related.extend(
+            self.roots.iter().map(String::as_str).filter(|root| {
+                wire_path_within(root, self.path) || wire_path_within(self.path, root)
+            }),
+        );
+        related
+    }
+
+    fn writers(&self) -> Vec<&str> {
+        let primary = self.primary();
+        std::iter::once(primary)
+            .chain(
+                self.roots
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|root| *root != primary && wire_path_within(root, self.path)),
+            )
+            .collect()
+    }
+
+    fn stage_owner(&self, paths: &[Value]) -> Result<&str, ServiceError> {
+        let mut owner = None;
+        for path in paths {
+            let path = path.as_str().ok_or_else(unavailable)?;
+            if !wire_path_within(path, self.path) {
+                return Err(unavailable());
+            }
+            let root = self.owner(path);
+            if owner.is_some_and(|previous| previous != root) {
+                return Err(mixed_stage_roots());
+            }
+            owner = Some(root);
+        }
+        Ok(owner.unwrap_or_else(|| self.primary()))
+    }
+
+    async fn helper(&self, root: &str, tool: &str, args: Value) -> Result<Value, ServiceError> {
+        self.remote
+            .open_folder_request(self.connection, root, tool, args)
+            .await
+            .map_err(remote_error)
+    }
+
+    fn agent_envelope(&self, tool: &str, args: Value, prepared_import: Option<Value>) -> Value {
+        let mut envelope = json!({
+            "principal":self.principal,"origin":self.origin,"root":self.path,"tool":tool,"args":args,
+        });
+        if let Some(prepared) = prepared_import {
+            envelope["prepared_import"] = prepared;
+        }
+        envelope
+    }
+
+    async fn agent(
+        &self,
+        root: &str,
+        tool: &str,
+        args: Value,
+        prepared_import: Option<Value>,
+    ) -> Result<Value, ServiceError> {
+        self.helper(
+            root,
+            "workspace.agent",
+            self.agent_envelope(tool, args, prepared_import),
+        )
+        .await
+    }
+
+    async fn selection_page(
+        &self,
+        selection: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, ServiceError> {
+        self.agent(
+            self.primary(),
+            "files.selection_page",
+            json!({"selection":selection,"offset":offset,"limit":limit,"fields":[]}),
+            None,
+        )
+        .await
+    }
+
+    async fn preserve_selection_owner(&self, request: &mut Value) -> Result<&str, ServiceError> {
+        let Some(selection) = request["selection"].as_str() else {
+            return request["paths"]
+                .as_array()
+                .map_or(Ok(self.primary()), |paths| self.stage_owner(paths));
+        };
+        if !self
+            .roots
+            .iter()
+            .any(|root| root != self.primary() && wire_path_within(root, self.path))
+        {
+            return Ok(self.primary());
+        }
+        let mut paths = Vec::new();
+        let mut owner = None;
+        let mut offset = 0usize;
+        let max_files = tagrex_service::Grant::default().max_files;
+        loop {
+            let page = self.selection_page(selection, offset, 500).await?;
+            let total = page["total"]
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|count| *count <= max_files)
+                .ok_or_else(unavailable)?;
+            let rows = page["rows"].as_array().ok_or_else(unavailable)?;
+            let tracks = rows
+                .iter()
+                .map(|row| row["path"].clone())
+                .collect::<Vec<_>>();
+            if !tracks.is_empty() {
+                let next_owner = self.stage_owner(&tracks)?;
+                if owner.is_some_and(|previous| previous != next_owner) {
+                    return Err(mixed_stage_roots());
+                }
+                owner = Some(next_owner);
+                if next_owner != self.primary() {
+                    paths.extend(tracks);
+                }
+            }
+            offset += rows.len();
+            if offset == total {
+                break;
+            }
+            if offset > total
+                || rows.is_empty()
+                || page["next_offset"].as_u64() != Some(offset as u64)
+            {
+                return Err(unavailable());
+            }
+        }
+        let owner = owner.unwrap_or_else(|| self.primary());
+        if owner != self.primary() {
+            let fields = request.as_object_mut().ok_or_else(unavailable)?;
+            fields.remove("selection");
+            fields.insert("paths".into(), Value::Array(paths));
+        }
+        Ok(owner)
+    }
+
+    async fn find_draft(&self, args: Value) -> Result<(&str, Value), ServiceError> {
+        let mut missing = None;
+        for root in self.related_roots() {
+            match self.agent(root, "draft.get", args.clone(), None).await {
+                Ok(value) => return Ok((root, value)),
+                Err(error) if error.code == "invalid_handle" => missing = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(missing.unwrap_or_else(unavailable))
+    }
+
+    async fn drafts(&self, args: Value) -> Result<Value, ServiceError> {
+        let mut drafts = Vec::new();
+        for root in self.related_roots() {
+            let mut page = self.agent(root, "draft.list", args.clone(), None).await?;
+            drafts.append(page["drafts"].as_array_mut().ok_or_else(unavailable)?);
+        }
+        Ok(json!({"drafts": drafts}))
+    }
+
+    async fn staging(&self, args: Value) -> Result<Value, ServiceError> {
+        let roots = self.related_roots();
+        if roots.len() == 1 {
+            return self.agent(self.primary(), "staging.get", args, None).await;
+        }
+        let offset = args["offset"].as_u64().unwrap_or(0);
+        let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 500);
+        let mut changes = Vec::new();
+        let mut files = 0u64;
+        let mut revision = 0u64;
+        for root in roots {
+            let remaining = limit.saturating_sub(changes.len() as u64);
+            let mut page = self
+                .agent(
+                    root,
+                    "staging.get",
+                    json!({"offset":offset.saturating_sub(files),"limit":remaining.max(1)}),
+                    None,
+                )
+                .await?;
+            files = files.saturating_add(page["files"].as_u64().ok_or_else(unavailable)?);
+            revision = revision.saturating_add(page["revision"].as_u64().ok_or_else(unavailable)?);
+            if remaining > 0 {
+                changes.append(page["changes"].as_array_mut().ok_or_else(unavailable)?);
+            }
+        }
+        let next = offset.saturating_add(changes.len() as u64);
+        Ok(json!({"revision":revision,"files":files,"offset":offset,
+            "next_offset":(next < files).then_some(next),"changes":changes}))
+    }
+
+    async fn copy_artwork(&self, asset: &str, target: &str) -> Result<String, ServiceError> {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let source = self.primary();
+        let info = self
+            .agent(source, "artwork.inspect", json!({"asset":asset}), None)
+            .await?;
+        let bytes = info["bytes"]
+            .as_u64()
+            .and_then(|size| usize::try_from(size).ok())
+            .filter(|size| (1..=MAX_BYTES).contains(size))
+            .ok_or_else(unavailable)?;
+        let length = bytes.div_ceil(3) * 4;
+        let kind = info["kind"].as_str().ok_or_else(unavailable)?;
+        let mut encoded = String::with_capacity(length);
+        while encoded.len() < length {
+            let page = self
+                .agent(
+                    source,
+                    "artwork.read",
+                    json!({"asset":asset,"offset":encoded.len(),"limit":128 * 1024}),
+                    None,
+                )
+                .await?;
+            let data = page["data"].as_str().ok_or_else(unavailable)?;
+            let next = encoded.len().saturating_add(data.len());
+            if page["offset"].as_u64() != Some(encoded.len() as u64)
+                || page["total"].as_u64() != Some(length as u64)
+                || data.is_empty()
+                || next > length
+            {
+                return Err(unavailable());
+            }
+            encoded.push_str(data);
+        }
+        let uploaded = self
+            .agent(
+                target,
+                "artwork.upload",
+                json!({"data_base64":encoded,"kind":kind}),
+                None,
+            )
+            .await?;
+        uploaded["asset"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(unavailable)
+    }
+}
+
 impl LiveFolder {
     fn available(&self, remote: &RemoteSessions) -> bool {
         !self.closed.load(Ordering::Acquire)
@@ -62,6 +343,19 @@ impl LiveFolder {
                 || self.canonical.is_some(),
                 |id| remote.available_open_folder(id),
             )
+    }
+
+    fn require_available(&self, remote: &RemoteSessions) -> Result<(), ServiceError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        match self.folder.connection_id {
+            Some(connection) => remote
+                .require_open_folder(connection, false)
+                .map_err(|error| ServiceError::new(error.code, error.message)),
+            None if self.canonical.is_some() => Ok(()),
+            None => Err(unavailable()),
+        }
     }
 
     fn start(&self, author: String) -> Result<Work<'_>, ServiceError> {
@@ -237,9 +531,7 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
         .find(|entry| request["folder"].as_str() == Some(entry.folder.id.as_str()))
         .ok_or_else(unavailable)?;
     if action == "tools" {
-        if !folder.available(&remote) {
-            return Err(unavailable());
-        }
+        folder.require_available(&remote)?;
         if let Some(connection) = folder.folder.connection_id {
             let roots = app.state::<OpenFolders>().staging_roots(connection)?;
             let root = roots
@@ -277,75 +569,102 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
     } else {
         None
     };
-    if !folder.available(&remote) {
-        return Err(unavailable());
-    }
-    let mut stage_root = None;
+    folder.require_available(&remote)?;
+    let mut stage_roots = Vec::new();
     let result = if let Some(connection) = folder.folder.connection_id {
         let origin = FolderEditOrigin {
             folder: folder.folder.origin.clone(),
             author,
         };
         let known_roots = app.state::<OpenFolders>().staging_roots(connection)?;
-        let resolve_root = |path: &str| {
-            known_roots
-                .iter()
-                .filter(|root| wire_path_within(path, root))
-                .max_by_key(|root| root.len())
-                .map(String::as_str)
+        let ssh = SshFolder {
+            remote: &remote,
+            connection,
+            principal,
+            origin: &origin,
+            path: &folder.folder.path,
+            roots: &known_roots,
         };
-        let path = &folder.folder.path;
-        let mut root = resolve_root(path).unwrap_or(path);
-        if staging {
-            if let Some(paths) = request["paths"].as_array() {
-                let mut owners = paths.iter().map(|value| {
-                    let track = value.as_str().ok_or_else(unavailable)?;
-                    if !wire_path_within(track, path) {
-                        return Err(unavailable());
-                    }
-                    Ok(resolve_root(track).unwrap_or(path.as_str()))
-                });
-                if let Some(owner) = owners.next() {
-                    root = owner?;
-                    for owner in owners {
-                        if owner? != root {
-                            return Err(ServiceError::new(
-                                "multiple_stage_roots",
-                                "Stage files from each SSH workspace in a separate request.",
-                            ));
-                        }
-                    }
+        tauri::async_runtime::block_on(async {
+            let writers = ssh.writers();
+            let grouped = writers.len() > 1
+                && remote.supports_grouped_open_folder(connection)
+                && (tool.starts_with("draft.") || tool == "staging.get");
+            if !grouped {
+                match tool {
+                    "draft.list" => return ssh.drafts(request).await,
+                    "staging.get" => return ssh.staging(request).await,
+                    "draft.get" => return ssh.find_draft(request).await.map(|(_, draft)| draft),
+                    _ => {}
                 }
             }
-        }
-        stage_root = Some(root.to_owned());
-        tauri::async_runtime::block_on(async {
-            let call = |tool: &'static str, args: Value| {
-                let remote = &remote;
-                async move {
-                    remote
-                        .open_folder_request(connection, root, tool, args)
-                        .await
-                        .map_err(|error| ServiceError::new(error.code, error.message))
+            let mut root = if staging && !grouped {
+                ssh.preserve_selection_owner(&mut request).await?
+            } else {
+                ssh.primary()
+            };
+            if let Some(draft) = request["draft"].as_str().filter(|_| staging && !grouped) {
+                let (owner, _) = ssh.find_draft(json!({"draft":draft,"limit":1})).await?;
+                if tool == "draft.discard" {
+                    root = owner;
+                } else if owner != root {
+                    return Err(mixed_stage_roots());
                 }
-            };
-            let agent_call = |tool: &'static str, args: Value| {
-                call(
-                    "workspace.agent",
-                    json!({
-                        "principal":principal,"origin":origin,"root":path,"tool":tool,"args":args,
-                    }),
-                )
-            };
-            let mut upload = None;
-            let local_cover = if tool == "draft.artwork" && request["remove"] != true {
-                let asset = request["asset"]
-                    .as_str()
-                    .ok_or_else(|| ServiceError::invalid("Choose artwork to stage."))?;
-                control.service.open_folder_cover(principal, asset)?
+            }
+            let call = |tool: &'static str, args: Value| ssh.helper(root, tool, args);
+            let prepared_import = if let Some(release) = request["release"]
+                .as_str()
+                .filter(|_| tool == "draft.import")
+            {
+                remote
+                    .require_open_folder(connection, true)
+                    .map_err(|error| ServiceError::new(error.code, error.message))?;
+                let files = if let Some(selection) = request["selection"].as_str() {
+                    let page = ssh.selection_page(selection, 0, 1).await?;
+                    page["total"]
+                        .as_u64()
+                        .and_then(|total| usize::try_from(total).ok())
+                        .ok_or_else(unavailable)?
+                } else {
+                    request["paths"]
+                        .as_array()
+                        .ok_or_else(|| ServiceError::invalid("Choose tracks in the open folder."))?
+                        .len()
+                };
+                let indices = request
+                    .get("track_indices")
+                    .cloned()
+                    .map(serde_json::from_value::<Vec<usize>>)
+                    .transpose()?;
+                let prepared = control.service.prepare_open_folder_import(
+                    principal,
+                    release,
+                    indices.as_deref(),
+                    files,
+                )?;
+                let fields = request.as_object_mut().ok_or_else(unavailable)?;
+                for name in ["release", "track_indices", "import"] {
+                    fields.remove(name);
+                }
+                Some(serde_json::to_value(prepared)?)
             } else {
                 None
             };
+            let asset = if tool == "draft.artwork" && request["remove"] != true {
+                Some(
+                    request["asset"]
+                        .as_str()
+                        .ok_or_else(|| ServiceError::invalid("Choose artwork to stage."))?,
+                )
+            } else {
+                None
+            };
+            let mut upload = None;
+            let mut copied = None;
+            let local_cover = asset
+                .map(|asset| control.service.open_folder_cover(principal, asset))
+                .transpose()?
+                .flatten();
             if let Some(cover) = local_cover {
                 use base64::Engine as _;
                 let bytes = base64::engine::general_purpose::STANDARD
@@ -354,11 +673,7 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
                         ServiceError::new("artwork_invalid", "The selected artwork is unavailable.")
                     })?;
                 let track = if let Some(selection) = request["selection"].as_str() {
-                    let page = agent_call(
-                        "files.selection_page",
-                        json!({"selection":selection,"limit":1,"fields":[]}),
-                    )
-                    .await?;
+                    let page = ssh.selection_page(selection, 0, 1).await?;
                     page["rows"][0]["path"].as_str().map(str::to_owned)
                 } else {
                     request["paths"][0].as_str().map(str::to_owned)
@@ -392,10 +707,57 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
                     }
                 }
                 request["asset"] = json!(handle);
+            } else if let Some(asset) = asset.filter(|_| root != ssh.primary()) {
+                // The artwork handle was issued in the folder's read workspace.
+                // Import only that owned image into the one track-owning workspace.
+                let handle = ssh.copy_artwork(asset, root).await?;
+                copied = Some(handle.clone());
+                request["asset"] = json!(handle);
             }
-            let response = agent_call(tool, request).await;
+            let roots_current = staging
+                .then(|| app.state::<OpenFolders>().staging_roots(connection))
+                .transpose();
+            let mut response = match roots_current {
+                Ok(Some(roots)) if roots != known_roots => Err(ServiceError::new(
+                    "scope_changed",
+                    "The open SSH workspaces changed. Review the selection again before staging.",
+                )),
+                Ok(_) if grouped => {
+                    let mut envelope = ssh.agent_envelope(tool, request, prepared_import);
+                    envelope["scopes"] = json!(writers);
+                    ssh.helper(root, "connection.agent_folder", envelope).await
+                }
+                Ok(_) => ssh.agent(root, tool, request, prepared_import).await,
+                Err(error) => Err(error),
+            };
             if let Some(handle) = upload {
                 let _ = call("handles.release", json!({"handle":handle})).await;
+            }
+            if let Some(handle) = copied {
+                let _ = ssh
+                    .agent(root, "handles.release", json!({"handle":handle}), None)
+                    .await;
+            }
+            if let Ok(result) = &mut response {
+                if grouped {
+                    let changed = result
+                        .as_object_mut()
+                        .and_then(|object| object.remove("stage_roots"));
+                    if staging {
+                        stage_roots.extend(
+                            changed
+                                .as_ref()
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .filter(|root| writers.contains(root))
+                                .map(str::to_owned),
+                        );
+                    }
+                } else if staging {
+                    stage_roots.push(root.to_owned());
+                }
             }
             response
         })?
@@ -410,14 +772,12 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
             request,
         )?
     };
-    if !folder.available(&remote) {
-        return Err(unavailable());
-    }
-    if staging {
-        if let Some(connection) = folder.folder.connection_id {
+    folder.require_available(&remote)?;
+    if let Some(connection) = folder.folder.connection_id {
+        for root in stage_roots {
             let _ = app.emit(
                 "tagrex://remote-agent-stage-changed",
-                json!({"connectionId":connection,"root":stage_root}),
+                json!({"connectionId":connection,"root":root}),
             );
         }
     }
@@ -430,6 +790,62 @@ fn wire_path_within(path: &str, root: &str) -> bool {
         || path
             .strip_prefix(root)
             .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn nested_ssh_stage_requests_keep_one_track_owner() {
+        let remote = RemoteSessions::default();
+        let origin = FolderEditOrigin {
+            folder: "open-music".into(),
+            author: "Agent".into(),
+        };
+        let roots = ["/music", "/music/album", "/music/album/disc", "/other"].map(str::to_owned);
+        let folder = SshFolder {
+            remote: &remote,
+            connection: 1,
+            principal: "agent",
+            origin: &origin,
+            path: "/music",
+            roots: &roots,
+        };
+        assert_eq!(folder.primary(), "/music");
+        assert_eq!(
+            folder.related_roots(),
+            BTreeSet::from(["/music", "/music/album", "/music/album/disc"])
+        );
+        assert_eq!(
+            folder
+                .stage_owner(&[
+                    json!("/music/album/disc/b.flac"),
+                    json!("/music/album/disc/a.flac")
+                ])
+                .unwrap(),
+            "/music/album/disc"
+        );
+        assert_eq!(
+            folder
+                .stage_owner(&[json!("/music/album/b.flac"), json!("/music/albums/a.flac")])
+                .unwrap_err()
+                .code,
+            "multiple_stage_roots"
+        );
+        assert_eq!(
+            folder
+                .stage_owner(&[json!("/other/a.flac")])
+                .unwrap_err()
+                .code,
+            "folder_closed"
+        );
+        let album = SshFolder {
+            path: "/music/album",
+            ..folder
+        };
+        assert_eq!(album.writers(), ["/music/album", "/music/album/disc"]);
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]

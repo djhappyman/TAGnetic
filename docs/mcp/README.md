@@ -99,6 +99,11 @@ replace earlier staged values. Closing that folder warns about pending edits
 and active agent work, then discards changes that originated there if confirmed.
 A temporary SSH interruption preserves the workspace and its stage.
 
+An SSH selection can include tracks from a separately approved workspace
+inside the open folder. Keep those tracks in one ordered request for
+operations such as numbering and release imports. The proposed edits appear
+together in the connection's Staged view for review and Apply.
+
 ### Upscale an embedded JPEG
 
 1. In the folder, call `embedded_artwork` with
@@ -122,8 +127,10 @@ can transfer that prepared asset to the SSH folder when staging the embed.
 Use the folder catalogue as the list of supported actions. Scoped previews
 cover tag editing and transformations, renames and moves within folder
 authority, import, tag encoding and blocks, duplicate and BPM analysis, and
-artwork. Look up an online release with the provider tools. For SSH release
-import, supply the typed `import` data in the folder request.
+artwork. To import a provider release, pass its `release` handle to
+`stage_import` with the target paths or selection. Supply `track_indices`
+in file order to change the mapping. This works in Local and SSH folders.
+Use typed `import` values when supplying release data directly.
 
 Audio rendering from Split, Join, Convert and restoration, plus playlist and
 CSV export and loose-image output, have separate publication workflows in the

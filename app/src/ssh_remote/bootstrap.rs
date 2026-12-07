@@ -181,7 +181,9 @@ impl Server {
                 || !hello.compatible_tags
                 || !super::media::has(hello, "track.artwork")
                 || !super::media::has(hello, "workspace.supported")
-                || !super::media::has(hello, "workspace.folder_tools"))
+                || !super::media::has(hello, "workspace.folder_tools")
+                || !super::media::has(hello, "workspace.release_receipts")
+                || !super::media::has(hello, "workspace.grouped_agent_stage"))
             && self.platform.is_some_and(available);
         HelperStatus {
             managed: self.scope == Scope::Managed,

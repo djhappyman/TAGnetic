@@ -23,13 +23,19 @@ mod catalog;
 mod domains;
 mod json_accounting;
 mod open_folders;
-pub use open_folders::{open_folder_tool, open_folder_tool_catalog, FolderEditOrigin};
+pub use open_folders::{
+    open_folder_tool, open_folder_tool_catalog, FolderEditOrigin, PreparedFolderImport,
+};
 mod outputs;
 mod plans;
 pub mod private_storage;
 mod recovery;
 mod saved_rows;
 use saved_rows::SnapshotRows;
+mod ssh_agent_group;
+pub use ssh_agent_group::{
+    combine_ssh_agent_draft_digest, SshAgentGroupRequest, SshAgentStageScope,
+};
 mod ssh_group_scope;
 mod ssh_reorganize;
 pub use ssh_reorganize::SshMoveTarget;
@@ -1534,9 +1540,15 @@ impl Service {
     }
     fn own_drafts(&self, principal: &Principal) -> ServiceResult<Value> {
         let state = lock(&self.0.state)?;
-        Ok(
-            json!({"drafts":state.plans.values().filter(|p|p.owner==principal.id).map(|p|json!({"draft":p.id,"digest":p.digest,"files":p.plan.changes.len(),"description":p.plan.description})).collect::<Vec<_>>()}),
-        )
+        let drafts = state.plans.values().filter(|plan| plan.owner == principal.id).map(|plan| {
+            let files = if plan.live {
+                state.stage.live_scope_files(&plan.scope)
+            } else {
+                plan.plan.changes.len()
+            };
+            json!({"draft":plan.id,"digest":plan.digest,"files":files,"description":plan.plan.description})
+        }).collect::<Vec<_>>();
+        Ok(json!({"drafts":drafts}))
     }
     fn field(&self, principal: &Principal, args: &Value) -> ServiceResult<Value> {
         let paths = self.paths(principal, args, "read")?;

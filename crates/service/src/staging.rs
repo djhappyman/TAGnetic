@@ -210,6 +210,7 @@ struct Claim {
 }
 /// One committed revision boundary, so a delta can be projected without walking
 /// the whole stage. Bounded both by count and by recorded fields.
+#[derive(Clone)]
 struct StageHistory {
     revision: u64,
     keys: Vec<StageKey>,
@@ -267,7 +268,77 @@ pub(super) struct StageState {
     asset_bytes: usize,
     asset_seq: u64,
 }
+
+/// The fields an agent stage publication or discard can mutate. Keep artwork
+/// caches and existing Online Import Undo entries out of the rollback copy.
+pub(super) struct AgentStageRollback {
+    plan: Option<PlanDto>,
+    revision: u64,
+    claims: BTreeMap<StageKey, Claim>,
+    human_protected: BTreeMap<StageKey, u64>,
+    online_import_owners: BTreeMap<StageKey, OnlineImportOwnership>,
+    human_plan: Option<PlanDto>,
+    history: VecDeque<StageHistory>,
+    history_fields: usize,
+    history_overflowed: bool,
+    bytes: usize,
+    raw_inputs: BTreeMap<StageKey, RecordedInput>,
+    derived_inputs: BTreeMap<StageKey, RecordedInput>,
+    input_bytes: usize,
+}
+
+impl AgentStageRollback {
+    pub(super) fn capture(state: &State) -> Self {
+        let stage = &state.stage;
+        Self {
+            plan: state.manual_plan.clone(),
+            revision: state.manual_revision,
+            claims: stage.claims.clone(),
+            human_protected: stage.human_protected.clone(),
+            online_import_owners: stage.online_import_owners.clone(),
+            human_plan: stage.human_plan.clone(),
+            history: stage.history.clone(),
+            history_fields: stage.history_fields,
+            history_overflowed: stage.history_overflowed,
+            bytes: stage.bytes,
+            raw_inputs: stage.raw_inputs.clone(),
+            derived_inputs: stage.derived_inputs.clone(),
+            input_bytes: stage.input_bytes,
+        }
+    }
+
+    pub(super) fn restore(self, state: &mut State) {
+        state.manual_plan = self.plan;
+        state.manual_revision = self.revision;
+        let stage = &mut state.stage;
+        stage.claims = self.claims;
+        stage.human_protected = self.human_protected;
+        stage.online_import_owners = self.online_import_owners;
+        stage.human_plan = self.human_plan;
+        stage.history = self.history;
+        stage.history_fields = self.history_fields;
+        stage.history_overflowed = self.history_overflowed;
+        stage.bytes = self.bytes;
+        stage.raw_inputs = self.raw_inputs;
+        stage.derived_inputs = self.derived_inputs;
+        stage.input_bytes = self.input_bytes;
+        stage.invalidate_indexes();
+    }
+}
 impl StageState {
+    pub(super) fn live_scope_files(&self, scope: &BTreeSet<StageKey>) -> usize {
+        let mut count = 0;
+        let mut last = None;
+        for key in scope {
+            let path = key.path.as_ref();
+            if last != Some(path) && self.claims.contains_key(key) {
+                count += 1;
+                last = Some(path);
+            }
+        }
+        count
+    }
+
     fn invalidate_indexes(&mut self) {
         self.manual_index = None;
         self.human_index = None;
@@ -403,7 +474,7 @@ impl StageState {
 }
 
 const HUMAN: &str = "human";
-const STAGE_BUDGET: usize = 128 * 1024 * 1024;
+pub(super) const STAGE_BUDGET: usize = 128 * 1024 * 1024;
 pub(super) const MAX_HISTORY_REVISIONS: usize = 128;
 const MAX_DELTA_FIELDS: usize = 2048;
 const MAX_HISTORY_FIELDS: usize = 8_192;
@@ -1950,7 +2021,7 @@ struct HumanPatch {
     recompute: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SshCheckpointState {
     pub(super) settled_group: Option<String>,
     pub(super) pending_group: Option<String>,
@@ -2003,6 +2074,7 @@ impl Service {
         let Some(owner) = &self.0.ssh_owner else {
             return Ok(());
         };
+        super::ssh_agent_group::recover_stage_checkpoint(&self.0.directory)?;
         let file = self.0.directory.join("staged.json");
         let bytes = match private_storage::read_bounded(&file, STAGE_BUDGET + 32 * 1024 * 1024) {
             Ok(bytes) => bytes,
@@ -3199,8 +3271,16 @@ impl Service {
         Ok((excluded.iter().map(StageKey::public).collect(), replace))
     }
     pub(super) fn discard_stage_contribution(&self, id: &str) -> ServiceResult<()> {
-        let contribution = owner(id);
         let mut state = lock(&self.0.state)?;
+        let value = Self::discard_stage_contribution_locked(&mut state, id);
+        drop(state);
+        if let Some(value) = value {
+            self.emit("shared_stage_changed", value);
+        }
+        Ok(())
+    }
+    pub(super) fn discard_stage_contribution_locked(state: &mut State, id: &str) -> Option<Value> {
+        let contribution = owner(id);
         let mut remove = BTreeSet::new();
         for (key, claim) in &mut state.stage.claims {
             if claim.owners.remove(&contribution) && claim.owners.is_empty() {
@@ -3208,7 +3288,7 @@ impl Service {
             }
         }
         if remove.is_empty() {
-            return Ok(());
+            return None;
         }
         state.stage.claims.retain(|key, _| !remove.contains(key));
         state.stage.retain_inputs(|key| !remove.contains(key));
@@ -3225,11 +3305,8 @@ impl Service {
         }
         state.manual_revision = state.manual_revision.wrapping_add(1);
         state.stage.invalidate_indexes();
-        record_change(&mut state, remove.clone(), false);
-        let value = event(&state, &remove);
-        drop(state);
-        self.emit("shared_stage_changed", value);
-        Ok(())
+        record_change(state, remove.clone(), false);
+        Some(event(state, &remove))
     }
     pub(super) fn live_projection(
         &self,

@@ -810,6 +810,35 @@ test('one Staged Apply and Undo cover both approved SSH folder tabs', async ({pa
   ]);
 });
 
+test('Apply uses the staged writer after opening a nested SSH tab', async ({page}) => {
+  const parent = '/remote/Music';
+  const child = parent + '/Nested';
+  const path = child + '/track-0.flac';
+  await remoteFixture(page, parent, ['workspace.call', 'workspace.group_apply'], child);
+  await page.getByRole('button', {name:sourceButton}).click();
+  await page.getByRole('button', {name:'Test server', exact:true}).click();
+  const calls = async tool => (await commands(page, 'ssh_remote_workspace_call'))
+    .filter(call => call.tool === tool);
+  await expect.poll(() => commands(page, 'ssh_remote_scan_start')).toHaveLength(1);
+  await page.evaluate(() => window.remoteFixture.scans.get(1).finish());
+  await page.evaluate(async ({parent, path}) => {
+    await window.__TAURI__.core.invoke('ssh_remote_workspace_call', {
+      root:parent, tool:'desktop.edit', args:{revision:0, edits:[{path, field:'title', value:'Parent draft'}]},
+    });
+    window.emitNative('tagrex://remote-agent-stage-changed', {connectionId:10, root:parent});
+  }, {parent, path});
+  await expect(page.locator('#staged-tab-count')).toHaveText('1');
+  await page.getByRole('tab', {name:'Nested', exact:true}).click();
+  await expect.poll(() => commands(page, 'ssh_remote_scan_start')).toHaveLength(2);
+  await emitPage(page, 2, {offset:0,count:1,sequence:1,done:true});
+  await page.getByRole('tab', {name:/^Staged/}).click();
+  await expect(trackRows(page)).toHaveCount(1);
+  await page.locator('#diff-apply').click();
+  await expect.poll(() => calls('desktop.apply')).toEqual([
+    expect.objectContaining({root:parent, args:expect.objectContaining({paths:[path], revision:1})}),
+  ]);
+});
+
 test('unreadable SSH files stay in the group with a red filename and no editable tags', async ({page}) => {
   await remoteFixture(page);
   await page.getByRole('button', {name:sourceButton}).click();
