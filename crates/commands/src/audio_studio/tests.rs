@@ -1194,10 +1194,13 @@ fn repair_recipes_round_trip_masks_and_keep_legacy_rectangles() {
 #[test]
 fn confined_publication_rejects_a_destination_moved_under_a_replaced_root() {
     let fixture = fixtures();
-    let active = fixture.path().join("output-library");
-    let peer = fixture.path().join("peer-library");
+    // The SSH helper hands Studio canonical approved paths. On macOS the
+    // temporary directory can be named through the /var symlink.
+    let fixture_root = fixture.path().canonicalize().unwrap();
+    let active = fixture_root.join("output-library");
+    let peer = fixture_root.join("peer-library");
     let destination = active.join("Exports");
-    let moved = fixture.path().join("original-output-library");
+    let moved = fixture_root.join("original-output-library");
     fs::create_dir_all(&destination).unwrap();
     fs::create_dir(&peer).unwrap();
     let source = peer.join("first.wav");
@@ -1243,7 +1246,7 @@ fn confined_publication_rejects_a_destination_moved_under_a_replaced_root() {
             &active,
             &access,
             (&read, authority, None),
-            &fixture.path().join("recovery"),
+            &fixture_root.join("recovery"),
             None,
         )
         .unwrap();

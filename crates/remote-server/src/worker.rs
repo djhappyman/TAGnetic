@@ -11,7 +11,6 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
-#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::os::unix::{
@@ -61,7 +60,6 @@ fn check_peer(stream: &UnixStream) -> io::Result<()> {
     let uid = socket_peercred(stream)?.uid.as_raw();
     #[cfg(target_os = "macos")]
     let uid = {
-        use std::os::fd::AsRawFd;
         let (mut uid, mut gid) = (0, 0);
         // SAFETY: the stream owns the descriptor and both out-pointers are valid.
         if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
@@ -79,10 +77,36 @@ fn check_peer(stream: &UnixStream) -> io::Result<()> {
 }
 
 struct WorkerDirectory {
-    #[cfg(target_os = "linux")]
     file: File,
-    #[cfg(target_os = "macos")]
-    path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl WorkerDirectory {
+    fn in_directory<T: Send>(
+        &self,
+        operation: impl FnOnce() -> io::Result<T> + Send,
+    ) -> io::Result<T> {
+        unsafe extern "C" {
+            fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
+        }
+
+        // Darwin has no bindat/connectat for Unix sockets. This dedicated
+        // thread resolves relative paths from the retained directory and
+        // drops its thread-local working directory when it exits.
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .name("tagnetic-remote-directory".into())
+                .spawn_scoped(scope, move || {
+                    // SAFETY: self retains a live, verified directory descriptor.
+                    if unsafe { pthread_fchdir_np(self.file.as_raw_fd()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    operation()
+                })?
+                .join()
+                .map_err(|_| io::Error::other("Worker directory thread failed"))?
+        })
+    }
 }
 
 fn worker_dir(path: &Path) -> io::Result<WorkerDirectory> {
@@ -91,47 +115,55 @@ fn worker_dir(path: &Path) -> io::Result<WorkerDirectory> {
     }
     verify_private(path, true)?;
     #[cfg(target_os = "linux")]
-    {
-        let file = File::from(openat2(
-            CWD,
-            path,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )?);
-        let metadata = file.metadata()?;
-        if metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Worker directory must be private to the current user",
-            ));
-        }
-        Ok(WorkerDirectory { file })
-    }
+    let file = File::from(openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?);
     #[cfg(target_os = "macos")]
-    {
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
         let canonical = crate::library::canonical_folder(path)?;
-        verify_private(&canonical, true)?;
-        Ok(WorkerDirectory { path: canonical })
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(canonical)?
+    };
+    let metadata = file.metadata()?;
+    if metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Worker directory must be private to the current user",
+        ));
     }
+    Ok(WorkerDirectory { file })
 }
 
+#[cfg(target_os = "linux")]
 fn socket_path(directory: &WorkerDirectory) -> PathBuf {
-    // The Linux directory descriptor keeps socket operations attached when
-    // an ancestor is replaced. macOS uses the private canonical directory.
-    #[cfg(target_os = "linux")]
-    return PathBuf::from("/proc/self/fd")
+    PathBuf::from("/proc/self/fd")
         .join(directory.file.as_raw_fd().to_string())
-        .join("remote.sock");
-    #[cfg(target_os = "macos")]
-    return directory.path.join("remote.sock");
+        .join("remote.sock")
 }
 
 fn bind(directory: &WorkerDirectory) -> io::Result<(UnixListener, File)> {
     #[cfg(target_os = "linux")]
-    let lease = open_private_lock_in(&directory.file, OsStr::new("remote-worker.lock"))?;
+    return bind_socket(
+        &socket_path(directory),
+        open_private_lock_in(&directory.file, OsStr::new("remote-worker.lock"))?,
+    );
     #[cfg(target_os = "macos")]
-    let lease = open_private_lock(&directory.path.join("remote-worker.lock"))?;
+    return directory.in_directory(|| {
+        bind_socket(
+            Path::new("remote.sock"),
+            open_private_lock(Path::new("./remote-worker.lock"))?,
+        )
+    });
+}
+
+fn bind_socket(socket: &Path, lease: File) -> io::Result<(UnixListener, File)> {
     lease.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -139,9 +171,8 @@ fn bind(directory: &WorkerDirectory) -> io::Result<(UnixListener, File)> {
         ),
         TryLockError::Error(error) => error,
     })?;
-    let socket = socket_path(directory);
-    match permitted_socket(&socket) {
-        Ok(_) => match UnixStream::connect(&socket) {
+    match permitted_socket(socket) {
+        Ok(_) => match UnixStream::connect(socket) {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
@@ -149,15 +180,15 @@ fn bind(directory: &WorkerDirectory) -> io::Result<(UnixListener, File)> {
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                fs::remove_file(&socket)?;
+                fs::remove_file(socket)?;
             }
             Err(error) => return Err(error),
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(&socket)?;
-    fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
+    let listener = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
     Ok((listener, lease))
 }
 
@@ -389,8 +420,14 @@ fn is_worker_starting(error: &io::Error) -> bool {
 }
 
 fn connect(directory: &WorkerDirectory) -> io::Result<UnixStream> {
-    let path = socket_path(directory);
-    let metadata = permitted_socket(&path)?;
+    #[cfg(target_os = "linux")]
+    return connect_socket(&socket_path(directory));
+    #[cfg(target_os = "macos")]
+    return directory.in_directory(|| connect_socket(Path::new("remote.sock")));
+}
+
+fn connect_socket(path: &Path) -> io::Result<UnixStream> {
+    let metadata = permitted_socket(path)?;
     if metadata.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -464,5 +501,6 @@ mod tests {
         let actual = displaced.join("worker");
         assert!(actual.join("remote-worker.lock").is_file());
         assert!(UnixStream::connect(actual.join("remote.sock")).is_ok());
+        assert!(connect(&approved).is_ok());
     }
 }
