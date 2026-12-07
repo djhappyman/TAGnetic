@@ -16,6 +16,7 @@ export function coverHarness(source, paths, pending, plan, current = true) {
   const calls = { adopt: [], toast: [], invoke: [] };
   const subject = { paths };
   const context = vm.createContext({
+    isRemoteWorkspaceActive: () => false,
     captureSelection: () => subject, previewPlan: pending,
     invoke: async (...args) => { calls.invoke.push(args); return plan; },
     isSelectionCurrent: () => typeof current === 'function' ? current() : current,

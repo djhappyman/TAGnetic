@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-07
+
+- **SSH music libraries.** Browse remote folders in the normal workbench.
+  TAGnetic reads and writes the original tracks on the server and keeps the
+  staged edits and Undo history with that connection. The connection menu
+  manages the bundled helper and can remember an SSH password in the system
+  credential store.
+- **Folder tabs.** Keep recursive folder views open within Local or an SSH
+  connection. Use one Staged view for the connection, and switch between
+  servers with their own colours and remembered folders.
+- **Remote tools and playback.** Stream and seek recordings with visible
+  buffering. Match releases, edit artwork, analyse duplicates or tempo, and
+  use Audio Studio with the selected server's files.
+- **SSH agent staging.** Pair an agent to a specific server and approved
+  folder. It can read the library and prepare tags while you work elsewhere
+  in TAGnetic. Review the proposed changes in Staged before Apply.
+- **Faster SSH scans.** The first rows arrive promptly and larger compressed
+  pages fill in the rest of the library as you work. The Inspector looks up
+  shared artwork for the current selection on the server.
+
 ## [1.5.4] - 2026-12-02
 
 - **Artwork optimiser.** Review space savings across selected tracks, with

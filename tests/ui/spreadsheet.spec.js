@@ -179,20 +179,49 @@ async function openGroupedPack(page) {
   await expect(page.locator('#tracks-body tr.group-head')).toHaveCount(3);
 }
 
+test('toolbar paste refuses to stage into another folder after waiting on the clipboard', async ({ page }) => {
+  await openGroupedPack(page);
+  await page.getByRole('button', { name: 'Open a folder tab' }).click();
+  await expect(page.getByRole('tab', { name: 'New Tab' })).toHaveAttribute('aria-selected', 'true');
+  await page.locator('#ribbon-open-folder').click();
+  await page.locator('#root').fill('/dropped/Pack/CD1');
+  await page.locator('#root').press('Enter');
+  const folder = page.getByRole('tab', { name: 'CD1', exact: true });
+  const parent = page.getByRole('tab', { name: 'Pack', exact: true });
+  await expect(folder).toHaveAttribute('aria-selected', 'true');
+  await cell(page, 'title').click();
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText: () => new Promise(resolve => { window.resolveFixtureClipboard = resolve; }) },
+    });
+  });
+  await cell(page, 'title').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: /^Paste/ }).click();
+  await expect.poll(() => page.evaluate(() => typeof window.resolveFixtureClipboard)).toBe('function');
+  const before = await calls(page, 'preview_tag_edits');
+  await parent.click();
+  await cell(page, 'title', 2).click();
+  await page.evaluate(() => window.resolveFixtureClipboard('Unexpected destination'));
+  await expect(page.getByText('The paste destination changed. Select the cells and try again.')).toBeVisible();
+  expect(await calls(page, 'preview_tag_edits')).toBe(before);
+  expect(await page.evaluate(() => window.tagrex.previewPlan?.changes?.length ?? 0)).toBe(0);
+});
+
 test('the ARIA grid publishes every grouped model row in one contiguous index space', async ({ page }) => {
   await openGroupedPack(page);
   const rows = page.locator('#tracks-body > tr:not(.spacer)');
   await expect(page.locator('#tracks')).toHaveAttribute('aria-rowcount', '8');
   await expect(page.locator('#tracks thead tr')).toHaveAttribute('aria-rowindex', '1');
   expect(await rows.evaluateAll((nodes) => nodes.map((node) => Number(node.getAttribute('aria-rowindex'))))).toEqual([2, 3, 4, 5, 6, 7, 8]);
-  await page.locator('#tracks-body tr.group-head .group-caret').first().click();
+  await page.locator('#tracks-body tr.group-head[data-group="/dropped/Pack/CD1"] .group-caret').click();
   await expect(page.locator('#tracks')).toHaveAttribute('aria-rowcount', '6');
   expect(await rows.evaluateAll((nodes) => nodes.map((node) => Number(node.getAttribute('aria-rowindex'))))).toEqual([2, 3, 4, 5, 6]);
 });
 
 test('batch validation identifies the same grid row and file as the grouped table', async ({ page }) => {
   await openGroupedPack(page);
-  const target = cell(page, 'year', 2);
+  const target = page.locator('#tracks-body tr[data-path="/dropped/Pack/CD2/01 c.mp3"] td[data-field="year"]');
   const index = await target.locator('..').getAttribute('aria-rowindex');
   await target.click();
   await paste(page, 'invalid-year');

@@ -700,6 +700,30 @@ impl QueryIndex {
             _snapshot_ownership: RowOwnership::default(),
         }
     }
+    pub fn indexed_path(&self, index: usize) -> Option<&str> {
+        self.rows.get(index).map(|row| row.path.as_str())
+    }
+
+    /// Restrict a saved query index to a desktop folder view or an exact set
+    /// of staged rows. The fork shares the underlying immutable metadata.
+    pub fn fork_path_view(
+        &self,
+        folders: &[std::path::PathBuf],
+        selected: &std::collections::BTreeSet<std::path::PathBuf>,
+    ) -> Result<Self, QueryError> {
+        let mut positions = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if index.is_multiple_of(128) && !self.is_current() {
+                return Err(QueryError::Cancelled);
+            }
+            let path = std::path::Path::new(&row.path);
+            if selected.contains(path) || folders.iter().any(|folder| path.starts_with(folder)) {
+                positions.push(index);
+            }
+        }
+        self.fork_snapshot_rows(Some(&positions))
+    }
+
     /// Create independent query/cancellation/cache state over admitted immutable
     /// saved rows. No saved tag/search strings are cloned or reinterpreted.
     pub fn fork_snapshot_rows(&self, selected: Option<&[usize]>) -> Result<Self, QueryError> {

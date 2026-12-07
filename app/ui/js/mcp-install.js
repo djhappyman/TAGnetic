@@ -17,10 +17,12 @@ export function mcpCheckCommand(client) {
   return client === 'OpenCode' ? 'opencode mcp list' : 'codex mcp list';
 }
 
-export function mcpPairingGrant(root) {
+export function mcpPairingGrant(root, remote = false) {
   return {
-    roots: [root],
-    actions: ['read', 'stage', 'write', 'providers', 'settings', 'outputs', 'history', 'open', 'playback', 'ui'],
+    roots: remote ? [] : [root],
+    actions: remote
+      ? ['read', 'ssh_read', 'ssh_stage']
+      : ['read', 'stage', 'write', 'providers', 'settings', 'outputs', 'history', 'open', 'playback', 'ui'],
     fields: [], providers: [], max_files: 100000, expires_at: null,
   };
 }

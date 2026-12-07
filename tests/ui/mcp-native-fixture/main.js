@@ -23,8 +23,16 @@ window.__TAURI__ = {
     listeners.get(name).add(listener);
     return () => listeners.get(name).delete(listener);
   } },
-  core: { invoke: async (command, args = {}) => {
+  core: { Channel: class {}, invoke: async (command, args = {}) => {
     state.calls.push(command);
+    if (command === state.heldCommand) {
+      state.heldCommand = null;
+      await new Promise(resolve => { state.releaseCommand = resolve; });
+    }
+    if (command === 'ssh_remote_connect') return { connectionId: 1, hello: { protocol: 1, version: 'test', capabilities: ['browse', 'scan'], roots: ['/remote/music'] } };
+    if (command === 'ssh_remote_scan_start') return 1;
+    if (['ssh_remote_scan_stop', 'ssh_remote_disconnect'].includes(command)) return true;
+    if (command === 'mcp_adopt_draft' && state.adoptPlan) return copy(state.adoptPlan);
     if (command === 'mcp_agent_status') return {
       enabled: state.enabled,
       can_reconnect: state.clients.some(client => !client.revoked),

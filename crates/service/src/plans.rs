@@ -97,8 +97,8 @@ pub(super) struct SealedPlan {
     pub(super) live: bool,
     pub(super) scope: BTreeSet<super::staging::StageKey>,
 }
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct Identity {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Identity {
     canonical: PathBuf,
     size: u64,
     modified_nanos: u128,
@@ -106,16 +106,22 @@ struct Identity {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
     #[cfg(windows)]
     file_id: windows_identity::WindowsIdentity,
 }
 impl Identity {
-    fn read(path: &Path) -> ServiceResult<Self> {
+    pub(super) fn read(path: &Path) -> ServiceResult<Self> {
         let canonical = fs::canonicalize(path)?;
+        let file = fs::File::open(&canonical)?;
+        Ok(Self::from_file(canonical, &file)?)
+    }
+
+    pub(super) fn from_file(canonical: PathBuf, file: &fs::File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
         #[cfg(windows)]
-        let (metadata, file_id) = windows_identity::read(&canonical)?;
-        #[cfg(not(windows))]
-        let metadata = fs::metadata(path)?;
+        let file_id = windows_identity::from_file(file)?;
         Ok(Self {
             canonical,
             size: metadata.len(),
@@ -134,11 +140,82 @@ impl Identity {
                 use std::os::unix::fs::MetadataExt;
                 metadata.ino()
             },
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.ctime(), metadata.ctime_nsec())
+            },
             #[cfg(windows)]
             file_id,
         })
     }
+
+    pub(super) fn matches_open_file(&self, file: &fs::File) -> std::io::Result<bool> {
+        Ok(Self::from_file(self.canonical.clone(), file)? == *self)
+    }
 }
+/// Stable approved directory evidence for recovery across worker restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct SshRootIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    created: Option<SystemTime>,
+    #[cfg(windows)]
+    file_id: windows_identity::WindowsIdentity,
+}
+
+impl SshRootIdentity {
+    pub(super) fn read(root: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(root)?
+        };
+        #[cfg(unix)]
+        let file = File::open(root)?;
+        Self::from_file(&file)
+    }
+
+    pub(super) fn from_file(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(io::Error::other(
+                "The approved SSH library is not a directory",
+            ));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            created: metadata.created().ok(),
+            #[cfg(windows)]
+            file_id: windows_identity::from_file(file)?,
+        })
+    }
+
+    pub(super) fn same_volume(&self, other: &Identity) -> bool {
+        #[cfg(unix)]
+        {
+            self.device == other.device
+        }
+        #[cfg(windows)]
+        {
+            self.file_id.volume() == other.file_id.volume()
+        }
+    }
+}
+
 #[derive(Default)]
 struct PlanIntent {
     tags: HashMap<String, BTreeSet<String>>,
@@ -216,7 +293,7 @@ fn release_track_totals(release: &ReleaseDto, indices: &[usize]) -> Vec<Option<u
         })
         .collect()
 }
-fn check_locked_fields(app: &App, plan: &PlanDto) -> ServiceResult<()> {
+pub(super) fn check_locked_fields(app: &App, plan: &PlanDto) -> ServiceResult<()> {
     let locked = app.locked_fields().into_iter().collect::<BTreeSet<_>>();
     if plan.changes.iter().any(|change| {
         change
@@ -234,6 +311,41 @@ fn check_locked_fields(app: &App, plan: &PlanDto) -> ServiceResult<()> {
         return Err(ServiceError::new("field_locked","A field touched by this prepared plan is now locked; prepare it again respecting the current locks"));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum PlanMode {
+    Stage,
+    Detached,
+    Quick,
+}
+
+/// A server-built folder artwork proposal. Hold each workspace's review
+/// while the helper prepares every other workspace in the same selection.
+pub struct SshFolderCoverReview<'a> {
+    service: &'a Service,
+    plan: PlanDto,
+    revision: u64,
+    touches: Vec<StageFieldRef>,
+    _mutation: MutexGuard<'a, ()>,
+}
+
+impl SshFolderCoverReview<'_> {
+    pub fn stage(self) -> ServiceResult<Value> {
+        let matched = self.plan.changes.len();
+        let result = self.service.publish_manual_plan_with_intents(
+            Some(self.plan),
+            self.revision,
+            self.touches,
+        )?;
+        if !result.accepted {
+            return Err(ServiceError::conflict(
+                "The stage changed. Choose the folder artwork again.",
+            ));
+        }
+        self.service.checkpoint_ssh_stage()?;
+        Ok(json!({"matched": matched}))
+    }
 }
 
 impl Service {
@@ -284,7 +396,7 @@ impl Service {
                 self.discard_stage_contribution(id)?;
                 Ok(json!({"discarded":id}))
             }
-            "plan.commit" => self.commit(principal, args, None),
+            "plan.commit" => self.commit(principal, args, None, false),
             "files.write" => {
                 self.grant(principal, "write")?;
                 let mut intent = args.clone();
@@ -299,9 +411,10 @@ impl Service {
                 if let Some(existing) = self.find_operation(principal, key, &intent_digest)? {
                     return Ok(existing);
                 }
-                let mut created = self.create_plan(principal, "draft.create", args, false)?;
+                let mut created =
+                    self.create_plan(principal, "draft.create", args, PlanMode::Detached)?;
                 created["idempotency_key"] = json!(key);
-                self.commit(principal, &created, Some(&intent_digest))
+                self.commit(principal, &created, Some(&intent_digest), false)
             }
             "operations.status" => {
                 let operations: Vec<_> =
@@ -351,15 +464,335 @@ impl Service {
                 )
             }
             "history.undo" | "history.redo" => self.history_mutation(principal, tool, args),
-            _ => self.create_plan(principal, tool, args, true),
+            _ => self.create_plan(principal, tool, args, PlanMode::Stage),
         }
     }
+    /// Use the desktop release matching engines against the approved SSH
+    /// selection. Provider credentials and provider HTTP remain on the client.
+    pub fn match_ssh_release(
+        &self,
+        principal: &Principal,
+        args: &Value,
+        suggest_order: bool,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let paths = self.paths(principal, args, "read")?;
+        let tracks = serde_json::from_value::<Vec<tagrex_commands::ImportTrackDto>>(
+            args.get("tracks")
+                .cloned()
+                .ok_or_else(|| ServiceError::invalid("Release tracks are required"))?,
+        )?;
+        let state = lock(&self.0.app)?;
+        let app = state.as_ref().ok_or_else(no_library)?;
+        app.read_track_rows(&paths)?;
+        if suggest_order {
+            let release = serde_json::from_value::<Vec<tagrex_commands::ImportTrackDto>>(
+                args.get("release_tracks")
+                    .cloned()
+                    .ok_or_else(|| ServiceError::invalid("Full track list is required"))?,
+            )?;
+            Ok(serde_json::to_value(
+                app.check_import_order(&paths, &tracks, &release)?,
+            )?)
+        } else {
+            Ok(serde_json::to_value(app.auto_align(&paths, &tracks)?)?)
+        }
+    }
+
+    pub fn preview_ssh_tool(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        args: &Value,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+        let scoped_args = if command == "preview_transform_over_plan" {
+            let plan: PlanDto = serde_json::from_value(args["plan"].clone())?;
+            self.validate_plan(principal, &self.grant(principal, "read")?, &plan, false)?;
+            json!({"paths":plan.changes.iter().map(|change| &change.path).collect::<Vec<_>>()})
+        } else if command == "probe_tags_from_name" {
+            json!({"paths":[args["path"]]})
+        } else {
+            args.clone()
+        };
+        // Editing a custom column validates its mask before any rows are
+        // requested. All file-bearing invocations retain normal membership checks.
+        let paths = if tool == "desktop.preview_mask"
+            && matches!(command, "render_column" | "render_columns")
+            && scoped_args["paths"].as_array().is_some_and(Vec::is_empty)
+        {
+            self.check_grant(principal, "read")?;
+            Vec::new()
+        } else {
+            self.paths(principal, &scoped_args, "read")?
+        };
+        let working = self.manual_plan()?;
+        let guard = lock(&self.0.app)?;
+        let app = guard.as_ref().ok_or_else(no_library)?;
+        app.read_track_rows(&paths)?;
+        let field = |key: &str| {
+            args.get(key)
+                .cloned()
+                .ok_or_else(|| ServiceError::invalid(format!("{key} is required")))
+        };
+        match tool {
+            "desktop.preview_numbers" => {
+                let groups = serde_json::from_value::<Vec<String>>(field("groups")?)?;
+                let options = serde_json::from_value(field("options")?)?;
+                Ok(serde_json::to_value(
+                    app.preview_numbering_dialog_with_cancel(
+                        &paths,
+                        &groups,
+                        &options,
+                        working.as_ref(),
+                        || false,
+                    )?,
+                )?)
+            }
+            "desktop.preview_fields" => {
+                let operations = serde_json::from_value::<Vec<tagrex_commands::FieldOperation>>(
+                    field("operations")?,
+                )?;
+                let mut plan =
+                    app.preview_field_operations(&paths, &operations, working.as_ref())?;
+                if flag(args, "fresh_warnings") {
+                    let inherited = working.as_ref().map_or(0, |base| base.unrendered.len());
+                    plan.unrendered
+                        .drain(..inherited.min(plan.unrendered.len()));
+                }
+                Ok(serde_json::to_value(plan)?)
+            }
+            "desktop.preview_mask" => {
+                let mask = || required(args, "mask");
+                let text = || required(args, "text");
+                let output = match command {
+                    "render_column" => serde_json::to_value(
+                        app.render_column(required(args, "pattern")?, &paths)?,
+                    )?,
+                    "render_columns" => {
+                        let patterns = serde_json::from_value::<Vec<String>>(field("patterns")?)?;
+                        serde_json::to_value(app.render_columns(&patterns, &paths)?)?
+                    }
+                    "probe_tags_from_name" => {
+                        serde_json::to_value(app.probe_tags_from_name(mask()?, &paths[0])?)?
+                    }
+                    "probe_tags_from_names" => {
+                        serde_json::to_value(app.probe_tags_from_names(mask()?, &paths)?)?
+                    }
+                    "probe_text_lines" => {
+                        serde_json::to_value(app.probe_text_lines(mask()?, text()?, &paths)?)?
+                    }
+                    "preview_tags_from_name" => {
+                        serde_json::to_value(app.preview_tags_from_name(mask()?, &paths)?)?
+                    }
+                    "preview_tags_from_text" => serde_json::to_value(app.preview_tags_from_text(
+                        mask()?,
+                        text()?,
+                        &paths,
+                    )?)?,
+                    "preview_rename" => serde_json::to_value(app.preview_rename(mask()?, &paths)?)?,
+                    "preview_move" => {
+                        let target = args
+                            .get("destination")
+                            .and_then(Value::as_str)
+                            .map(Path::new);
+                        if let Some(target) = target {
+                            permitted(&self.grant(principal, "read")?, target, false)?;
+                        }
+                        serde_json::to_value(app.preview_move(
+                            mask()?,
+                            &paths,
+                            target,
+                            flag(args, "copy"),
+                            flag(args, "pruneEmptyDirs"),
+                        )?)?
+                    }
+                    "tag_block_targets" => serde_json::to_value(app.tag_block_targets(&paths)?)?,
+                    "preview_remove_tag_block"
+                    | "preview_convert_tag_block"
+                    | "preview_fix_encoding" => {
+                        let plan = match command {
+                            "preview_remove_tag_block" => {
+                                app.preview_remove_tag_block(&paths, required(args, "kind")?)?
+                            }
+                            "preview_convert_tag_block" => app.preview_convert_tag_block(
+                                &paths,
+                                required(args, "from")?,
+                                required(args, "to")?,
+                                args.get("revision").and_then(Value::as_str),
+                            )?,
+                            _ => app.preview_fix_encoding(&paths)?,
+                        };
+                        let mut value = serde_json::to_value(&plan)?;
+                        value["ssh_review"] = Value::String(super::json_accounting::digest(&plan)?);
+                        value
+                    }
+                    "preview_transform_over_plan" => {
+                        let plan: PlanDto = serde_json::from_value(field("plan")?)?;
+                        let groups =
+                            serde_json::from_value::<Vec<ActionGroupDto>>(field("groups")?)?;
+                        serde_json::to_value(app.preview_transform_over_plan(&plan, &groups)?)?
+                    }
+                    _ => return Err(ServiceError::invalid("Unknown mask command")),
+                };
+                Ok(output)
+            }
+            _ => Err(ServiceError::invalid("Unknown desktop preview")),
+        }
+    }
+
+    pub fn ssh_artwork_optimiser(
+        &self,
+        principal: &Principal,
+        action: &str,
+        args: &Value,
+        progress: impl Fn(tagrex_commands::artwork_optimiser::Progress),
+        cancelled: impl Fn() -> bool,
+    ) -> ServiceResult<Value> {
+        use tagrex_commands::artwork_optimiser::{self as optimiser, Settings, Target};
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let grant = self.grant(principal, "stage")?;
+        let targets: Vec<Target> = match action {
+            "thumbnail" => vec![serde_json::from_value(args["target"].clone())?],
+            "prepare" => serde_json::from_value(args["targets"].clone())?,
+            "scan" => Vec::new(),
+            _ => return Err(ServiceError::invalid("Unknown artwork operation")),
+        };
+        let paths = if action == "scan" {
+            self.paths(principal, args, "read")?
+        } else {
+            let paths = targets
+                .iter()
+                .map(|target| target.path.clone())
+                .collect::<Vec<_>>();
+            check_paths(&grant, &paths, false)?;
+            paths
+        };
+        let policy = lock(&self.0.app)?
+            .as_ref()
+            .ok_or_else(no_library)?
+            .artwork_optimiser_policy(&paths)?;
+        match action {
+            "scan" => Ok(serde_json::to_value(optimiser::scan(
+                policy, &paths, progress, cancelled,
+            )?)?),
+            "thumbnail" => Ok(json!(optimiser::thumbnail(policy, &targets[0], cancelled)?)),
+            _ => {
+                let revision = lock(&self.0.state)?.manual_revision;
+                let settings: Settings = serde_json::from_value(args["settings"].clone())?;
+                settings.validate()?;
+                let prepared =
+                    optimiser::prepare(policy, &targets, settings, progress, &cancelled)?;
+                if cancelled() {
+                    return Err(ServiceError::new(
+                        "cancelled",
+                        "Artwork optimisation was cancelled.",
+                    ));
+                }
+                let prepared = lock(&self.0.app)?
+                    .as_ref()
+                    .ok_or_else(no_library)?
+                    .preview_optimised_artwork(&paths, prepared)?;
+                let plan = prepared.plan();
+                let scope = super::staging::atoms(plan)?.into_keys().collect();
+                let sealed = self.seal(
+                    principal,
+                    plan.clone(),
+                    grant.roots[0].clone(),
+                    scope,
+                    None,
+                    false,
+                )?;
+                let mut value = serde_json::to_value(&prepared)?;
+                value["plan"]["sshArtworkReview"] =
+                    json!({"draft":sealed["draft"],"revision":revision});
+                Ok(value)
+            }
+        }
+    }
+
+    pub fn stage_ssh_optimised_artwork(
+        &self,
+        principal: &Principal,
+        args: &Value,
+    ) -> ServiceResult<()> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let grant = self.grant(principal, "stage")?;
+        let revision = args["revision"]
+            .as_u64()
+            .ok_or_else(|| ServiceError::invalid("A reviewed stage revision is required"))?;
+        let id = required(args, "draft")?;
+        let paths: BTreeSet<String> = serde_json::from_value(args["paths"].clone())?;
+        let _mutation = lock(&self.0.mutation)?;
+        let plan = {
+            let state = lock(&self.0.state)?;
+            if state.manual_revision != revision {
+                return Err(ServiceError::conflict(
+                    "The stage changed. Reopen the artwork optimiser.",
+                ));
+            }
+            state
+                .plans
+                .get(id)
+                .filter(|plan| plan.owner == principal.id && !plan.live)
+                .cloned()
+                .ok_or_else(missing_handle)?
+        };
+        let plan = super::staging::filtered(&plan.plan, |key| {
+            paths.contains(key.path.as_ref()) && key.field == "artwork"
+        });
+        self.validate_plan(principal, &grant, &plan, false)?;
+        if plan.changes.len() != paths.len() {
+            return Err(ServiceError::invalid(
+                "The review contains a different selection",
+            ));
+        }
+        // Rechecking each old image is done by the native metadata transaction
+        // as well. Here we also protect the artwork since the review was built.
+        let state = lock(&self.0.state)?;
+        let approved = state.plans.get(id).ok_or_else(missing_handle)?;
+        for path in &paths {
+            if approved.identities.get(path) != Some(&Identity::read(Path::new(path))?) {
+                return Err(ServiceError::new(
+                    "stale_file",
+                    "The artwork changed after it was reviewed.",
+                ));
+            }
+        }
+        drop(state);
+        let touches = paths
+            .into_iter()
+            .map(|path| StageFieldRef {
+                path,
+                field: "artwork".into(),
+            })
+            .collect();
+        let result = self.publish_manual_plan_with_intents(Some(plan), revision, touches)?;
+        if !result.accepted {
+            return Err(ServiceError::conflict(
+                "The stage changed. Reopen the artwork optimiser.",
+            ));
+        }
+        lock(&self.0.state)?.plans.remove(id);
+        self.checkpoint_ssh_stage()?;
+        Ok(())
+    }
+
     fn create_plan(
         &self,
         principal: &Principal,
         tool: &str,
         args: &Value,
-        publish: bool,
+        mode: PlanMode,
     ) -> ServiceResult<Value> {
         let grant = self.grant(principal, "stage")?;
         let paths = self.paths(principal, args, "stage")?;
@@ -383,7 +816,7 @@ impl Service {
                     .unwrap_or_else(|| super::staging::filtered(&previous.plan, |_| false));
             }
         }
-        let import_skip: BTreeSet<String> = if tool == "draft.import" {
+        let mut import_skip: BTreeSet<String> = if tool == "draft.import" {
             let backend = lock(&self.0.settings)?.clone();
             match backend {
                 Some(settings) => {
@@ -399,13 +832,33 @@ impl Service {
         } else {
             BTreeSet::new()
         };
+        let ssh_import = tool == "draft.import" && principal.id == SSH_OWNER_ID;
+        if ssh_import {
+            if let Some(skip) = args.get("skip_fields") {
+                import_skip.extend(serde_json::from_value::<Vec<String>>(skip.clone())?);
+            }
+        }
         let mut intent = PlanIntent::default();
         let app_guard = lock(&self.0.app)?;
         let app = app_guard.as_ref().ok_or_else(no_library)?;
         // Membership validation is explicit even for legacy preview producers
         // which predate file-set sessions and read a supplied path directly.
-        app.read_track_rows(&paths)?;
-        let working = {
+        let rows = app.read_track_rows(&paths)?;
+        let import_cover_mode = app.import_cover_mode();
+        let saved_covers = if ssh_import
+            && args.get("asset").is_some()
+            && import_cover_mode == tagrex_commands::ImportCover::IfMissing
+        {
+            rows.into_iter()
+                .filter(|row| row.has_cover)
+                .map(|row| row.path)
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        let working = if matches!(mode, PlanMode::Quick) {
+            None
+        } else {
             let selected = paths
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
@@ -557,7 +1010,7 @@ impl Service {
                     &paths,
                     destination,
                     flag(args, "copy"),
-                    false,
+                    principal.id == SSH_OWNER_ID && flag(args, "prune_empty_dirs"),
                     working.as_ref().unwrap_or(&empty_working),
                 )?
             }
@@ -864,7 +1317,25 @@ impl Service {
                 } else {
                     serde_json::from_value(args.get("import").cloned().ok_or_else(||ServiceError::invalid("A fetched release handle with explicit track mapping, or typed import values, is required"))?)?
                 };
+                let indices: Option<Vec<usize>> = if ssh_import && args.get("release").is_none() {
+                    args.get("import_indices")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                } else {
+                    None
+                };
+                let mut plan = app.preview_import_at(
+                    &paths,
+                    &selection,
+                    flag(args, "vinyl_sides_to_disc"),
+                    indices.as_deref(),
+                )?;
                 for (index, path) in paths.iter().enumerate() {
+                    let index = indices.as_ref().map_or(index, |indices| indices[index]);
+                    if !selection.tracks.is_empty() && index >= selection.tracks.len() {
+                        continue;
+                    }
                     let path = path.to_string_lossy();
                     let release_key = match selection.source.as_deref() {
                         Some("musicbrainz") => "custom:MUSICBRAINZ_ALBUMID",
@@ -914,8 +1385,6 @@ impl Service {
                         }
                     }
                 }
-                let mut plan =
-                    app.preview_import(&paths, &selection, flag(args, "vinyl_sides_to_disc"))?;
                 if let Some(totals) = per_file_totals {
                     for (index, total) in totals.into_iter().enumerate() {
                         if let Some(total) = total {
@@ -941,6 +1410,45 @@ impl Service {
                         }
                     }
                 }
+                if ssh_import {
+                    for change in &mut plan.changes {
+                        change
+                            .tag_changes
+                            .retain(|edit| !import_skip.contains(&edit.field));
+                    }
+                    prune_empty_changes(&mut plan);
+                    if let Some(asset) = args
+                        .get("asset")
+                        .and_then(Value::as_str)
+                        .filter(|_| import_cover_mode != tagrex_commands::ImportCover::Never)
+                    {
+                        let target_count = if selection.tracks.is_empty() {
+                            paths.len()
+                        } else {
+                            paths.len().min(selection.tracks.len())
+                        };
+                        let targets = paths[..target_count]
+                            .iter()
+                            .filter(|path| !saved_covers.contains(path.to_string_lossy().as_ref()))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if !targets.is_empty() {
+                            let covers = self.preview_artwork(
+                                principal,
+                                &json!({"asset":asset}),
+                                &targets,
+                                app,
+                                working.as_ref(),
+                            )?;
+                            intent.artwork.extend(
+                                targets
+                                    .iter()
+                                    .map(|path| path.to_string_lossy().into_owned()),
+                            );
+                            plan = merge(plan, covers)?;
+                        }
+                    }
+                }
                 plan
             }
             "draft.artwork" => {
@@ -951,7 +1459,68 @@ impl Service {
             }
             _ => return Err(ServiceError::new("unknown_tool", "Tool is not implemented")),
         };
-        let library_root = fs::canonicalize(app.library_root())?;
+        let plan = if principal.id == SSH_OWNER_ID && matches!(tool, "draft.rename" | "draft.move")
+        {
+            let groups = args
+                .get("groups")
+                .cloned()
+                .map(serde_json::from_value::<Vec<ActionGroupDto>>)
+                .transpose()?
+                .unwrap_or_default();
+            if groups.is_empty() {
+                plan
+            } else {
+                app.preview_transform_over_plan(&plan, &groups)
+                    .unwrap_or(plan)
+            }
+        } else {
+            plan
+        };
+        if matches!(mode, PlanMode::Quick) && tool == "draft.create" {
+            if let Some(expected) = args.get("expected") {
+                let expected: Vec<TagEditDto> = serde_json::from_value(expected.clone())?;
+                let mut current =
+                    plan.changes
+                        .iter()
+                        .flat_map(|change| {
+                            change.tag_changes.iter().map(|field| {
+                                ((change.path.as_str(), field.field.as_str()), &field.old)
+                            })
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                if expected.len() != current.len()
+                    || expected.iter().any(|edit| {
+                        current.remove(&(edit.path.as_str(), edit.field.as_str()))
+                            != Some(&edit.value)
+                    })
+                {
+                    return Err(ServiceError::new(
+                        "stale_review",
+                        "The saved tags changed after preview. Preview the files again.",
+                    ));
+                }
+            }
+        }
+        if principal.id == SSH_OWNER_ID
+            && matches!(
+                tool,
+                "draft.remove_block" | "draft.convert_block" | "draft.fix_encoding"
+            )
+        {
+            if let Some(review) = args.get("ssh_review").and_then(Value::as_str) {
+                if super::json_accounting::digest(&plan)? != review {
+                    return Err(ServiceError::new(
+                        "stale_review",
+                        "The file tags changed during review. Preview the change again.",
+                    ));
+                }
+            }
+        }
+        let library_root = if self.0.ssh_owner.is_some() {
+            app.library_root().to_owned()
+        } else {
+            fs::canonicalize(app.library_root())?
+        };
         drop(app_guard);
         let parent = previous.as_ref().map(|previous| previous.id.clone());
         let mut scope = previous
@@ -1014,7 +1583,7 @@ impl Service {
             library_root,
             scope,
             parent.as_deref(),
-            publish,
+            matches!(mode, PlanMode::Stage),
         )
     }
     fn seal(
@@ -1027,7 +1596,7 @@ impl Service {
         publish: bool,
     ) -> ServiceResult<Value> {
         let grant = self.grant(principal, "stage")?;
-        validate_plan(&grant, &plan, false)?;
+        self.validate_plan(principal, &grant, &plan, false)?;
         let mut identities = BTreeMap::new();
         for change in &plan.changes {
             identities.insert(
@@ -1177,11 +1746,431 @@ impl Service {
         }
         Ok(None)
     }
+    pub fn stage_ssh_intents(
+        &self,
+        principal: &Principal,
+        edits: Vec<StageIntent>,
+        revision: u64,
+    ) -> ServiceResult<()> {
+        let owner = self
+            .0
+            .ssh_owner
+            .as_ref()
+            .filter(|_| principal.id == SSH_OWNER_ID)
+            .ok_or_else(denied)?;
+        let _mutation = lock(&self.0.mutation)?;
+        let grant = self.grant(principal, "stage")?;
+        let paths: BTreeSet<_> = edits.iter().map(|edit| edit.path.as_str()).collect();
+        let before = paths
+            .into_iter()
+            .map(|name| {
+                let path = Path::new(name);
+                if permitted(&grant, path, false)? != path {
+                    return Err(denied());
+                }
+                Ok((name.to_owned(), Identity::read(path)?))
+            })
+            .collect::<ServiceResult<BTreeMap<_, _>>>()?;
+        let mut reviewed = lock(&owner.reviewed_files)?;
+        self.retain_ssh_reviewed_sources(&mut reviewed)?;
+        if before.iter().any(|(path, evidence)| {
+            reviewed
+                .get(path)
+                .is_some_and(|expected| expected != evidence)
+        }) {
+            return Err(ServiceError::new(
+                "stale_file",
+                "A staged track changed on the server",
+            ));
+        }
+        self.publish_human_intents(edits, revision, &[], &[])?;
+        reviewed.extend(before);
+        self.retain_ssh_reviewed_sources(&mut reviewed)?;
+        Ok(())
+    }
+
+    fn retain_ssh_reviewed_sources(
+        &self,
+        reviewed: &mut BTreeMap<String, Identity>,
+    ) -> ServiceResult<()> {
+        let state = lock(&self.0.state)?;
+        let paths = state
+            .manual_plan
+            .as_ref()
+            .into_iter()
+            .flat_map(super::ssh_group_scope::source_paths)
+            .collect::<BTreeSet<_>>();
+        reviewed.retain(|path, _| paths.contains(path.as_str()));
+        Ok(())
+    }
+
+    pub fn clear_ssh_stage(&self, principal: &Principal, revision: u64) -> ServiceResult<()> {
+        let owner = self
+            .0
+            .ssh_owner
+            .as_ref()
+            .filter(|_| principal.id == SSH_OWNER_ID)
+            .ok_or_else(denied)?;
+        self.check_grant(principal, "stage")?;
+        let mut approved = lock(&owner.reviewed_files)?;
+        let snapshot = self.clear_shared_stage(revision)?;
+        if !snapshot.accepted {
+            return Err(ServiceError::conflict(
+                "The stage changed before it could be cleared",
+            ));
+        }
+        approved.clear();
+        Ok(())
+    }
+
+    /// Apply exactly the checked rows from the SSH desktop's reviewed stage.
+    /// The request's key and revision cover the selected paths as well as the
+    /// stage version so a lost reply can be retried without widening its scope.
+    pub fn commit_ssh_stage(&self, principal: &Principal, args: &Value) -> ServiceResult<Value> {
+        let owner = self
+            .0
+            .ssh_owner
+            .as_ref()
+            .filter(|_| principal.id == SSH_OWNER_ID)
+            .ok_or_else(denied)?;
+        let key = required(args, "idempotency_key")?;
+        let revision = args
+            .get("revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ServiceError::invalid("A reviewed stage revision is required"))?;
+        let paths: BTreeSet<String> = serde_json::from_value(
+            args.get("paths")
+                .cloned()
+                .ok_or_else(|| ServiceError::invalid("Select specific rows to apply"))?,
+        )?;
+        let intent = super::json_accounting::digest(&json!({"stage":revision, "paths": paths}))?;
+        if let Some(receipt) = self.find_operation(principal, key, &intent)? {
+            return Ok(receipt);
+        }
+        let (root, plan) = {
+            let state = lock(&self.0.state)?;
+            let grant = self.grant_in_state(&state, principal, "write")?;
+            if state.manual_revision != revision {
+                return Err(ServiceError::conflict("The stage changed after review"));
+            }
+            let stage = state
+                .manual_plan
+                .as_ref()
+                .ok_or_else(|| ServiceError::invalid("There are no staged edits"))?;
+            let plan = super::staging::filtered(stage, |field| paths.contains(field.path.as_ref()));
+            if plan.changes.is_empty() || plan.changes.len() != paths.len() {
+                return Err(ServiceError::invalid(
+                    "Some selected rows are no longer staged",
+                ));
+            }
+            (grant.roots[0].clone(), plan)
+        };
+        if !self.group_move_targets(&plan)?.is_empty() {
+            return Err(ServiceError::conflict(
+                "Use connection Apply for reviewed Reorganize",
+            ));
+        }
+        let scope = super::staging::atoms(&plan)?.into_keys().collect();
+        let sealed = self.seal(principal, plan, root, scope, None, false)?;
+        let id = required(&sealed, "draft")?.to_owned();
+        {
+            let reviewed = lock(&owner.reviewed_files)?;
+            let mut state = lock(&self.0.state)?;
+            let captured = state.plans.get(&id).ok_or_else(missing_handle)?;
+            if captured
+                .identities
+                .iter()
+                .any(|(path, now)| reviewed.get(path).is_some_and(|before| before != now))
+            {
+                state.plans.remove(&id);
+                return Err(ServiceError::new(
+                    "stale_file",
+                    "A staged track was changed or replaced on the server",
+                ));
+            }
+        }
+        let request = json!({"draft": id, "digest": sealed["digest"], "idempotency_key": key});
+        let result = self.commit(principal, &request, Some(&intent), false);
+        // execute() owns the accepted frozen plan for this desktop operation.
+        // Keep the receipt for retries and release the original temporary plan.
+        lock(&self.0.state)?.plans.remove(&id);
+        result
+    }
+
+    fn check_ssh_quick(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        request: &Value,
+    ) -> ServiceResult<()> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        if !matches!(
+            tool,
+            "draft.create" | "draft.clear_tags" | "draft.remove_block" | "draft.artwork"
+        ) {
+            return Err(ServiceError::invalid(
+                "Quick Write requires a metadata-only operation",
+            ));
+        }
+        if request.get("draft").is_some() {
+            return Err(ServiceError::invalid(
+                "Quick Write cannot consume existing staged work",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn commit_ssh_quick(&self, principal: &Principal, args: &Value) -> ServiceResult<Value> {
+        let tool = required(args, "tool")?;
+        let request = args
+            .get("args")
+            .ok_or_else(|| ServiceError::invalid("A command scope is required"))?;
+        self.check_ssh_quick(principal, tool, request)?;
+        let key = required(args, "idempotency_key")?;
+        let intent = super::json_accounting::digest(&json!({"quick":tool, "args":request}))?;
+        if let Some(receipt) = self.find_operation(principal, key, &intent)? {
+            return Ok(receipt);
+        }
+        let sealed = self.create_plan(principal, tool, request, PlanMode::Quick)?;
+        self.commit_ssh_quick_sealed(principal, &sealed, key, &intent)
+    }
+
+    /// Build a metadata-only Quick Write under the connection's exclusive
+    /// transaction gate. Return the sealed file evidence without staging it.
+    pub(super) fn prepare_grouped_quick_plan(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        request: &Value,
+        open_image: impl Fn(&Path) -> std::io::Result<std::fs::File>,
+    ) -> ServiceResult<(PlanDto, BTreeMap<String, Identity>)> {
+        let grant = self.grant(principal, "write")?;
+        let sealed = if tool == "draft.artwork_import" {
+            let (plan, root, _) = self.plan_sibling_artwork(principal, request, open_image)?;
+            let scope = super::staging::atoms(&plan)?.into_keys().collect();
+            self.seal(principal, plan, root, scope, None, false)?
+        } else {
+            self.check_ssh_quick(principal, tool, request)?;
+            self.create_plan(principal, tool, request, PlanMode::Quick)?
+        };
+        let id = required(&sealed, "draft")?;
+        let plan = lock(&self.0.state)?
+            .plans
+            .remove(id)
+            .ok_or_else(missing_handle)?;
+        self.validate_plan(principal, &grant, &plan.plan, true)?;
+        let guard = lock(&self.0.app)?;
+        check_locked_fields(guard.as_ref().ok_or_else(no_library)?, &plan.plan)?;
+        Ok((plan.plan, plan.identities))
+    }
+
+    pub(super) fn prepare_ssh_online_import(
+        &self,
+        principal: &Principal,
+        args: &Value,
+    ) -> ServiceResult<PlanDto> {
+        // Use the saved artwork and tag baseline. The import layer below, not
+        // the preview builder, decides which pending contributions can change.
+        let draft = self.create_plan(principal, "draft.import", args, PlanMode::Quick)?;
+        let id = required(&draft, "draft")?;
+        let plan = lock(&self.0.state)?
+            .plans
+            .remove(id)
+            .ok_or_else(missing_handle)?
+            .plan;
+        let guard = lock(&self.0.app)?;
+        check_locked_fields(guard.as_ref().ok_or_else(no_library)?, &plan)?;
+        Ok(plan)
+    }
+
+    /// Resolve the Inspector's folder cover through the helper's held files.
+    /// Probe only for availability. Reading the cover and staging it requires
+    /// the user's explicit action.
+    pub fn ssh_folder_artwork(
+        &self,
+        principal: &Principal,
+        args: &Value,
+        stage: bool,
+        find_image: impl FnOnce(&[PathBuf]) -> std::io::Result<Option<(PathBuf, std::fs::File)>>,
+        read_covers: impl Fn(
+            &Path,
+        )
+            -> Result<Vec<tagrex_core::model::CoverArt>, tagrex_commands::AppError>,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let paths = self.paths(principal, args, if stage { "stage" } else { "read" })?;
+        if !stage {
+            return Ok(json!(find_image(&paths)?.is_some()));
+        }
+
+        let (image, file) = find_image(&paths)?.ok_or_else(|| {
+            ServiceError::invalid("The selected tracks no longer have folder artwork")
+        })?;
+        let cover = tagrex_commands::read_cover_image_held(&image, file, MAX_IMAGE_BYTES as u64)?;
+        self.review_folder_cover(principal, paths, &cover, read_covers)?
+            .stage()
+    }
+
+    /// Apply a single held image chosen across the connection to these targets.
+    pub fn review_ssh_folder_cover<'a>(
+        &'a self,
+        principal: &Principal,
+        args: &Value,
+        cover: &tagrex_commands::CoverArtDto,
+        read_covers: impl Fn(
+            &Path,
+        )
+            -> Result<Vec<tagrex_core::model::CoverArt>, tagrex_commands::AppError>,
+    ) -> ServiceResult<SshFolderCoverReview<'a>> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let paths = self.paths(principal, args, "stage")?;
+        self.review_folder_cover(principal, paths, cover, read_covers)
+    }
+
+    fn review_folder_cover(
+        &self,
+        principal: &Principal,
+        paths: Vec<PathBuf>,
+        cover: &tagrex_commands::CoverArtDto,
+        read_covers: impl Fn(
+            &Path,
+        )
+            -> Result<Vec<tagrex_core::model::CoverArt>, tagrex_commands::AppError>,
+    ) -> ServiceResult<SshFolderCoverReview<'_>> {
+        let mutation = lock(&self.0.mutation)?;
+        let revision = self.shared_stage()?.revision;
+        let guard = lock(&self.0.app)?;
+        let app = guard.as_ref().ok_or_else(no_library)?;
+        let plan = app.preview_cover_embed_with(&paths, cover, read_covers)?;
+        drop(guard);
+        self.validate_plan(principal, &self.grant(principal, "stage")?, &plan, false)?;
+        // The file may already have this cover on disk. The explicit choice
+        // still clears any superseded staged cover for the selected track.
+        let touches = paths
+            .into_iter()
+            .map(|path| StageFieldRef {
+                path: path.to_string_lossy().into_owned(),
+                field: "artwork".into(),
+            })
+            .collect();
+        Ok(SshFolderCoverReview {
+            service: self,
+            plan,
+            revision,
+            touches,
+            _mutation: mutation,
+        })
+    }
+
+    pub fn ssh_import_sibling_artwork(
+        &self,
+        principal: &Principal,
+        request: &Value,
+        key: Option<&str>,
+        open_image: impl Fn(&Path) -> std::io::Result<std::fs::File>,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let intent = super::json_accounting::digest(
+            &json!({"quick":"draft.artwork_import","args":request}),
+        )?;
+        if let Some(key) = key {
+            if let Some(receipt) = self.find_operation(principal, key, &intent)? {
+                return Ok(receipt);
+            }
+        }
+        let stage_revision = self.shared_stage()?.revision;
+        let (plan, root, report) = self.plan_sibling_artwork(principal, request, open_image)?;
+        if let Some(key) = key {
+            let scope = super::staging::atoms(&plan)?.into_keys().collect();
+            let sealed = self.seal(principal, plan, root, scope, None, false)?;
+            return self.commit_ssh_quick_sealed(principal, &sealed, key, &intent);
+        }
+        if !plan.changes.is_empty() {
+            self.validate_plan(principal, &self.grant(principal, "stage")?, &plan, false)?;
+            let touches = plan
+                .changes
+                .iter()
+                .map(|change| StageFieldRef {
+                    path: change.path.clone(),
+                    field: "artwork".into(),
+                })
+                .collect();
+            let stage =
+                self.publish_manual_plan_with_intents(Some(plan), stage_revision, touches)?;
+            if !stage.accepted {
+                return Err(ServiceError::conflict(
+                    "The stage changed. Preview the artwork again.",
+                ));
+            }
+            self.checkpoint_ssh_stage()?;
+        }
+        Ok(report)
+    }
+
+    fn plan_sibling_artwork(
+        &self,
+        principal: &Principal,
+        request: &Value,
+        open_image: impl Fn(&Path) -> std::io::Result<std::fs::File>,
+    ) -> ServiceResult<(PlanDto, PathBuf, Value)> {
+        let paths = self.paths(principal, request, "stage")?;
+        let guard = lock(&self.0.app)?;
+        let app = guard.as_ref().ok_or_else(no_library)?;
+        let sources = app.artwork_import_sources_with(
+            &paths,
+            required(request, "pattern")?,
+            flag(request, "first_image"),
+            flag(request, "replace_existing"),
+            |image| {
+                tagrex_commands::read_cover_image_held(image, open_image(image)?, 16 * 1024 * 1024)
+            },
+        )?;
+        let report = json!({
+            "matched":sources.assignments.iter().map(|assignment| assignment.paths.len()).sum::<usize>(),
+            "missing":sources.missing.len(),
+            "skipped_existing":sources.skipped_existing.len(),
+        });
+        let mut plan = app.preview_tag_edits(&[])?;
+        for assignment in sources.assignments {
+            let paths = assignment
+                .paths
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
+            plan = merge(plan, app.preview_cover_embed(&paths, &assignment.cover)?)?;
+        }
+        let root = app.library_root().to_owned();
+        Ok((plan, root, report))
+    }
+
+    fn commit_ssh_quick_sealed(
+        &self,
+        principal: &Principal,
+        sealed: &Value,
+        key: &str,
+        intent: &str,
+    ) -> ServiceResult<Value> {
+        let draft = required(sealed, "draft")?.to_owned();
+        let args = json!({"draft":draft, "digest":sealed["digest"], "idempotency_key":key});
+        let result = self.commit(principal, &args, Some(intent), true);
+        lock(&self.0.state)?.plans.remove(&draft);
+        result
+    }
+
     fn commit(
         &self,
         principal: &Principal,
         args: &Value,
         direct_intent_digest: Option<&str>,
+        preserve_stage: bool,
     ) -> ServiceResult<Value> {
         let grant = self.grant(principal, "write")?;
         let plan_id = required(args, "draft")?;
@@ -1260,7 +2249,7 @@ impl Service {
         } else {
             plan.plan.clone()
         };
-        validate_plan(&grant, &preview, true)?;
+        self.validate_plan(principal, &grant, &preview, true)?;
         if let Some(locks) = current_locks {
             let locked = locks.into_iter().collect::<BTreeSet<_>>();
             if preview.changes.iter().any(|change| {
@@ -1346,11 +2335,20 @@ impl Service {
         let spawned = if refuse_spawn {
             Err(std::io::Error::other("injected spawn failure"))
         } else {
+            struct WorkerLease(Service);
+            impl Drop for WorkerLease {
+                fn drop(&mut self) {
+                    self.0 .0.write_workers.fetch_sub(1, Ordering::Release);
+                }
+            }
+            self.0.write_workers.fetch_add(1, Ordering::Relaxed);
+            let lease = WorkerLease(service.clone());
             std::thread::Builder::new()
                 .name("tagnetic-agent-write".into())
                 .spawn(move || {
+                    let _lease = lease;
                     let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        service.execute(principal, plan, worker_operation.clone())
+                        service.execute(principal, plan, worker_operation.clone(), preserve_stage)
                     }));
                     if completed.is_err() {
                         service.worker_failed(&worker_operation, true);
@@ -1402,7 +2400,13 @@ impl Service {
         terminal["worker_failed"] = json!(true);
         self.emit("operation_changed", terminal);
     }
-    fn execute(&self, principal: Principal, plan: SealedPlan, operation: Arc<Operation>) {
+    fn execute(
+        &self,
+        principal: Principal,
+        plan: SealedPlan,
+        operation: Arc<Operation>,
+        preserve_stage: bool,
+    ) {
         let mutation_permit = lock(&self.0.mutation);
         let result = (|| -> ServiceResult<Value> {
             if let Err(error) = &mutation_permit {
@@ -1456,7 +2460,7 @@ impl Service {
                     state.manual_revision,
                 )
             };
-            validate_plan(&grant, &accepted, true)?;
+            self.validate_plan(&principal, &grant, &accepted, true)?;
             check_locked_fields(app, &accepted)?;
             for change in &accepted.changes {
                 for path in std::iter::once(change.path.as_str())
@@ -1472,6 +2476,11 @@ impl Service {
                 .changes
                 .iter()
                 .all(|change| change.rename_to.is_none() && change.sidecar_renames.is_empty());
+            if preserve_stage && !stable_paths {
+                return Err(ServiceError::invalid(
+                    "Quick Write requires unchanged paths",
+                ));
+            }
             let applied_atoms = super::staging::atoms(&accepted)?;
             if !stable_paths {
                 let remaining = manual.as_ref().map(|current| {
@@ -1501,7 +2510,36 @@ impl Service {
                 plan: &accepted,
                 scope_digest: &descriptor.digest,
             })?;
-            let accepted_id = lock(&operation.record)?.plan_id.clone();
+            let (operation_id, mut accepted_id) = {
+                let record = lock(&operation.record)?;
+                (record.id.clone(), record.plan_id.clone())
+            };
+            let written = accepted
+                .changes
+                .iter()
+                .map(|change| PathBuf::from(&change.path))
+                .collect::<Vec<_>>();
+            let saved_atoms = if preserve_stage {
+                BTreeMap::new()
+            } else {
+                applied_atoms
+            };
+            let ssh = self.0.ssh_owner.is_some();
+            let mut connection_order = None;
+            if ssh && !accepted.changes.is_empty() {
+                connection_order = self.reserve_ssh_history_order()?;
+                self.checkpoint_ssh_stage()?;
+                let manifest = super::recovery::SshApplyManifest::new(
+                    (&operation_id, &accepted_id),
+                    &accepted_digest,
+                    app.library_root(),
+                    (manual_revision, manual.as_ref()),
+                    &written,
+                    &saved_atoms,
+                    connection_order,
+                )?;
+                accepted_id = manifest.persist(&self.0.directory)?;
+            }
             accepted.description = format!(
                 "{} · MCP draft {}",
                 accepted
@@ -1521,12 +2559,12 @@ impl Service {
             }
             {
                 let mut record = lock(&operation.record)?;
+                record.plan_id = accepted_id;
                 record.status = "writing".into();
             }
             self.persist_operations()?;
             let mut files = FileProgress::new(&accepted);
             let started = std::time::Instant::now();
-            let operation_id = lock(&operation.record)?.id.clone();
             let mut progress = |progress: &tagrex_core::plan::ApplyProgress| {
                 if self.write_is_authorized(&principal).is_err() {
                     operation.cancel.store(true, Ordering::Release);
@@ -1545,10 +2583,6 @@ impl Service {
                 let written = app.with_write_scope(&grant.roots, |app| {
                     app.quick_write_with(&accepted, None, &mut progress, &operation.cancel)
                 })?;
-                #[cfg(test)]
-                if self.0.panic_after_apply.swap(false, Ordering::AcqRel) {
-                    panic!("injected panic after native apply before receipt");
-                }
                 (written.batch, Some(written.tracks))
             } else {
                 (
@@ -1558,24 +2592,24 @@ impl Service {
                     None,
                 )
             };
-            let written = accepted
-                .changes
-                .iter()
-                .map(|change| PathBuf::from(&change.path))
-                .collect::<Vec<_>>();
-            let applied_atoms =
-                super::staging::atoms(&super::staging::filtered(&accepted, |key| {
-                    !accepted.changes.iter().any(|change| {
-                        change.path == key.path.as_ref()
-                            && change.tag_changes.iter().any(|field| {
-                                key.field == format!("tag:{}", field.field) && field.invalid
-                            })
-                    })
-                }))?;
+            #[cfg(test)]
+            if self.0.panic_after_apply.swap(false, Ordering::AcqRel) {
+                panic!("injected panic after native apply before receipt");
+            }
             let before_completion = lock(&self.0.state)?.manual_revision;
-            let completion =
-                self.complete_shared_apply_with_app(app, &applied_atoms, &written, manual_revision);
-            if let Err(error) = &completion {
+            let completion = self.complete_shared_apply_with_app(
+                app,
+                &saved_atoms,
+                &written,
+                Some(manual_revision),
+            );
+            if ssh {
+                completion.and_then(|_| self.checkpoint_ssh_stage_for_group(Some(&operation_id)))
+                    .map_err(|error| ServiceError::new(
+                        "recovery_required",
+                        format!("The media write completed but the server stage could not be checkpointed: {}", error.message),
+                    ))?;
+            } else if let Err(error) = completion {
                 self.emit(
                     "shared_stage_refresh_failed",
                     json!({"message":error.message,"saved":true}),
@@ -1587,9 +2621,11 @@ impl Service {
             } else {
                 self.emit("session_changed", json!({"refresh":true}));
             }
-            Ok(
-                json!({"batch":batch,"files":accepted.changes.len(),"accepted_digest":accepted_digest}),
-            )
+            let mut receipt = json!({"batch":batch,"files":accepted.changes.len(),"accepted_digest":accepted_digest});
+            if let Some(order) = connection_order {
+                receipt["connection_order"] = json!(order);
+            }
+            Ok(receipt)
         })();
         let mut requires_recovery = false;
         if let Ok(mut record) = operation.record.lock() {
@@ -1629,6 +2665,15 @@ impl Service {
         }
         if let Err(error) = self.persist_operations() {
             if let Ok(mut record) = operation.record.lock() {
+                if record.owner == SSH_OWNER_ID
+                    && record.status == "succeeded"
+                    && record
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result["batch"]["id"].is_i64())
+                {
+                    record.interrupted_phase = Some("writing".into());
+                }
                 record.status = "recovery_required".into();
                 record.error = Some(error);
             }
@@ -1640,19 +2685,7 @@ impl Service {
         self.emit("operation_changed", terminal);
     }
     fn write_is_authorized(&self, principal: &Principal) -> ServiceResult<()> {
-        let state = lock(&self.0.state)?;
-        if !state.security.enabled
-            || !state.security.clients.iter().any(|client| {
-                client.id == principal.id
-                    && client.epoch == principal.epoch
-                    && !client.revoked
-                    && !expired(&client.grant)
-                    && client.grant.actions.contains("write")
-            })
-        {
-            return Err(denied());
-        }
-        Ok(())
+        self.check_grant(principal, "write")
     }
     fn persist_operations(&self) -> ServiceResult<()> {
         persist_operations(&self.0.directory, &*lock(&self.0.state)?)
@@ -1666,6 +2699,7 @@ impl Service {
         self.grant(principal, "history")?;
         let grant = self.grant(principal, "write")?;
         let operation_id = required(args, "operation")?;
+        let _mutation = lock(&self.0.mutation)?;
         let operation = lock(&self.0.state)?
             .operations
             .get(operation_id)
@@ -1701,7 +2735,6 @@ impl Service {
         }
         let batch =
             batch.ok_or_else(|| ServiceError::invalid("Operation has no committed batch"))?;
-        let _mutation = lock(&self.0.mutation)?;
         if lock(&self.0.state)?.recovery_required {
             return Err(ServiceError::new(
                 "recovery_required",
@@ -1711,23 +2744,29 @@ impl Service {
         self.grant(principal, "write")?;
         let mut app_guard = lock(&self.0.app)?;
         let app = app_guard.as_mut().ok_or_else(no_library)?;
+        let ssh_owner = principal.id == SSH_OWNER_ID;
+        let mut reviewed = self
+            .0
+            .ssh_owner
+            .as_ref()
+            .filter(|_| ssh_owner)
+            .map(|owner| lock(&owner.reviewed_files))
+            .transpose()?;
         let mut state = lock(&self.0.state)?;
         // The App may have been busy since the earlier grant check. History
         // already owns this state lock through mutation, so validate at that
         // actual boundary rather than performing Undo and denying only its result.
         self.grant_in_state(&state, principal, "history")?;
         self.grant_in_state(&state, principal, "write")?;
-        if state
-            .manual_plan
-            .as_ref()
-            .is_some_and(|p| !p.changes.is_empty())
-        {
-            return Err(ServiceError::conflict(
-                "Finish the human's staged plan before changing history",
-            ));
-        }
+        let redo = tool == "history.redo";
+        let undo_mode = match args.get("mode").and_then(Value::as_str) {
+            None | Some("strict") => tagrex_core::plan::UndoMode::Strict,
+            Some("keep_changed") if ssh_owner => tagrex_core::plan::UndoMode::KeepChanged,
+            Some("overwrite") if ssh_owner => tagrex_core::plan::UndoMode::Overwrite,
+            _ => return Err(ServiceError::invalid("Unsupported history conflict action")),
+        };
         let expected = args.get("redo_revision").and_then(Value::as_u64);
-        if tool == "history.redo"
+        if redo
             && (expected != Some(app.redo_revision())
                 || !undone
                 || redo_token.is_none()
@@ -1737,7 +2776,52 @@ impl Service {
                 "This operation is no longer the current top Redo entry; inspect history again",
             ));
         }
-        if tool == "history.redo" {
+        let mut rebase = Vec::new();
+        if let Some(stage) = state
+            .manual_plan
+            .as_ref()
+            .filter(|plan| !plan.changes.is_empty())
+        {
+            if !ssh_owner {
+                return Err(ServiceError::conflict(
+                    "Finish the human's staged plan before changing history",
+                ));
+            }
+            if redo || !undone {
+                let (paths, moving) = if redo {
+                    (app.redo_scope(), app.redo_moves_files())
+                } else {
+                    app.undo_scope(batch)?
+                };
+                let touched: BTreeSet<_> = paths.iter().map(PathBuf::as_path).collect();
+                for change in &stage.changes {
+                    let source = Path::new(&change.path);
+                    if moving
+                        && (touched.contains(source)
+                            || change
+                                .rename_to
+                                .as_deref()
+                                .is_some_and(|target| touched.contains(Path::new(target))))
+                    {
+                        return Err(ServiceError::conflict("This history entry moves a staged file. Apply or clear that file's edits first."));
+                    }
+                    if touched.contains(source) {
+                        let before = reviewed.as_ref().and_then(|files| files.get(&change.path));
+                        if before != Some(&Identity::read(source)?) {
+                            return Err(ServiceError::new(
+                                "stale_file",
+                                "A staged track changed before this history action.",
+                            ));
+                        }
+                        rebase.push(source.to_owned());
+                    }
+                }
+            }
+        }
+        if ssh_owner && !redo && undone {
+            return Ok(json!({"undone":batch,"reused":true}));
+        }
+        if redo {
             for path in app.redo_scope() {
                 destination(&grant, &path)?;
             }
@@ -1769,20 +2853,32 @@ impl Service {
         if tool == "history.undo" && undone {
             return Ok(json!({"undone":batch,"reused":true}));
         }
+        let action_order = if ssh_owner {
+            self.reserve_ssh_history_order()?
+        } else {
+            None
+        };
         {
             let mut record = lock(&operation.record)?;
-            record.status = if tool == "history.undo" {
-                "undoing"
-            } else {
-                "redoing"
+            record.status = if redo { "redoing" } else { "undoing" }.into();
+            if ssh_owner && !redo {
+                if let Some(saved) = record.result.as_mut() {
+                    saved["undo_rebase_pending"] = json!(!rebase.is_empty());
+                    saved["undo_order"] = json!(action_order);
+                }
             }
-            .into();
         }
         persist_operations(&self.0.directory, &state)?;
         let outcome: ServiceResult<Value> = if tool == "history.undo" {
-            app.with_write_scope(&grant.roots, |app| app.undo(batch))
-                .map(|report| json!({"undone":batch,"report":report}))
-                .map_err(ServiceError::from)
+            app.with_write_scope(&grant.roots, |app| {
+                if ssh_owner {
+                    app.undo_keyed(batch, &format!("{operation_id}:{batch}"), undo_mode)
+                } else {
+                    app.undo(batch)
+                }
+            })
+            .map(|report| json!({"undone":batch,"report":report}))
+            .map_err(ServiceError::from)
         } else {
             app.with_write_scope(&grant.roots, |app| app.redo_with(&mut |_| {}))
                 .map(|batch| json!({"batch":batch}))
@@ -1793,10 +2889,14 @@ impl Service {
             Err(error) => {
                 {
                     let mut record = lock(&operation.record)?;
-                    let preflight = matches!(
-                        error.code.as_str(),
-                        "stale_file" | "permission_denied" | "collision"
-                    );
+                    let preflight = if ssh_owner {
+                        error.code == "undo_conflict"
+                    } else {
+                        matches!(
+                            error.code.as_str(),
+                            "stale_file" | "permission_denied" | "collision"
+                        )
+                    };
                     if !preflight {
                         record.interrupted_phase = Some(record.status.clone());
                     }
@@ -1815,14 +2915,46 @@ impl Service {
                 return Err(error);
             }
         };
+        if !rebase.is_empty() {
+            drop(state);
+            drop(reviewed.take());
+            let refreshed = self
+                .complete_shared_apply_with_app(app, &BTreeMap::new(), &rebase, None)
+                .and_then(|_| self.checkpoint_ssh_stage());
+            state = lock(&self.0.state)?;
+            if let Err(error) = refreshed {
+                state.recovery_required = true;
+                let error = ServiceError::new(
+                    "recovery_required",
+                    format!(
+                        "History changed on disk but staging could not be refreshed: {}",
+                        error.message
+                    ),
+                );
+                {
+                    let mut record = lock(&operation.record)?;
+                    record.interrupted_phase = Some(record.status.clone());
+                    record.status = "recovery_required".into();
+                    record.error = Some(error.clone());
+                }
+                persist_operations(&self.0.directory, &state)?;
+                return Err(error);
+            }
+        }
         state.redo_revision += 1;
         {
             let mut record = lock(&operation.record)?;
             record.status = "succeeded".into();
             if let Some(saved) = record.result.as_mut() {
-                saved["undone"] = json!(tool == "history.undo");
+                saved["undone"] = json!(!redo);
+                if let Some(values) = saved.as_object_mut() {
+                    values.remove("undo_rebase_pending");
+                }
                 saved["redo_token"] = json!(app.redo_token());
-                if tool == "history.redo" {
+                if redo {
+                    if let Some(order) = action_order {
+                        saved["connection_order"] = json!(order);
+                    }
                     if let Some(batch) = result.get("batch") {
                         saved["batch"] = batch.clone();
                     }
@@ -1867,7 +2999,25 @@ fn persist_operations(directory: &Path, state: &State) -> ServiceResult<()> {
         .collect::<ServiceResult<Vec<_>>>()?;
     write_json(&directory.join("operations.json"), &records)
 }
-fn validate_plan(grant: &Grant, plan: &PlanDto, mutation: bool) -> ServiceResult<()> {
+impl Service {
+    pub(super) fn validate_plan(
+        &self,
+        principal: &Principal,
+        grant: &Grant,
+        plan: &PlanDto,
+        mutation: bool,
+    ) -> ServiceResult<()> {
+        if plan.prune_empty_dirs && (self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID) {
+            return Err(ServiceError::new(
+                "permission_denied",
+                "Directory pruning is not an implicit part of an agent move",
+            ));
+        }
+        validate_plan_paths(grant, plan, mutation)
+    }
+}
+
+fn validate_plan_paths(grant: &Grant, plan: &PlanDto, mutation: bool) -> ServiceResult<()> {
     if plan.changes.len() > grant.max_files {
         return Err(ServiceError::new(
             "quota",
@@ -1908,12 +3058,6 @@ fn validate_plan(grant: &Grant, plan: &PlanDto, mutation: bool) -> ServiceResult
             permitted(grant, Path::new(source), mutation)?;
             destination(grant, Path::new(target))?;
         }
-        if plan.prune_empty_dirs {
-            return Err(ServiceError::new(
-                "permission_denied",
-                "Directory pruning is not an implicit part of an agent move",
-            ));
-        }
     }
     Ok(())
 }
@@ -1950,9 +3094,24 @@ impl Service {
                 Identity::read(path).map(|identity| (path.to_string_lossy().into_owned(), identity))
             })
             .collect::<ServiceResult<BTreeMap<_, _>>>()?;
+        self.update_live_identities(&identities)
+    }
+
+    pub(super) fn update_live_identities(
+        &self,
+        identities: &BTreeMap<String, Identity>,
+    ) -> ServiceResult<()> {
+        if let Some(owner) = &self.0.ssh_owner {
+            let mut reviewed = lock(&owner.reviewed_files)?;
+            for (path, identity) in identities {
+                if let Some(existing) = reviewed.get_mut(path) {
+                    *existing = identity.clone();
+                }
+            }
+        }
         let mut state = lock(&self.0.state)?;
         for plan in state.plans.values_mut().filter(|plan| plan.live) {
-            for (path, identity) in &identities {
+            for (path, identity) in identities {
                 if plan.identities.contains_key(path) {
                     plan.identities.insert(path.clone(), identity.clone());
                 }

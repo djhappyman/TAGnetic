@@ -30,8 +30,7 @@ struct Ownership {
     latest: Mutex<Option<Weak<Mutex<State>>>>,
 }
 impl Ticket {
-    #[cfg(test)]
-    #[allow(dead_code)]
+    #[cfg_attr(test, allow(dead_code))]
     pub fn new(target: Duration) -> Self {
         Self::owned(target, Weak::new())
     }

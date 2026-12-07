@@ -3448,3 +3448,79 @@ fn stage_view_uses_recursive_root_scope_and_filters_fields_before_path_io() {
         .unwrap();
     assert_eq!(view["files"], 0);
 }
+
+#[test]
+fn ssh_agent_workspace_forwards_only_authenticated_identity_and_granted_actions() {
+    struct EchoDesktop;
+    impl DesktopBackend for EchoDesktop {
+        fn call(&self, tool: &str, args: Value) -> ServiceResult<Value> {
+            assert_eq!(tool, "ssh.workspace");
+            Ok(args)
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture
+        .service
+        .set_desktop_backend(Arc::new(EchoDesktop))
+        .unwrap();
+    let pairing = fixture
+        .service
+        .pair_client(
+            "SSH reader".into(),
+            Grant {
+                actions: ["read", "ssh_read"].map(String::from).into(),
+                ..Grant::default()
+            },
+        )
+        .unwrap();
+    let reader = fixture.service.authenticate(&pairing.credential).unwrap();
+
+    let status = json!({"action":"status","principal_id":"another-agent"});
+    let forwarded = fixture
+        .service
+        .call(&reader, "ssh.workspace", status.clone())
+        .unwrap();
+    assert_eq!(forwarded["principal_id"], reader.id());
+
+    let release = fixture
+        .service
+        .call(
+            &reader,
+            "ssh.workspace",
+            json!({
+                "action":"release",
+                "scope":"approved-workspace",
+                "request":{"handle":"snapshot-a","principal_id":"another-agent"},
+            }),
+        )
+        .unwrap();
+    assert_eq!(release["request"], json!({"handle":"snapshot-a"}));
+    assert_eq!(release["scope"], "approved-workspace");
+    assert_eq!(release["principal_id"], reader.id());
+    assert_eq!(
+        fixture
+            .call("ssh.workspace", status.clone())
+            .unwrap_err()
+            .code,
+        "permission_denied"
+    );
+    assert_eq!(
+        fixture
+            .service
+            .call(&reader, "ssh.workspace", json!({"action":"stage_tags"}))
+            .unwrap_err()
+            .code,
+        "permission_denied"
+    );
+
+    fixture.service.revoke_client(reader.id()).unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .call(&reader, "ssh.workspace", status)
+            .unwrap_err()
+            .code,
+        "permission_denied"
+    );
+}

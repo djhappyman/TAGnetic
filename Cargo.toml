@@ -7,6 +7,7 @@ members = [
     "crates/player",
     "crates/service",
     "crates/mcp",
+    "crates/remote-server",
     "crates/providers-discogs",
     "crates/providers-musicbrainz",
     "crates/providers-beatport",
@@ -16,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.4"
+version = "1.5.5"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/djhappyman/TAGnetic"

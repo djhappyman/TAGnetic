@@ -14,6 +14,7 @@ pub mod mask;
 pub mod matching;
 pub mod media_mutation;
 pub mod model;
+pub mod path_lengths;
 pub mod plan;
 pub mod provider;
 pub mod report_template;

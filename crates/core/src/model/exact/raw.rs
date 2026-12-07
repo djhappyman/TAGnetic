@@ -163,7 +163,7 @@ pub(super) struct RawBlock {
     pub bytes: Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     len: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
@@ -176,7 +176,7 @@ impl Stamp {
         let file = open_regular(path)?;
         Self::from_file(&file)
     }
-    fn from_file(file: &std::fs::File) -> Result<Self, ExactReadError> {
+    pub(super) fn from_file(file: &std::fs::File) -> Result<Self, ExactReadError> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(ExactReadError::Invalid(

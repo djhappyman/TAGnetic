@@ -3,7 +3,7 @@
 //! The recovery manifest and checked copies reach the backup volume before any
 //! public source name moves. An interrupted operation retains the manifest and
 //! all completed backups. The in-app Undo keeps its ownership proofs in memory.
-use super::audio_set::AudioWitness;
+use super::audio_set::{AudioDestination, AudioWitness};
 use super::{hex, nonce, same_handles, Directory, Private, Stamp};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -14,10 +14,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub type AudioAuthorityCheck = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
 pub struct AudioReplacement {
     root: Arc<Directory>,
     folder: OsString,
     originals: Vec<Original>,
+    authority: Option<AudioAuthorityCheck>,
 }
 
 pub struct CompletedReplacement {
@@ -26,6 +29,7 @@ pub struct CompletedReplacement {
     backups: Vec<VerifiedCopy>,
     undo: Mutex<Undo>,
     retained: Vec<PathBuf>,
+    authority: Option<AudioAuthorityCheck>,
 }
 
 #[derive(Default)]
@@ -39,6 +43,7 @@ struct Undo {
 
 struct Original {
     file: BoundFile,
+    logical: PathBuf,
     backup: PathBuf,
 }
 
@@ -76,6 +81,10 @@ struct RecoveryManifest<'a> {
     operation: &'static str,
     files: Vec<RecoveryFile<'a>>,
     outputs: Vec<&'a Path>,
+}
+
+fn recheck(authority: Option<&AudioAuthorityCheck>) -> io::Result<()> {
+    authority.map_or(Ok(()), |check| check())
 }
 
 fn changed(path: &Path) -> io::Error {
@@ -479,36 +488,87 @@ fn rollback(error: io::Error, captured: Vec<Capture<'_>>) -> io::Error {
 
 impl AudioReplacement {
     pub fn plan(backup_root: &Path, originals: &[PathBuf]) -> io::Result<Self> {
-        if originals.is_empty() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        Self::plan_bound(
+            backup_root,
+            originals
+                .iter()
+                .map(|path| BoundFile::open(path).map(|file| (None, file))),
+            None,
+        )
+    }
+
+    /// Bind server replacements to the approved parent and the recording
+    /// already opened through that parent's workspace authority.
+    pub(crate) fn plan_confined<'a>(
+        backup_root: &Path,
+        originals: impl IntoIterator<Item = (&'a Path, &'a AudioDestination, File)>,
+        authority: AudioAuthorityCheck,
+    ) -> io::Result<Self> {
+        authority()?;
+        Self::plan_bound(
+            backup_root,
+            originals.into_iter().map(|(path, parent, original)| {
+                let logical_parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                #[cfg(windows)]
+                let logical_parent = logical_parent.canonicalize()?;
+                if logical_parent != parent.0.path {
+                    return Err(changed(path));
+                }
+                let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                let file = BoundFile::in_directory(&parent.0, name)?;
+                let stamp = Stamp::of(&original, &original.metadata()?)?;
+                if file.stamp()? != stamp
+                    || !same_handles(&file.identity, &same_file::Handle::from_file(original)?)?
+                {
+                    return Err(changed(path));
+                }
+                Ok((Some(path.to_owned()), file))
+            }),
+            Some(authority),
+        )
+    }
+
+    fn plan_bound(
+        backup_root: &Path,
+        originals: impl IntoIterator<Item = io::Result<(Option<PathBuf>, BoundFile)>>,
+        authority: Option<AudioAuthorityCheck>,
+    ) -> io::Result<Self> {
         let root = directory(backup_root)?;
         let folder = nonce("TAGnetic audio backup - ")?;
         let backup_dir = root.path.join(&folder);
         let mut seen = BTreeSet::new();
-        let originals = originals
-            .iter()
+        let originals: Vec<_> = originals
+            .into_iter()
             .enumerate()
-            .map(|(index, path)| {
-                let file = BoundFile::open(path)?;
+            .map(|(index, item)| {
+                let (logical, file) = item?;
+                let logical = logical.unwrap_or_else(|| file.path.clone());
                 if !seen.insert(file.path.clone()) {
                     return Err(io::Error::other("A recording was selected twice"));
                 }
                 let backup = backup_dir.join(numbered_name(index, &file.path));
-                Ok(Original { file, backup })
+                Ok(Original {
+                    file,
+                    logical,
+                    backup,
+                })
             })
             .collect::<io::Result<_>>()?;
+        if originals.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         Ok(Self {
             root,
             folder,
             originals,
+            authority,
         })
     }
 
     pub fn backups(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.originals
             .iter()
-            .map(|original| (original.file.path.as_path(), original.backup.as_path()))
+            .map(|original| (original.logical.as_path(), original.backup.as_path()))
     }
 
     pub fn commit(
@@ -517,6 +577,7 @@ impl AudioReplacement {
         release_sources: impl FnOnce(),
     ) -> io::Result<CompletedReplacement> {
         let prepare = || {
+            recheck(self.authority.as_ref())?;
             let mut seen: BTreeSet<_> = self
                 .originals
                 .iter()
@@ -572,6 +633,7 @@ impl AudioReplacement {
             for output in &outputs {
                 output.current()?;
             }
+            recheck(self.authority.as_ref())?;
             let captured = retire(
                 self.originals
                     .iter()
@@ -584,6 +646,9 @@ impl AudioReplacement {
                 if let Err(error) = file.current() {
                     return Err(rollback(error, captured));
                 }
+            }
+            if let Err(error) = recheck(self.authority.as_ref()) {
+                return Err(rollback(error, captured));
             }
             release_sources();
             let retired = captured.into_iter().map(Capture::discard).collect();
@@ -606,6 +671,7 @@ impl AudioReplacement {
                     ..Undo::default()
                 }),
                 retained,
+                authority: self.authority,
             })
         };
         finish().map_err(|error| {
@@ -684,6 +750,7 @@ impl CompletedReplacement {
     }
 
     fn undo_inner(&self, undo: &mut Undo) -> io::Result<Vec<PathBuf>> {
+        recheck(self.authority.as_ref())?;
         for output in &undo.outputs {
             output.current()?;
         }
@@ -725,9 +792,11 @@ impl CompletedReplacement {
             .zip(&self.backups)
             .skip(undo.restored.len())
         {
+            recheck(self.authority.as_ref())?;
             undo.restored
                 .push(restore_original(original, backup, &mut undo.retained)?);
         }
+        recheck(self.authority.as_ref())?;
         let captured = retire(
             undo.outputs
                 .iter()
@@ -738,6 +807,9 @@ impl CompletedReplacement {
             if let Err(error) = copy.file.current() {
                 return Err(rollback(error, captured));
             }
+        }
+        if let Err(error) = recheck(self.authority.as_ref()) {
+            return Err(rollback(error, captured));
         }
         let retired = captured.into_iter().map(Capture::discard).collect();
         undo.outputs.clear();

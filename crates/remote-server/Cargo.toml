@@ -1,0 +1,52 @@
+[package]
+name = "tagnetic-remote"
+description = "Headless TAGnetic service for server-local music libraries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tagrex-core.workspace = true
+tagrex-commands = { path = "../commands" }
+tagrex-audio-workbench = { path = "../audio-workbench" }
+sha2 = "0.10.9"
+tagrex-service = { path = "../service" }
+tagrex-player = { path = "../player", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.5", features = ["event", "fs", "net", "process"] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+dunce = "1.0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_System_IO",
+] }
+
+[dev-dependencies]
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+dunce = "1.0.5"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

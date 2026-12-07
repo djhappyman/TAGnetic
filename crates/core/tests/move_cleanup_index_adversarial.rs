@@ -13,7 +13,7 @@ use std::{
 };
 use tagrex_core::{
     journal::{AppliedBatch, BatchId, JournalError, MoveStage, SqliteJournal, UndoJournal},
-    plan::{ApplyStep, ChangePlan, Executor, FileChange},
+    plan::{ApplyStep, ChangePlan, Executor, FileChange, GroupedFileVerifier},
 };
 // Exercise the exact private module interface without changing production
 // visibility or adding a production fault hook. Its own two unit tests are

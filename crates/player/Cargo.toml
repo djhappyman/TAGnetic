@@ -9,8 +9,10 @@ rust-version.workspace = true
 publish = false
 
 [features]
+default = ["playback"]
+playback = ["rodio/playback"]
 # Decode fuzzing keeps its entry point without shipping an analysis API.
-fuzzing = []
+fuzzing = ["playback"]
 
 [dependencies]
 tagrex-core.workspace = true
@@ -26,7 +28,6 @@ serde = { version = "1", features = ["derive"] }
 # dither noise generator are not ours to carry. 0.23 changes only the audio I/O
 # layer underneath (cpal 0.18) and its error types (#511).
 rodio = { version = "0.23", default-features = false, features = [
-  "playback",
   "symphonia-all",
 ] }
 # BPM detection (#536): a neural beat tracker on the pure-Rust `rten` ONNX

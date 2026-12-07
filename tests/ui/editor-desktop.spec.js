@@ -201,11 +201,24 @@ test('editing a manual tag preview preserves a narrowed Apply scope', async ({pa
   expect(await page.evaluate(()=>window.tagrex.tracks.slice(1).every(track=>track.tags.artist!=='New artist'))).toBe(true);
 });
 
-test('compact browser tabs have distinct states and a rounded address bar separated from the table', async ({page}) => {
+test('rounded folder and Staged tabs share a rail above the address bar', async ({page}) => {
   for(const theme of ['light','dark'])for(const palette of ['graphite','navy','forest','plum']) {
     await page.evaluate(({theme,palette})=>{document.documentElement.dataset.theme=theme;document.documentElement.dataset.palette=palette;},{theme,palette});
-    const metrics=await page.evaluate(()=>{const tab=document.getElementById('files-tab'),other=document.getElementById('staged-tab'),bar=document.getElementById('root-field'),table=document.getElementById('files-view');return {width:tab.offsetWidth,active:getComputedStyle(tab).backgroundColor,inactive:getComputedStyle(other).backgroundColor,radius:getComputedStyle(bar).borderRadius,gap:table.getBoundingClientRect().top-bar.getBoundingClientRect().bottom};});
-    expect(metrics.width).toBe(116);expect(metrics.active).not.toBe(metrics.inactive);expect(metrics.radius).toBe('10px');expect(metrics.gap).toBeGreaterThanOrEqual(8);
+    const metrics=await page.evaluate(()=>{
+      const tab=document.getElementById('files-tab'),other=document.getElementById('staged-tab'),plus=document.getElementById('folder-tab-add'),bar=document.getElementById('root-field'),table=document.getElementById('files-view');
+      const left=tab.getBoundingClientRect(),right=other.getBoundingClientRect(),address=bar.getBoundingClientRect(),floating=plus.getBoundingClientRect();
+      const clearance = parseFloat(getComputedStyle(tab,'::before').width) + parseFloat(getComputedStyle(bar).borderTopLeftRadius);
+      return {sameRail:left.bottom===right.bottom,leftGap:left.left-address.left,rightGap:address.right-right.right,clearance,
+        floating:floating.left>=left.right&&floating.right<right.left,
+        radius:getComputedStyle(bar).borderRadius,tabRadius:getComputedStyle(tab).borderTopLeftRadius,
+        shoulders:getComputedStyle(tab,'::before').backgroundImage.includes('radial-gradient'),
+        gap:table.getBoundingClientRect().top-address.bottom};
+    });
+    expect(metrics.sameRail).toBe(true);
+    expect(metrics.leftGap).toBeGreaterThanOrEqual(metrics.clearance);
+    expect(metrics.rightGap).toBe(metrics.leftGap);
+    expect(metrics.floating).toBe(true);expect(metrics.radius).toBe('10px');expect(metrics.tabRadius).toBe('14px');
+    expect(metrics.shoulders).toBe(true);expect(metrics.gap).toBeGreaterThanOrEqual(8);
   }
   const address = page.locator('#root');
   const bar = page.locator('#root-field');
@@ -219,14 +232,66 @@ test('compact browser tabs have distinct states and a rounded address bar separa
   });
   expect(ring).toEqual({ border: 'solid', top: '3px', bottom: '3px', left: '0px', right: '0px' });
   await address.press('Escape');
-  await page.locator('#files-tab').focus();await page.keyboard.press('ArrowRight');await expect(page.locator('#staged-tab')).toHaveAttribute('aria-selected','true');await expect(page.locator('#staged-tab')).toBeFocused();
-  await expect(page.locator('#tracks-empty')).toBeVisible();await page.keyboard.press('Home');await expect(page.locator('#files-tab')).toHaveAttribute('aria-selected','true');
+  const staged = page.getByRole('tab', { name: 'Staged' });
+  await expect(page.locator('#folder-tab-strip [role="tab"]')).toHaveCount(1);
+  await expect(staged).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(staged).toHaveCSS('border-top-right-radius', '0px');
+  await expect(staged).toHaveCSS('justify-content', 'flex-start');
+  await page.locator('#files-tab').focus();
+  await page.keyboard.press('End');
+  await expect(staged).toHaveAttribute('aria-selected','true');
+  await expect(staged).toBeFocused();
+  await expect(staged).toHaveCSS('border-top-right-radius', '14px');
+  await expect(page.locator('#tracks-empty')).toBeVisible();
+  await page.keyboard.press('Home');
+  await expect(page.locator('#files-tab')).toHaveAttribute('aria-selected','true');
+  await expect(staged).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
 });
 
 test('opening a library from an empty Staged view returns to Files', async ({page}) => {
   await page.locator('#staged-tab').click();await expect(page.locator('#tracks-empty')).toBeVisible();
   await page.locator('#root-display').click();await page.locator('#root').fill('/another');await page.locator('#root').press('Enter');
   await expect(page.locator('#files-tab')).toHaveAttribute('aria-selected','true');await expect(page.locator('#tracks-body tr[data-path]')).toHaveCount(3);await expect(page.locator('#staged-edits')).toBeHidden();
+});
+
+test('the rounded highlight moves to Staged while the button stays pinned', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.locator('#files-tab').focus();
+  const result = await page.evaluate(async () => {
+    const files = document.getElementById('files-tab');
+    const staged = document.getElementById('staged-tab');
+    const state = () => {
+      const { x, y, width } = staged.getBoundingClientRect();
+      return [x, y, width];
+    };
+    const start = files.getBoundingClientRect().left;
+    const final = staged.getBoundingClientRect().left;
+    const pinned = state();
+    staged.click();
+    const panelChanged = document.getElementById('files-view').getAttribute('aria-labelledby') === 'staged-tab';
+    const travel = [];
+    let stable = true;
+    let rounded = true;
+    let plainDuringTravel = true;
+    const deadline = performance.now() + 260;
+    do {
+      const moving = document.querySelector('.folder-tab-indicator');
+      if (!moving) break;
+      stable &&= JSON.stringify(state()) === JSON.stringify(pinned);
+      rounded &&= getComputedStyle(moving).borderTopLeftRadius === '14px';
+      plainDuringTravel &&= getComputedStyle(staged).backgroundColor === 'rgba(0, 0, 0, 0)';
+      travel.push(moving.getBoundingClientRect().left);
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    } while (performance.now() < deadline);
+    return { travel, start, final, stable, rounded, plainDuringTravel, panelChanged };
+  });
+  expect(result.panelChanged).toBe(true);
+  expect(result.travel.length).toBeGreaterThan(1);
+  expect(Math.abs(result.travel[0] - result.start)).toBeLessThan(6);
+  expect(result.travel.at(-1)).toBeGreaterThan(result.start + (result.final - result.start) / 2);
+  expect(result.stable && result.rounded && result.plainDuringTravel).toBe(true);
+  await expect(page.locator('.folder-tab-indicator')).toHaveCount(0);
+  await expect(page.locator('#staged-tab')).toHaveCSS('border-top-left-radius', '14px');
 });
 
 test('one More tags disclosure uses the sidebar scroller and preserves field geometry', async ({page}) => {
@@ -285,4 +350,30 @@ test('sidebar scroll indicators overlay, fade, and support keyboard without chan
   await expect.poll(()=>scroller.evaluate(n=>n.scrollHeight-n.clientHeight-n.scrollTop)).toBeLessThan(2);
   await page.keyboard.press('Home');await expect.poll(()=>scroller.evaluate(n=>n.scrollTop)).toBe(0);
   expect(await field.boundingBox()).toEqual(before);
+});
+
+test('field menu pastes once per pointer or keyboard activation', async ({ page }) => {
+  await openTagSource(page, 'editor');
+  await page.evaluate(() => {
+    window.clipboardReads = 0;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText: async () => { window.clipboardReads++; return 'Sample'; } },
+    });
+  });
+  const field = page.locator('#editor-field-title');
+  const paste = page.locator('#edit-ctx [data-cmd="paste"]');
+  await field.fill('Before middle after');
+  await field.click({ button: 'right' });
+  await field.evaluate(input => input.setSelectionRange(7, 13));
+  await paste.click();
+  await expect.poll(() => page.evaluate(() => window.clipboardReads)).toBe(1);
+  await expect(field).toHaveValue('Before Sample after');
+
+  await field.click({ button: 'right' });
+  await field.evaluate(input => input.setSelectionRange(13, 13));
+  await paste.focus();
+  await paste.press('Enter');
+  await expect.poll(() => page.evaluate(() => window.clipboardReads)).toBe(2);
+  await expect(field).toHaveValue('Before SampleSample after');
 });

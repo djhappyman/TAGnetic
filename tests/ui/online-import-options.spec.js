@@ -36,12 +36,12 @@ for(const input of ['pointer','keyboard'])test(`collapsed artwork ${input} menu 
   if(input==='pointer')await art.click({button:'right'});
   else {await art.focus();await page.keyboard.press('Shift+F10');}
   const menu=card.locator('.tk-save-menu');await expect(menu).toBeVisible();
-  await expect(card).toHaveAttribute('aria-expanded','false');
+  await expect(card.locator('.release-head')).toHaveAttribute('aria-expanded','false');
   await expect(card.locator('.tk-head')).toHaveCount(0);
   expect(Math.abs((await card.boundingBox()).height-height)).toBeLessThan(1);
   await menu.locator('[data-act="embed"]').click();await expect(page.locator('#diff-apply')).toBeEnabled();
   expect(await page.evaluate(()=>window.tagrex.previewPlan.changes.every(change=>change.cover_change&&!change.tag_changes.length))).toBe(true);
-  await expect(card).toHaveAttribute('aria-expanded','false');
+  await expect(card.locator('.release-head')).toHaveAttribute('aria-expanded','false');
   await expect(card.locator('.tk-head')).toHaveCount(0);
   await card.locator('.release-head').click();await expect(card.locator('.tk-head')).toBeVisible();
   await expect(card.locator('.tk-save-menu')).toHaveCount(1);
@@ -60,12 +60,13 @@ test('uncached artwork details load without expanding the card or shifting its n
   const id=await card.getAttribute('data-id'),before=await next.boundingBox();
   await card.locator('.release-cover').click({button:'right'});
   await expect(card.locator('.release-cover')).toHaveAttribute('aria-busy','true');
-  await expect(card).toHaveAttribute('aria-expanded','false');
-  await expect.poll(()=>page.evaluate(id=>window.heldArtworkDetails.filter(item=>String(item.value.id)===id).length,id)).toBeGreaterThanOrEqual(2);
+  await expect(card.locator('.release-head')).toHaveAttribute('aria-expanded','false');
+  // The menu can reuse the pending details request from prefetch.
+  await expect.poll(()=>page.evaluate(id=>window.heldArtworkDetails.filter(item=>String(item.value.id)===id).length,id)).toBe(1);
   await page.evaluate(id=>{const request=window.heldArtworkDetails.filter(item=>String(item.value.id)===id).at(-1);request.resolve(request.value);},id);
   await expect(card.locator('.tk-save-menu')).toBeVisible();
   await expect(card.locator('.release-cover')).not.toHaveAttribute('aria-busy','true');
-  await expect(card).toHaveAttribute('aria-expanded','false');await expect(card.locator('.tk-head')).toHaveCount(0);
+  await expect(card.locator('.release-head')).toHaveAttribute('aria-expanded','false');await expect(card.locator('.tk-head')).toHaveCount(0);
   expect(Math.abs((await next.boundingBox()).y-before.y)).toBeLessThan(1);
   await page.keyboard.press('Escape');await expect(card.locator('.tk-save-menu')).toBeHidden();
   await expect(card.locator('.release-cover')).toBeFocused();

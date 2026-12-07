@@ -5,8 +5,8 @@ export function groupIcon(key) { return ICONS[key] || 'tag'; }
 
 // Compare complete path components, retaining at least one component per group.
 // In particular, an ancestor group and its child must not acquire empty labels.
-export function folderDisplayLabels(directories) {
-  const entries = [...new Set(directories)].map(key => ({key, parts:key.replace(/\\/g, '/').replace(/\/$/, '').split('/')}));
+export function folderDisplayLabels(directories, posix = false) {
+  const entries = [...new Set(directories)].map(key => ({key, parts:(posix ? key : key.replace(/\\/g, '/')).replace(/\/$/, '').split('/')}));
   if (!entries.length) return new Map();
   const first = entries[0].parts;
   let shared = Math.max(0, first.length - 1);

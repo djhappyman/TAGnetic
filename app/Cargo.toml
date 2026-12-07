@@ -26,7 +26,14 @@ tagrex-player = { path = "../crates/player" }
 tagrex-providers-beatport = { path = "../crates/providers-beatport" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 base64 = "0.23.1"
+flate2 = "1"
+getrandom = "0.3"
+sha2 = "0.10.9"
+subtle = "2"
+zeroize = "1"
 url = "2.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 thiserror.workspace = true
@@ -81,6 +88,7 @@ tauri-plugin-single-instance = "2"
 # the same objc2 the webview stack already builds, rather than a cross-platform
 # crate that would bring an older Objective-C stack of its own.
 [target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
@@ -115,6 +123,7 @@ objc2-media-player = { version = "0.3.2", default-features = false, features = [
 # zbus 5 the single-instance plugin already builds, pure Rust, rather than a
 # crate that links libdbus or brings an older zbus.
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 zbus = "5"
 # Native WebKit compositor compatibility for the 2.54 fade regression.
 webkit2gtk = "2.0.2"
@@ -127,6 +136,7 @@ libc = "0.2"
 # stream. The shell features start the installer with administrator rights
 # when the app sits in a folder its user cannot write to (#699).
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
 windows = { version = "0.62", features = [
     "Foundation",
     "Media",
@@ -139,6 +149,7 @@ windows = { version = "0.62", features = [
 windows-future = "0.3"
 
 [build-dependencies]
+flate2 = "1"
 tauri-build = { version = "2", features = [] }
 # GUI shell: main.rs is the Tauri entry point (commands forward to the App
 # command layer in lib.rs); Vite builds the frontend from ui/ into dist/.

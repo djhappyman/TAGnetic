@@ -20,6 +20,12 @@ export function createDuplicateJobs(invoke, onState, onComplete) {
       catch(error){if(version===generation)onState({status:'error',error:error.message});}
     },
     async cancel(){clearTimeout(timer);const version=++generation;const previous=jobId;jobId=null;const result=previous!=null?await invoke('library_duplicates_cancel',{jobId:previous}).catch(()=>null):null;if(version===generation)onState({...result,status:'cancelled'});},
-    invalidate(){clearTimeout(timer);generation++;jobId=null;},
+    invalidate(){
+      clearTimeout(timer);
+      generation++;
+      const previous = jobId;
+      jobId = null;
+      if (previous != null) void invoke('library_duplicates_cancel', {jobId:previous}).catch(() => {});
+    },
   };
 }

@@ -30,7 +30,7 @@
     joinFadeLimit, projectJoinPeaks, readJoinClips, remapJoinPlayhead, remapJoinRepairs, trimJoinEdge, type JoinClip, type JoinEdgeFadePreview, type JoinFade, type JoinSource, type JoinTimeline,
   } from '../js/audio-join';
   import {
-    activeEffectLabels, audioCommand, choosePath, choosePaths, closeAudioSplitSession, defaultSplitFilePattern, directory, frameAtTime, hasDraft, hasTreatment, leaf, noTreatment, peakValues, readDraft, readTreatment, sameTreatment,
+    activeEffectLabels, audioCommand, forgetRemoteStudioReview, remoteStudioRecovery, choosePath, choosePaths, closeAudioSplitSession, defaultSplitFilePattern, directory, frameAtTime, hasDraft, hasTreatment, leaf, noTreatment, peakValues, readDraft, readTreatment, sameTreatment,
     recordingCover, recoverAudioSplitSession, rememberAudioSplitSession, saveDraft, stem, timeLabel,
     type AudioTreatment, type TreatmentAnalysis, type Cue, type Draft, type ExportResult, type Format, type FrameRange, type Launch, type Loading, type PeakTile, type Progress, type ReplacementUndo, type Review, type SaveMode, type Source, type SplitMethod, type Status, type Tags, type Track,
   } from '../js/audio-split';
@@ -515,7 +515,7 @@
   }
 
   function discardReview(plan: Review) {
-    void audioCommand('cancel', { id: plan.id }).catch(() => {});
+    void audioCommand('cancel', { id: plan.id, discard: true }).catch(() => {});
   }
 
   function invalidate() {
@@ -560,6 +560,7 @@
       clearTimeout(outputCheck);
       stopOutputAudition();
       if (review && phase !== 'export') discardReview(review);
+      if (publishedId) forgetRemoteStudioReview(publishedId);
       clearTimeout(pollTimer);
       clearTimeout(peaksTimer);
       clearTimeout(crossfadePeaksTimer);
@@ -965,7 +966,8 @@
 
   async function chooseJoin() {
     try {
-      const paths = await choosePaths({ filters: [{ name: 'Recordings', extensions: ['mp3', 'wav', 'aif', 'aiff', 'flac'] }] });
+      const paths = await choosePaths({ filters: [{ name: 'Recordings', extensions: ['mp3', 'wav', 'aif', 'aiff', 'flac'] }] },
+        { folder: directory(joinClips.at(-1)?.source.path ?? '') });
       if (active && paths.length) void addJoinPaths(paths);
     } catch (reason) { if (active) failOperation(reason); }
   }
@@ -1459,17 +1461,27 @@
     });
   }
 
-  async function chooseRecording(allowCue: boolean) {
+  async function chooseRecording() {
+    const extensions = ['mp3', 'wav', 'aif', 'aiff', 'flac'];
     try {
-      const filters = [{ name: 'Recordings', extensions: allowCue ? ['mp3', 'wav', 'aif', 'aiff', 'flac', 'cue'] : ['mp3', 'wav', 'aif', 'aiff', 'flac'] }];
-      const path = await choosePath({ filters });
+      const path = await choosePath({ filters: [{ name: 'Recordings', extensions: [...extensions, 'cue'] }] }, false,
+        { kind: 'recording_or_cue' });
       if (!path || !active) return;
-      if (allowCue && /\.cue$/i.test(path)) {
-        pendingCue = path;
-        note('Select the recording named in the CUE sheet.');
-        await chooseRecording(false);
-      } else await openRecording(path);
-    } catch (reason) { failOperation(reason); }
+      if (!/\.cue$/i.test(path)) {
+        await openRecording(path);
+        return;
+      }
+
+      pendingCue = path;
+      note('Select the recording named in the CUE sheet.');
+      try {
+        const recording = await choosePath({ filters: [{ name: 'Recordings', extensions }] }, false,
+          { kind: 'recording', folder: directory(path) });
+        if (recording && active) await openRecording(recording);
+      } finally {
+        pendingCue = '';
+      }
+    } catch (reason) { if (active) failOperation(reason); }
   }
 
   let viewportVersion = 0;
@@ -2772,7 +2784,8 @@
     setReference({ status: 'choosing' });
     try {
       if (!await settleToolEdits() || !current()) { if (current()) clearReference(); return; }
-      const path = await choosePath({ filters: [{ name: 'Reference recording', extensions: ['mp3', 'wav', 'aif', 'aiff', 'flac'] }] });
+      const path = await choosePath({ filters: [{ name: 'Reference recording', extensions: ['mp3', 'wav', 'aif', 'aiff', 'flac'] }] }, false,
+        { kind: 'recording', recordingId: opened.id, folder: directory(opened.path) });
       if (!current()) return;
       if (!path) { clearReference(); return; }
       const name = leaf(path);
@@ -3558,8 +3571,9 @@
     const opened = source;
     cueLoading = true;
     try {
-      const selectedPath = path || await choosePath({ filters: [{ name: 'CUE sheet', extensions: ['cue'] }] });
-      if (!selectedPath || !active) return;
+      const selectedPath = path || await choosePath({ filters: [{ name: 'CUE sheet', extensions: ['cue'] }] }, false,
+        { kind: 'cue', recordingId: opened.id, folder: directory(opened.path) });
+      if (!selectedPath || !active || source?.id !== opened.id) return;
       cuePath = selectedPath;
       cueEncoding = encoding;
       cue = undefined;
@@ -3634,7 +3648,7 @@
     }
     error = '';
     try {
-      const path = await choosePath({ defaultPath: stem(source.path) + '.cue', filters: [{ name: 'CUE sheet', extensions: ['cue'] }] }, true);
+      const path = await choosePath({ defaultPath: stem(source.path) + '.cue', filters: [{ name: 'CUE sheet', extensions: ['cue'] }] }, true, { recordingId: source.id });
       if (!path || !active) return;
       const warnings = await audioCommand<string[]>('write_cue', { id: source.id, path, segments: outputTracks(), tags: sharedTags() });
       note(['CUE sheet saved to ' + path, ...warnings].join('. '));
@@ -3655,7 +3669,8 @@
   async function browseOutput(backup = false) {
     try {
       const previous = backup ? backupDirectory : destination.trim();
-      const picked = await choosePath({ directory: true, ...(previous ? { defaultPath: previous } : {}) });
+      const recovery = backup ? remoteStudioRecovery(source?.id) : undefined;
+      const picked = recovery ? (await recovery).path : await choosePath({ directory: true, ...(previous ? { defaultPath: previous } : {}) }, false, { recordingId: source?.id });
       if (!picked || !active || phase !== 'review' || saveMode !== (backup ? 'replace' : 'folder')) return;
       if (picked === previous && !error) return;
       if (backup) backupDirectory = picked;
@@ -3837,6 +3852,7 @@
         }
       }
     } catch (reason) {
+      forgetRemoteStudioReview(plan.id);
       if (active) { failOperation(reason); phase = 'review'; review = null; }
     } finally {
       settled = true;
@@ -3853,8 +3869,14 @@
 
   async function revealFinished() {
     if (!publishedId) return;
-    try { await audioCommand('reveal', { id: publishedId }); }
-    catch (reason) { if (active) failOperation(reason); }
+    try {
+      const openRemoteFolder = await audioCommand<(() => void) | undefined>('reveal', {id:publishedId});
+      if (openRemoteFolder && active) {
+        onclose();
+        await tick();
+        openRemoteFolder();
+      }
+    } catch (reason) { if (active) failOperation(reason); }
   }
 
   async function saveJoinCue() {
@@ -4033,7 +4055,7 @@
           <div class="empty">
             <FolderOpen size={26}/>
             {#if launch.paths.length > 1}<p>Splitting takes one recording at a time.</p>{/if}
-            <Button onclick={() => chooseRecording(true)}>Choose recording or CUE…</Button>
+            <Button onclick={chooseRecording}>Choose recording or CUE…</Button>
             {#if pendingCue}<p>{leaf(pendingCue)} · choose its master recording</p>{/if}
           </div>
         {:else if phase === 'edit'}

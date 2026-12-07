@@ -1,3 +1,8 @@
+import {
+  callRemoteTool, captureRemoteTools, currentRemoteSource, isRemoteWorkspaceActive, isWorkspaceSourceSwitching,
+  markWorkspaceDisconnected, prepareRemoteDraft, remoteTaggingAvailable,
+} from './workspace-source.js';
+import { readRemoteArtworkSelection, sshDisconnected } from '../lib/ssh-workbench';
 import { adoptLiveCoverPlan } from "./live-preview.js";
 import { mount } from "svelte";
 import CoverArtWell from "../components/CoverArtWell.svelte";
@@ -28,6 +33,7 @@ let pickSubject = null;
 let coverRequest = 0;
 let coverReadsActive = 0;
 let queuedCoverRead = null;
+const remoteCoverCache = new Map();
 let coverViewModel = { selected: 0, loading: false, images: [], mixed: false, withCover: 0, external: false, action: () => {} };
 const coverView = mount(CoverArtWell, { target: coverWell, props: { initial: coverViewModel } });
 let nativePickActive = false;
@@ -35,6 +41,12 @@ let nativePickActive = false;
 // Artwork follows the selected files and saved library, not text-field
 // revisions. A tag edit must not invalidate an otherwise valid image read.
 function isCoverSubjectCurrent(subject) {
+  if (subject?.remote) {
+    const paths = selectedPaths();
+    const id = currentRemoteSource()?.connectionId;
+    return isRemoteWorkspaceActive() && subject.connectionId === id &&
+      paths.length === subject.paths.length && paths.every((path, index) => path === subject.paths[index]);
+  }
   return !!subject && subject.library === tracks && subject.paths === selectedPaths();
 }
 
@@ -78,7 +90,7 @@ async function chooseCover() {
   // inputs intentionally cannot choose a directory on the user's behalf.
   const first = subject.paths[0];
   const separator = Math.max(first.lastIndexOf("/"), first.lastIndexOf("\\"));
-  const defaultPath = separator >= 0 ? first.slice(0, separator + 1) : undefined;
+  const defaultPath = !isRemoteWorkspaceActive() && separator >= 0 ? first.slice(0, separator + 1) : undefined;
   nativePickActive = true;
   try {
     const chosen = await dialog.open({
@@ -139,6 +151,11 @@ function isMissingCoverPathCommand(error) {
 
 async function previewCoverPath(imagePath, subject) {
   if (!isSelectionCurrent(subject)) return;
+  if (TAURI && isRemoteWorkspaceActive()) {
+    const cover = await TAURI.invoke("read_cover_image", {path:imagePath});
+    if (isSelectionCurrent(subject)) await embedCoverDto(cover, subject);
+    return;
+  }
   if (TAURI) {
     try {
       const plan = await invoke("preview_cover_embed_path", { paths: subject.paths, imagePath });
@@ -192,6 +209,16 @@ async function embedCoverDto(cover, subject = captureSelection()) {
     return;
   }
   try {
+    if (isRemoteWorkspaceActive()) {
+      const plan = await prepareRemoteDraft('draft.artwork', {
+        paths, coverUpload:{data_base64:cover.data_base64, kind:cover.kind || 'front'},
+      }, () => isSelectionCurrent(subject));
+      if (!isSelectionCurrent(subject)) return;
+      const selected = new Set(paths);
+      const count = plan?.changes.filter(change => selected.has(change.path) && change.cover_change).length || 0;
+      toast(count ? t('toast.cover.preview', {files:tn('unit.file', count)}) : t('toast.cover.sameCover'));
+      return;
+    }
     const plan = await invoke("preview_cover_embed", { paths, cover });
     if (!isSelectionCurrent(subject)) return;
     adoptCoverEmbedPlan(plan, paths);
@@ -210,6 +237,13 @@ async function previewCoverRemove() {
     return;
   }
   try {
+    if (isRemoteWorkspaceActive()) {
+      const plan = await prepareRemoteDraft('draft.artwork', {paths, remove:true});
+      const selected = new Set(paths);
+      const count = plan?.changes.filter(change => selected.has(change.path) && change.cover_change).length || 0;
+      toast(count ? t('toast.cover.previewRemoval', {files:tn('unit.file', count)}) : t('toast.cover.noneHaveCover'));
+      return;
+    }
     const pending = previewPlan;
     const plan = await invoke("preview_cover_remove", { paths });
     // Keep the first pending entry, matching find() even for duplicate paths.
@@ -251,15 +285,32 @@ async function previewCoverRemove() {
 // through the normal preview/apply/undo path. The cover and DJ cue points are
 // kept; the diff is the review, and undo reverses it.
 async function previewClearTags() {
+  if (isWorkspaceSourceSwitching()) return;
   const subject = captureSelection();
   const paths = subject.paths;
   if (paths.length === 0) {
     toast(t("toast.cover.selectClear"), true);
     return;
   }
+  const remote = isRemoteWorkspaceActive();
+  const source = currentRemoteSource();
+  const current = () => !isWorkspaceSourceSwitching() && isRemoteWorkspaceActive() === remote &&
+    currentRemoteSource() === source && isSelectionCurrent(subject);
   try {
+    if (remote) {
+      const groups = captureRemoteTools(paths);
+      const plans = await Promise.allSettled(groups.map(({scope, paths}) => scope.prepare('draft.clear_tags', {paths})));
+      if (!current()) return;
+      const failure = plans.find(plan => plan.status === 'rejected');
+      if (failure) throw failure.reason;
+      const selected = new Set(paths);
+      const count = plans.reduce((total, plan) => total + (plan.value?.changes.filter(change =>
+        selected.has(change.path) && change.tag_changes.some(field => field.new == null || field.new === '')).length ?? 0), 0);
+      toast(count ? t("toast.cover.previewClear", {files:tn("unit.file", count)}) : t("toast.cover.nothingToClear"));
+      return;
+    }
     const plan = await invoke("preview_clear_tags", { paths });
-    if (!isSelectionCurrent(subject)) return;
+    if (!current()) return;
     setPreviewPlan(plan);
     setPreviewSource("clear");
     hooks.renderPreview(previewPlan);
@@ -269,19 +320,98 @@ async function previewClearTags() {
         : t("toast.cover.nothingToClear")
     );
   } catch (e) {
-    toast(String(e), true);
+    if (current()) toast(String(e), true);
   }
 }
 
 // ---- cover well (#editor design pass) ----
 // A thumbnail + state + actions that replaces the two bare Embed/Export buttons.
+async function renderRemoteCover(subject, request) {
+  const selected = subject.paths.length;
+  const source = currentRemoteSource();
+  const current = () => request === coverRequest && coverSubject === subject && isCoverSubjectCurrent(subject);
+  const model = { selected, loading:false, images:[], mixed:false, withCover:0,
+    external:false, readOnly:true, action:() => {} };
+  lastRenderedCoverSummary = null;
+  renderedCoverSubject = null;
+  coverWell.className = 'cover-well empty';
+  const paths = subject.paths.filter(path => trackAt(path)?.has_cover !== false);
+  const supported = source?.hello.capabilities.includes('track.artwork');
+  const key = subject.coverKey;
+  const cached = remoteCoverCache.get(subject.connectionId);
+  try {
+    if (!source || (paths.length && !supported)) {
+      coverViewModel = {...model, emptyLabel:t(source ? 'cover.remoteUpdate' : 'cover.remoteOffline')};
+      await coverView.update(coverViewModel);
+      return;
+    }
+    let summary = cached?.key === key ? cached.summary : null;
+    if (!summary && paths.length) {
+      coverViewModel = {...model, loading:true};
+      await coverView.update(coverViewModel);
+      if (!current()) return;
+      coverWell.inert = false;
+      const read = readRemoteArtworkSelection(subject.connectionId, paths, selected);
+      subject.cancelArtwork = read.cancel;
+      try {
+        summary = await read.result;
+      } finally {
+        subject.cancelArtwork = null;
+      }
+      if (!summary) return;
+    }
+    if (!current()) return;
+    diskCoverSummary = summary ?? {total:selected, with_cover:0, distinct:false, samples:[]};
+    remoteCoverCache.delete(subject.connectionId);
+    remoteCoverCache.set(subject.connectionId, {key, paths:subject.paths, summary:diskCoverSummary});
+    if (remoteCoverCache.size > 8) remoteCoverCache.delete(remoteCoverCache.keys().next().value);
+    await renderPendingCoverSummary();
+  } catch (error) {
+    if (!current()) return;
+    coverSubject = null; // A later refresh can retry a failed read.
+    coverViewModel = { ...model, loading:false, emptyLabel:t('artwork.failed') };
+    await coverView.update(coverViewModel);
+    if (sshDisconnected(error)) markWorkspaceDisconnected(subject.connectionId);
+  } finally {
+    if (request === coverRequest) {
+      coverWell.inert = false;
+      coverWell.removeAttribute('aria-busy');
+    }
+  }
+}
+
+function remoteCoverKey(paths) {
+  return JSON.stringify(paths.map(path => {
+    const track = trackAt(path);
+    return [path, track?.has_cover, track?.size_bytes, track?.modified];
+  }));
+}
+
+function invalidateRemoteCover(connectionId, matches) {
+  const affected = paths => !matches || paths.some(matches);
+  const cached = remoteCoverCache.get(connectionId);
+  if (cached && affected(cached.paths)) remoteCoverCache.delete(connectionId);
+  if (coverSubject?.remote && coverSubject.connectionId === connectionId && affected(coverSubject.paths)) {
+    coverSubject.cancelArtwork?.();
+    coverSubject = null;
+    diskCoverSummary = null;
+  }
+}
+
 // Reflects the selection's cover state: none / one shared / mixed.
 async function refreshCoverWell() {
-  if (isCoverSubjectCurrent(coverSubject)) {
+  const coverKey = isRemoteWorkspaceActive() ? remoteCoverKey(selectedPaths()) : null;
+  if (isCoverSubjectCurrent(coverSubject) && (!coverSubject?.remote || coverSubject.coverKey === coverKey)) {
     renderPendingCoverSummary();
     return;
   }
+  coverSubject?.cancelArtwork?.();
   const subject = captureSelection();
+  if (isRemoteWorkspaceActive()) {
+    subject.remote = true;
+    subject.connectionId = currentRemoteSource()?.connectionId;
+    subject.coverKey = coverKey;
+  }
   const request = ++coverRequest;
   coverView.invalidatePending();
   const paths = subject.paths;
@@ -295,12 +425,19 @@ async function refreshCoverWell() {
   if (paths.length === 0) {
     lastRenderedCoverSummary = null;
     renderedCoverSubject = null;
-    coverViewModel = { selected: 0, loading: false, images: [], mixed: false, withCover: 0, external: false, action: () => {} };
+    coverViewModel = { selected: 0, loading: false, images: [], mixed: false, withCover: 0, external: false, readOnly:subject.remote, action: () => {} };
     coverWell.className = "cover-well empty";
     await coverView.update(coverViewModel);
     if (request !== coverRequest) return;
     coverWell.inert = false;
     coverWell.removeAttribute("aria-busy");
+    return;
+  }
+  if (subject.remote) {
+    await renderRemoteCover(subject, request);
+    if (diskCoverSummary && request === coverRequest && coverSubject === subject && isCoverSubjectCurrent(subject)) {
+      await showExternalCoverAction(subject, request);
+    }
     return;
   }
   try {
@@ -331,12 +468,17 @@ async function showExternalCoverAction(subject, request) {
   externalCover = null;
   let found;
   try {
-    found = await invoke("read_external_cover", { paths });
-  } catch (e) {
+    if (subject.remote) {
+      if (!currentRemoteSource()?.hello.capabilities.includes('workspace.folder_artwork')) return;
+      found = await callRemoteTool('desktop.folder_artwork', { paths });
+    } else {
+      found = await invoke("read_external_cover", { paths });
+    }
+  } catch {
     return; // best-effort; the well already rendered
   }
-  if (!found || request !== coverRequest || !isCoverSubjectCurrent(subject)) return;
-  externalCover = { image: found, subject };
+  if (!found || request !== coverRequest || coverSubject !== subject || !isCoverSubjectCurrent(subject)) return;
+  externalCover = { image: subject.remote ? null : found, subject };
   coverViewModel = { ...coverViewModel, external: true };
   coverView.update(coverViewModel, false);
 }
@@ -346,6 +488,21 @@ async function showExternalCoverAction(subject, request) {
 async function embedExternalCover() {
   const current = externalCover;
   if (!current || !isCoverSubjectCurrent(current.subject) || current.subject !== coverSubject) return;
+  if (current.subject.remote) {
+    if (!remoteTaggingAvailable()) return;
+    try {
+      const { paths } = current.subject;
+      const plan = await prepareRemoteDraft('desktop.stage_folder_artwork', { paths },
+        () => isCoverSubjectCurrent(current.subject));
+      if (!isCoverSubjectCurrent(current.subject)) return;
+      const selected = new Set(paths);
+      const count = plan?.changes.filter(change => selected.has(change.path) && change.cover_change).length || 0;
+      toast(count ? t('toast.cover.preview', { files: tn('unit.file', count) }) : t('toast.cover.sameCover'));
+    } catch (error) {
+      if (isCoverSubjectCurrent(current.subject)) toast(error?.message ?? String(error), true);
+    }
+    return;
+  }
   await embedCoverDto(current.image, captureSelection());
 }
 
@@ -365,7 +522,8 @@ function renderPendingCoverSummary() {
     selected ??= new Set(coverSubject.paths);
     if (selected.has(change.path)) changes.push(change);
   }
-  let summary = {...diskCoverSummary, pendingArtwork: changes.length > 0};
+  let summary = {...diskCoverSummary, pendingArtwork: changes.length > 0,
+    readOnly: Boolean(coverSubject.remote && !remoteTaggingAvailable())};
   if (changes.length) {
     let count = summary.with_cover;
     for (const change of changes) count += Number(change.cover_change.new.length > 0) - Number(change.cover_change.old.length > 0);
@@ -382,7 +540,7 @@ function renderPendingCoverSummary() {
     const next = summary.samples[index];
     return image.mime === next.mime && image.data_base64 === next.data_base64 && image.description === next.description;
   });
-  if (renderedCoverSubject === coverSubject && previous && previous.total === summary.total && previous.with_cover === summary.with_cover && previous.distinct === summary.distinct && previous.pendingArtwork === summary.pendingArtwork && sameImages) return;
+  if (renderedCoverSubject === coverSubject && previous && previous.total === summary.total && previous.with_cover === summary.with_cover && previous.distinct === summary.distinct && previous.pendingArtwork === summary.pendingArtwork && previous.readOnly === summary.readOnly && sameImages) return;
   lastRenderedCoverSummary = summary;
   renderedCoverSubject = coverSubject;
   return renderCoverWell(summary);
@@ -393,6 +551,7 @@ function renderCoverWell(summary) {
   coverWell.className = "cover-well" + (summary.with_cover ? "" : " empty");
   coverViewModel = {
     selected: summary.total, loading: false, mixed: !!summary.distinct,
+    readOnly: summary.readOnly,
     withCover: summary.with_cover, pendingArtwork:!!summary.pendingArtwork, canExport:(diskCoverSummary?.with_cover || 0) > 0, external: !!externalCover && isCoverSubjectCurrent(externalCover.subject),
     images: summary.samples.slice(0, 1),
     action(name) {
@@ -418,6 +577,20 @@ async function exportCover() {
     return;
   }
   try {
+    if (isRemoteWorkspaceActive()) {
+      let wrote = 0, skipped = 0;
+      for (const {scope, paths:files} of captureRemoteTools(paths)) {
+        if (!scope.isCurrent()) return;
+        const result = await scope.call('artwork.export', {paths:files, basename:'cover', overwrite:true});
+        wrote += result.output_count;
+        skipped += result.skipped_no_cover;
+      }
+      if (wrote) {
+        const skipNote = skipped ? " " + t("toast.cover.skippedNote", { skipped }) : "";
+        toast(t("toast.cover.exported", { files:tn("unit.coverFile", wrote) }) + skipNote);
+      } else toast(t("toast.cover.noneEmbedded"), true);
+      return;
+    }
     const result = await invoke("export_cover", { paths, basename: "cover" });
     const wrote = result.written.length;
     const skipped = result.skipped_no_cover.length;
@@ -458,6 +631,7 @@ export {
   embedCoverFromPath,
   embedExternalCover,
   exportCover,
+  invalidateRemoteCover,
   onCoverChosen,
   previewClearTags,
   previewCoverRemove,

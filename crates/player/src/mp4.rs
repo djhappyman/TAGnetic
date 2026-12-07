@@ -7,14 +7,12 @@
 //! refused, and a refused allocation aborts the whole app: it is not a panic
 //! that [`std::panic::catch_unwind`] could stop.
 //!
-//! [`check_sample_tables`] walks the boxes down to each `stbl` and refuses the
+//! [`check`] walks the boxes down to each `stbl` and refuses the
 //! file when a table states more entries than the bytes left for it could
 //! hold. Such a table cannot be read to its end anyway, so no file that plays
 //! is turned away. Only box headers and table counts are read.
 
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{self, Read, Seek, SeekFrom};
 
 /// How far into the file the `ftyp` box is looked for. The decoder finds the
 /// format by that marker, so a file that does not have one early on is not
@@ -44,17 +42,7 @@ impl std::error::Error for BoxBudgetExceeded {}
 /// Refuses an MP4 file whose sample tables state more entries than the file
 /// holds. Any other file, and any MP4 that cannot be walked, passes: the
 /// decoder decides about those.
-pub fn check_sample_tables(path: &Path) -> Result<(), String> {
-    let Ok(file) = File::open(path) else {
-        return Ok(());
-    };
-    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
-        return Ok(());
-    };
-    check(&mut BufReader::new(file), len)
-}
-
-fn check<R: Read + Seek>(reader: &mut R, len: u64) -> Result<(), String> {
+pub(super) fn check<R: Read + Seek>(reader: &mut R, len: u64) -> Result<(), String> {
     let Ok(Some(start)) = find_ftyp(reader, len) else {
         return Ok(());
     };

@@ -1,4 +1,5 @@
-import { presentRawField, clearRawFields } from './working-values.js';
+import { remoteTaggingAvailable, stageRemoteTagEdits } from "./workspace-source.js";
+import { presentRawField, clearRawFields, parkRawFields, restoreRawFields } from './working-values.js';
 // Raw pending inputs. Transformed output is never fed back into this layer.
 import { edits, tracks, trackAt, setPendingImportCover, diffByPath, sharedStagingEnabled } from './state.js';
 export let nativeLiveFields = false;
@@ -14,10 +15,48 @@ let revision = 0;
 let importVersion = 0;
 let importBusy = false;
 let importHistory = [];
-const invalid = new Set();
+let invalid = new Set();
+let localInputsParked = false;
+
+function resetPendingLiveInputs() {
+  imported = new Map();
+  cover = null;
+  coverPaths = [];
+  coverAssignments = [];
+  coverOperations = new Map();
+  coverPlanTemplate = null;
+  importHistory = [];
+  invalid = new Set();
+  importBusy = false;
+  importVersion++;
+  revision++;
+}
+
+// Keep completed input and import history. Both transitions invalidate async
+// work so an old import or recompute cannot resume against a different source.
+export function parkLocalLiveInputs() {
+  const snapshot = {
+    imported, cover, coverPaths, coverAssignments, coverOperations,
+    coverPlanTemplate, importHistory, invalid, raw: parkRawFields(),
+  };
+  localInputsParked = true;
+  resetPendingLiveInputs();
+  return snapshot;
+}
+
+export function restoreLocalLiveInputs(snapshot) {
+  ({ imported, cover, coverPaths, coverAssignments, coverOperations,
+    coverPlanTemplate, importHistory, invalid } = snapshot);
+  restoreRawFields(snapshot.raw);
+  localInputsParked = false;
+  importVersion++;
+  revision++;
+}
+
 export function liveInputRevision() { return revision; }
 export function importedValue(path, field) { return imported.get(path)?.get(field); }
 export function liveInputChanged({ nativeScalar = false } = {}) {
+  if (localInputsParked) return;
   revision++;
   document.dispatchEvent(new CustomEvent('tagrex:live-input', { detail: { nativeScalar } }));
 }
@@ -38,6 +77,10 @@ function setLiveField(path, field, value, valid) {
   if (valid) invalid.delete(key); else invalid.add(key);
 }
 export function recordLiveField(paths, field, value, valid = true) {
+  if (localInputsParked) {
+    if (remoteTaggingAvailable()) stageRemoteTagEdits(paths.map(path => ({path, field, value, valid})));
+    return;
+  }
   for (const path of paths) setLiveField(path, field, value, valid);
   document.dispatchEvent(new CustomEvent('tagrex:working-fields', {detail: paths.map(path => ({path,field}))}));
   liveInputChanged({nativeScalar:true});
@@ -45,6 +88,10 @@ export function recordLiveField(paths, field, value, valid = true) {
 // A bulk action publishes only its complete pending state. Each notification
 // can synchronously snapshot and paint every pending input.
 export function recordLiveFields(entries) {
+  if (localInputsParked) {
+    if (remoteTaggingAvailable()) stageRemoteTagEdits(entries);
+    return;
+  }
   for (const { path, field, value, valid = true } of entries) setLiveField(path, field, value, valid);
   document.dispatchEvent(new CustomEvent('tagrex:working-fields', {detail: entries}));
   liveInputChanged({nativeScalar:true});
@@ -82,14 +129,21 @@ export function hasLiveInputs() { return edits.size > 0 || imported.size > 0 || 
 export function hasStructuralLiveInputs() { return imported.size > 0 || coverAssignments.length > 0 || coverOperations.size > 0; }
 export function isLiveImportBusy() { return importBusy; }
 export function adoptLiveCoverPlan(plan, paths) {
+  if (localInputsParked) return;
   coverPlanTemplate = {...plan, cover_assets:[]};
   for (const path of paths) coverOperations.delete(path);
   for (const change of plan.changes || []) if (change.cover_change) coverOperations.set(change.path,{...change,tag_changes:[]});
   liveInputChanged();
 }
-export function beginLiveImport() { importBusy = true; const version = ++importVersion; liveInputChanged(); return version; }
+export function beginLiveImport() {
+  if (localInputsParked) return null;
+  importBusy = true;
+  const version = ++importVersion;
+  liveInputChanged();
+  return version;
+}
 export function finishLiveImport(version) { if (version === importVersion && importBusy) { importBusy = false; liveInputChanged(); } }
-export function isLiveImportCurrent(version) { return version === importVersion; }
+export function isLiveImportCurrent(version) { return !localInputsParked && version === importVersion; }
 export function replaceLiveImport(plan, image, paths, version, scope = paths) {
   if (!isLiveImportCurrent(version)) return false;
   importHistory.push({ imported:new Map(imported), cover, coverPaths, coverAssignments });
@@ -110,6 +164,7 @@ export function replaceLiveImport(plan, image, paths, version, scope = paths) {
   return true;
 }
 export function undoLiveImport() {
+  if (localInputsParked) return false;
   if (importBusy) { importVersion++; importBusy = false; liveInputChanged(); return true; }
   const previous = importHistory.pop();
   if (!previous) return false;
@@ -119,13 +174,15 @@ export function undoLiveImport() {
   return true;
 }
 export function clearLiveInputs({ notify = false } = {}) {
+  if (localInputsParked) return;
   clearRawFields();
-  edits.clear(); imported.clear(); invalid.clear(); cover = null; coverPaths = []; coverAssignments = []; coverOperations.clear(); coverPlanTemplate = null; importHistory = []; importBusy = false; importVersion++;
+  edits.clear();
+  resetPendingLiveInputs();
   setPendingImportCover(null);
-  revision++;
   if (notify) document.dispatchEvent(new CustomEvent('tagrex:live-input'));
 }
 export function removeAppliedLiveInputs(paths) {
+  if (localInputsParked) return;
   clearRawFields(paths);
   for (const path of paths) {
     edits.delete(path); imported.delete(path); coverOperations.delete(path);

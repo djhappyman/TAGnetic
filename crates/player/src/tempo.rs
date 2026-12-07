@@ -67,7 +67,20 @@ impl TempoDetector {
     /// main thread.
     pub fn detect(&mut self, path: &Path, cancel: &AtomicBool) -> Result<Option<f64>, TempoError> {
         check_cancelled(cancel)?;
-        let decoder = crate::open_decoder(path).map_err(TempoError::Failed)?;
+        let decoder = crate::decode::open_decoder(path).map_err(TempoError::Failed)?;
+        let channels = decoder.channels().get() as usize;
+        let rate = decoder.sample_rate().get();
+        self.detect_samples(decoder, channels, rate, cancel)
+    }
+
+    /// Analyse a regular file already opened by the caller's filesystem authority.
+    pub fn detect_file(
+        &mut self,
+        file: std::fs::File,
+        cancel: &AtomicBool,
+    ) -> Result<Option<f64>, TempoError> {
+        check_cancelled(cancel)?;
+        let decoder = crate::decode::decode_file(file).map_err(TempoError::Failed)?;
         let channels = decoder.channels().get() as usize;
         let rate = decoder.sample_rate().get();
         self.detect_samples(decoder, channels, rate, cancel)

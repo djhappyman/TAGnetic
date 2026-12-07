@@ -1,4 +1,4 @@
-// Browser-fixture reference only. Shipping Tauri searches run in Rust.
+// Match rows already on the client. The native Local workspace queries its Rust index.
 import { QUERY_FIELDS, normalizeQuery, scopedText } from './query-model.js';
 export function mockMembers(value,field){const full=value.trim().replace(/\s+/g,' ');if(field==='genre')return [...new Set([full,...full.split(/[;\n\0]+/).map(v=>v.trim()).filter(Boolean)])];const strong=full.split(/\s*(?:[;\n\0]+|\b(?:feat(?:uring)?|ft|vs)\.?\s+)\s*/i);return [...new Set([full,...strong.flatMap(part=>part.includes(',')&&part.includes('&')?[part]:part.split(/\s+[/&]\s+|,\s*/)).map(v=>v.trim()).filter(Boolean)])];}
 const searchCache=new WeakMap();
@@ -16,6 +16,10 @@ export function mockField(track,field) {
   return track.tags[field]||'';
 }
 export function mockMatches(tracks,input) {
+  return matchLibraryRows(tracks, input, { allowRegex: true });
+}
+
+export function matchLibraryRows(tracks, input, { allowRegex = false } = {}) {
   const query=normalizeQuery(input),fold=v=>query.caseSensitive?String(v):String(v).toLowerCase();
   function condition(node,t) {
     if(node.kind==='group')return node.mode==='any'?node.children.some(n=>condition(n,t)):node.children.every(n=>condition(n,t));
@@ -40,7 +44,7 @@ export function mockMatches(tracks,input) {
   let coverExact=null;
   if(field==='cover'&&!query.regex){const aliases={embedded:'embedded',missing:'missing',unknown:'unknown','no cover':'missing','no embedded artwork':'missing','embedded artwork':'embedded','artwork status unavailable':'unknown'};coverExact=aliases[fold(text)]||null;if(coverExact)text=coverExact;}
   let regex=null;
-  if(query.regex&&text){if(/\(\?[=!<]|\\[1-9]/.test(text))throw Error('Lookaround and backreferences are not supported by the bounded regex engine');regex=new RegExp(text,query.caseSensitive?'':'i');}
+  if(query.regex&&text){if (!allowRegex) throw Error('Regular expressions require a native library index.');if(/\(\?[=!<]|\\[1-9]/.test(text))throw Error('Lookaround and backreferences are not supported by the bounded regex engine');regex=new RegExp(text,query.caseSensitive?'':'i');}
   const indices=[];
   tracks.forEach((t,i)=>{
     if(!condition(query.root,t))return;

@@ -1,3 +1,9 @@
+import { beginStagedActivity, paintStagedActivity, stopStagedActivity, finishStagedActivity } from "./js/staged-activity.js";
+import { openRemoteStage } from "./js/ssh-stage.js";
+import { canAnimateFolderTabs, crossfadeFolderPanel, folderTabIndicatorOrigin, slideFolderTabIndicator } from './js/folder-tab-motion.js';
+import { captureRemoteTools, isRemoteWorkspaceActive, isWorkspaceSourceSwitching, registerLocalWorkspace } from './js/workspace-source.js';
+import { isApprovedRemoteFolder, remoteFolderPreferenceKey, remoteLeaf, sshCore } from './lib/ssh-workbench';
+import { matchLibraryRows } from './js/query-mock.js';
 import { createNumberingActions } from './js/numbering-actions.js';
 import { createFieldFormatActions } from './js/field-format-actions.js';
 import { createLiveStageTransport } from './js/live-stage-transport.js';
@@ -17,7 +23,7 @@ import { normalizeConditions, coverState } from "./js/filter-query.js";
 import { emptyRoot, normalizeRoot, legacyRoot, normalizeQuery, queryLabel, registerQueryFields, scopedText, newCondition, defaultOperator } from "./js/query-model.js";
 import { createLibraryQueryClient } from "./js/library-query-client.js";
 import { createGroupMotion } from "./js/group-motion.js";
-import { clearLiveInputs, hasLiveInputs, liveInputs, liveInputChanged, liveInputRevision, recordLiveField, recordLiveFields, hasInvalidLiveFields, hasInvalidPreview, removeAppliedLiveInputs, undoLiveImport, adoptLiveCoverPlan } from "./js/live-preview.js";
+import { clearLiveInputs, hasLiveInputs, liveInputs, liveInputChanged, liveInputRevision, recordLiveField, recordLiveFields, hasInvalidLiveFields, hasInvalidPreview, removeAppliedLiveInputs, undoLiveImport, adoptLiveCoverPlan, parkLocalLiveInputs, restoreLocalLiveInputs } from "./js/live-preview.js";
 import { desiredPlanFingerprint, canAdoptAgentRebase } from './js/agent-write-guard.js';
 import { createSharedStageSync } from './js/shared-stage.js';
 "use strict";
@@ -51,6 +57,7 @@ import { hooks } from "./js/hooks.js";
 import { vinylPositionOf } from "./js/vinyl.js";
 import { initLaunchOpen } from "./js/dragdrop.js";
 import { readSession, saveSession, clearSession, beginResume, clearResumeAttempt } from "./js/session-resume.js";
+import { folderPathKey, isWithinFolder } from "./js/folder-views.js";
 import {
   beginApplyProgress,
   beginHistoryProgress,
@@ -72,6 +79,7 @@ import {
   embedCoverFromPath,
   embedExternalCover,
   exportCover,
+  invalidateRemoteCover,
   onCoverChosen,
   previewClearTags,
   previewCoverRemove,
@@ -92,13 +100,14 @@ import {
   maybeAutofit,
   refreshCustomColumnCells,
   refreshCustomColumnPath,
-  populateGroupMenu,
+  populateGroupMenu, syncGroupButton,
   renderColumnsMenu,
   renderTableHead,
   setGroupBy,
 } from "./js/columns.js";
 import { dropGroupKey, folderGroupLabel, groupKeyOf, groupLabel } from "./js/grouping.js";
 import {
+  cancelPendingRemoteReleaseImport,
   loadSavedToken,
   refreshReleaseMatches,
   retranslateOnline,
@@ -202,11 +211,12 @@ import {
   fmtTime,
   showPlayerBar,
   playTrack,
-  isPlayingPath,
+  isPlayingPath, syncPlayTarget,
+  stopPlayerForSourceSwitch,
 } from "./js/player.js";
 import {
   selectionVersion, captureSelection, isSelectionCurrent,
-  tracks, setTracks, reindexTracks, invalidateTrackContent, contentRevision,
+  tracks, setTracks, reindexTracks, invalidateTrackContent, contentRevision, parkLocalWorkspaceData, restoreLocalWorkspaceData,
   previewPlan, previewInputPlan, setPreviewPlan, resolvedPreviewPlan, setPreviewDecorator, withoutPreviewPublication, setSharedStagingEnabled,
   previewSource, setPreviewSource,
   pendingImportCover, setPendingImportCover,
@@ -220,7 +230,7 @@ import {
   filterText, setFilterText,
   filterError, setFilterError,
   filterQuery, setFilterQuery,
-  groupBy, setGroupByValue, collapsedGroups,
+  groupBy, setGroupByValue, groupSortDir, setGroupSortDir, collapsedGroups,
   dropFolders, setDropFolders,
   sessionRoot, setSessionRoot,
   currentMode, setCurrentMode,
@@ -266,24 +276,69 @@ let stagedMembershipPending = false;
 let activeApplyReview = null;
 let excludedApplyPaths = new Set();
 const fileViewScroll = { files: { top:0, left:0 }, staged: { top:0, left:0 } };
+const folderViews = new Map();
+const closedFolderViews = [];
+let activeFolderView = null;
+let nextFolderTabId = 0;
+let folderViewCount = 0;
+let folderViewEpoch = 0;
+
+const remoteWorkspaces = new Map();
+let remoteWorkspace = null;
+let localWorkspaceView = null;
+let resumeLocalAgentEvents = null;
+
+function activeFolderPath() {
+  return activeFolderView ? activeFolderView.path : openedRoot;
+}
+
+function emptyFolderTab() {
+  if (remoteWorkspace && !activeFolderPath()) return true;
+  return activeFolderView?.id !== 'files-tab' && activeFolderView?.path === '';
+}
+
+function trackInFolderView(track) {
+  const view = activeFolderView;
+  return !view || view.path === openedRoot || Boolean(view.path &&
+    (isWithinFolder(track.path, view.path, PLATFORM === 'win') ||
+      view.added.some(folder => isWithinFolder(track.path, folder, PLATFORM === 'win'))));
+}
+
+function folderScopedDuplicateGroup(group) {
+  if (!activeFolderView || activeFolderView.path === openedRoot) return group;
+  const paths = group.paths.filter(path => trackInFolderView({ path }));
+  return paths.length > 1 ? { ...group, paths } : null;
+}
 function editablePreview() {
   return true;
 }
+function folderViewSwitchBlocked() {
+  return applying || undoing || pendingLocalOpens > 0 || isWorkspaceSourceSwitching() || Boolean(document.querySelector(
+    '#settings:not([hidden]), .modal-backdrop:not([hidden]), [data-slot="dialog-content"][data-state="open"], dialog[open]',
+  ));
+}
 function setFileView(staged) {
-  if (applying || undoing) return;
+  if (folderViewSwitchBlocked()) return;
   if (stagedView === staged) return;
   scrolledCellEdit = null;
   const active = tracksBody.querySelector('[contenteditable="true"]');
   if (active) active.blur();
   fileViewScroll[stagedView ? 'staged' : 'files'] = { top:tableWrap.scrollTop, left:tableWrap.scrollLeft };
+  if (staged && activeFolderView) activeFolderView.snapshot = captureFolderView();
   stagedView = staged;
+  folderViewEpoch++;
   stagedMembershipPending = false;
+  if (!staged && activeFolderView?.snapshot) restoreFolderView(activeFolderView.snapshot);
   syncFileView();
   renderTracks({ preserveDuplicateRows: true });
   patchMountedFields();
   const scroll = fileViewScroll[stagedView ? 'staged' : 'files'];
   tableWrap.scrollTop = scroll.top; tableWrap.scrollLeft = scroll.left;
   renderWindow({force:true, preserveDuplicateRows:true});
+  if (!staged && remoteWorkspace?.online && activeFolderView?.path &&
+    !remoteWorkspace.cache.get(activeFolderView)?.complete && !remoteWorkspace.scan) {
+    refreshRemoteFolder();
+  }
   document.dispatchEvent(new CustomEvent('tagrex:reveal-module',{detail:'files'}));
 }
 function syncFileView() {
@@ -291,11 +346,25 @@ function syncFileView() {
   const columnsChanged = syncTableColumns();
   document.body.classList.toggle('staged-view',stagedView);
   el('tracks').classList.toggle('show-old',stagedView);
-  for (const [id,on] of [['files-tab',!stagedView],['staged-tab',stagedView]]) {
-    const tab=el(id); tab.setAttribute('aria-selected',String(on)); tab.tabIndex=on?0:-1;
+  const visibleId = stagedView ? 'staged-tab' : activeFolderView?.id || 'files-tab';
+  const rail = el('folder-tab-strip').parentElement;
+  const previousTab = rail.querySelector('[role="tab"][aria-selected="true"]');
+  const changingTab = previousTab?.id !== visibleId;
+  const origin = changingTab ? folderTabIndicatorOrigin(rail, previousTab) : null;
+  for (const tab of el('folder-tab-strip').querySelectorAll('[role=tab]')) {
+    const on = tab.id === visibleId;
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
   }
-  tableWrap.setAttribute('aria-labelledby',stagedView?'staged-tab':'files-tab');
-  tracksEmpty.textContent = stagedView ? msg('staging.empty') : msg('table.empty');
+  el('staged-tab').setAttribute('aria-selected', String(stagedView));
+  el('staged-tab').tabIndex = stagedView ? 0 : -1;
+  if (changingTab) {
+    const next = el(visibleId);
+    if (!stagedView) next?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    slideFolderTabIndicator(rail, origin, next);
+  }
+  tableWrap.setAttribute('aria-labelledby', visibleId);
+  tracksEmpty.textContent = stagedView ? msg('staging.empty') : msg(emptyFolderTab() ? 'staging.chooseFolderTab' : 'table.empty');
   return columnsChanged;
 }
 const applyBtn = el("diff-apply");
@@ -317,6 +386,7 @@ let spreadsheetBatchKind = "";
 // An open intent owns every awaited result. An OS hand-over or manual open
 // supersedes startup resume before a late result can repaint another subject.
 let openVersion = 0;
+let pendingLocalOpens = 0;
 let resumableRoot = "";
 let sessionSaveTimer = null;
 let restoringView = false;
@@ -327,17 +397,26 @@ function sessionSnapshot() {
     mode: currentMode,
     subtab: document.querySelector('.subtab-panel:not([hidden])')?.id.replace('subtab-', ''),
     filter: filterText, queryRoot: filterRoot, commandMode, duplicateKind, conditions: [], conditionMode: filterConditionMode,
-    sortKey, sortDir, groupBy,
+    sortKey, sortDir, groupBy, groupSortDir,
     collapsed: [...collapsedGroups], selection: [...selection],
     scrollTop: tableWrap.scrollTop, scrollLeft: tableWrap.scrollLeft,
   };
 }
 function flushSessionView() {
   clearTimeout(sessionSaveTimer);
-  if (resumableRoot && !restoringView) saveSession(sessionStorage(), sessionSnapshot());
+  if (resumableRoot && !restoringView && !isRemoteWorkspaceActive()) {
+    const saved = sessionSnapshot();
+    const primary = folderViews.get('files-tab')?.snapshot;
+    const view = activeFolderView?.id === 'files-tab'
+      ? stagedView ? activeFolderView.snapshot : null
+      : primary;
+    saveSession(sessionStorage(), view ? {
+      ...saved, ...view, scrollTop: view.scroll.top, scrollLeft: view.scroll.left,
+    } : saved);
+  }
 }
 function scheduleSessionSave() {
-  if (!resumableRoot || restoringView) return;
+  if (!resumableRoot || restoringView || isRemoteWorkspaceActive()) return;
   clearTimeout(sessionSaveTimer);
   sessionSaveTimer = setTimeout(flushSessionView, 250);
 }
@@ -499,7 +578,8 @@ function publishDuplicateSelection(force=false){
 function reconcileDuplicateSelection(groups){
   if(selectedDuplicateGroupId==null)return;
   const previous=duplicateGroupLookup.get(`duplicate:${selectedDuplicateGroupId}`);
-  const next=groups.find(group=>group.id===selectedDuplicateGroupId);
+  const result=groups.find(group=>group.id===selectedDuplicateGroupId);
+  const next=result && folderScopedDuplicateGroup(result);
   if(!next||!previous||!selectionMatchesDuplicate(previous)){clearDuplicateSelection();return;}
   // Selection belongs to this whole group, so newly verified copies join it.
   if(!selectionMatchesDuplicate(next)){selection.clear();for(const path of next.paths)selection.add(path);}
@@ -530,7 +610,7 @@ function publishFilterState() {
     text:filterText, root:filterRoot, mode:commandMode,
     commandMode, duplicateKind, duplicateMessage, duplicateScanning, duplicateStatus, duplicateScanStarted,
     conditions:filterConditions, pending:filterPending, error:filterMessage,
-    matched:matchingTrackCount, total:tracks.length,
+    matched:matchingTrackCount, total:folderViewCount,
     hidden:[...selection].filter(path=>!viewPathIndex.has(path)).length,
   } }));
 }
@@ -653,7 +733,7 @@ function saveCurrentPreset(name) {
     filter: filterText,
     sortKey,
     sortDir,
-    group: groupBy,
+    group: groupBy, groupSortDir,
   });
   list.sort((a, b) => a.name.localeCompare(b.name));
   savePresets(list);
@@ -679,6 +759,7 @@ function applyPreset(p) {
   el("filter").value = filterText;
   syncFilterControls();
 
+  setGroupSortDir(p.groupSortDir);
   setGroupBy(p.group || "", { rerender: false });
 
   if (p.sortKey) applySort(p.sortKey, p.sortDir === -1 ? -1 : 1);
@@ -1211,22 +1292,42 @@ function labelDestGroups() {
   }
 }
 
+function compareGroupNames(a, b, firstKey, secondKey) {
+  return numericCollator.compare(a, b) || (firstKey < secondKey ? -1 : firstKey > secondKey ? 1 : 0);
+}
+
 // Rebuild the model from the track list, the filter, the grouping and the staged
 // plan. No DOM work at all — the window render is what touches the table.
 function buildViewModel(preparedFilter = null) {
   const duplicateView=duplicateResultsActive()&&!stagedView;
-  const folderOrder = duplicateView?null:folderOrderForSort();
+  const blank = !stagedView && activeFolderView && !activeFolderView.path;
   // A staged change always stays visible so the whole plan can be reviewed and
   // scoped, even if the current filter would otherwise hide it (#117).
-  matchingTrackCount = duplicateView?(nativeMatchPaths?.size||0):0;
+  matchingTrackCount = 0;
+  folderViewCount = duplicateView && !blank
+    ? (!activeFolderView || activeFolderView.path === openedRoot ? tracks.length : tracks.filter(trackInFolderView).length)
+    : 0;
   // Native duplicate groups already define their full companion scope. Avoid
   // filtering and folder-ordering the entire library again on each publication.
-  const visible = duplicateView?[]:tracks.filter((track) => {
+  const visible = duplicateView || blank ? [] : tracks.filter((track) => {
+    const inFolder = trackInFolderView(track);
+    if (inFolder) folderViewCount += 1;
     const matches = preparedFilter ? preparedFilter.has(track.path) : matchesFilter(track);
-    if (matches) matchingTrackCount += 1;
+    if (inFolder && matches) matchingTrackCount += 1;
     if (stagedView) return !!diffByPath?.has(track.path); // every pending file, regardless of the Files filter
-    return matches;
+    return inFolder && matches;
   });
+  if (stagedView && remoteWorkspace && diffByPath) {
+    const present = new Set(visible.map(track => track.path));
+    for (const [path, change] of diffByPath) {
+      if (present.has(path)) continue;
+      // Review includes rows from other folder tabs even while fresh metadata
+      // is arriving. The old values in the plan are the saved review baseline.
+      visible.push(remoteWorkspace.stageRows?.get(path) || {
+        path, tags:Object.fromEntries(change.tag_changes.map(field => [field.field, field.old ?? ''])),
+      });
+    }
+  }
   viewItems = [];
   viewPaths = [];
   navPaths = [];
@@ -1262,13 +1363,15 @@ function buildViewModel(preparedFilter = null) {
   destGroups = new Map();
   if(duplicateView){
     duplicateGroupLookup=new Map();
-    for(const group of duplicateGroups){
+    for(const result of duplicateGroups){
+      const group = folderScopedDuplicateGroup(result);
+      if (!group) continue;
       const key=`duplicate:${group.id}`;duplicateGroupLookup.set(key,group);
       const shown=!collapsedGroups.has(key),paths=[];let header=null;
       for(const path of group.paths){
         const track=trackAt(path);if(!track)continue;
         if(!header)header=pushGroup(key,0);
-        header.count++;pushTrack(track,key,shown);if(!track.unreadable)paths.push(path);
+        header.count++;matchingTrackCount++;pushTrack(track,key,shown);if(!track.unreadable)paths.push(path);
       }
       if(header)groupPaths.set(key,paths);
     }
@@ -1305,6 +1408,7 @@ function buildViewModel(preparedFilter = null) {
       byKey.get(key).push(track);
     }
     labelDestGroups();
+    if (groupBy) destOrder.sort((a, b) => groupSortDir * compareGroupNames(destGroups.get(a).label, destGroups.get(b).label, a, b));
     for (const key of [...destOrder, ...restOrder]) {
       pushGroup(key, byKey.get(key).length);
       const shown = !collapsedGroups.has(key);
@@ -1328,10 +1432,8 @@ function buildViewModel(preparedFilter = null) {
       }
       byKey.get(key).push(track);
     }
-    // Folder positions do not follow the track comparator or its direction.
-    // Other grouping modes retain their existing label-order behavior.
-    if (folderOrder) order.sort((a, b) => folderOrder.get(a) - folderOrder.get(b));
-    else if (sortKey) order.sort((a, b) => numericCollator.compare(groupLabel(a), groupLabel(b)) * sortDir);
+    const labels = new Map(order.map(key => [key, groupLabel(key)]));
+    order.sort((a, b) => groupSortDir * compareGroupNames(labels.get(a), labels.get(b), a, b));
     for (const key of order) {
       pushGroup(key, byKey.get(key).length);
       const shown = !collapsedGroups.has(key);
@@ -1727,12 +1829,17 @@ function renderTracks({ preparedFilter = null, preserveDuplicateRows = false, re
   const anchorOffset=anchor?itemOffsets.top(anchorIndex)-tableWrap.scrollTop:0;
   setReviewColumns(stagedView);
   syncTableColumns();
-  if(hasLibraryQuery() && nativeMatchRevision!==contentRevision && scheduledQueryRevision!==contentRevision && !filterError) scheduleFilterRender();
+  if (remoteWorkspace) updateRemoteFilter();
+  if(!remoteWorkspace && hasLibraryQuery() && nativeMatchRevision!==contentRevision && scheduledQueryRevision!==contentRevision && !filterError) scheduleFilterRender();
   updateSortIndicators();
-  tracksEmpty.hidden = stagedView ? !!diffByPath?.size : tracks.length > 0;
-  tracksEmpty.textContent = stagedView ? msg('staging.empty') : msg('table.empty');
+  tracksEmpty.textContent = stagedView ? msg('staging.empty') : msg(emptyFolderTab() ? 'staging.chooseFolderTab' : 'table.empty');
   headHeight = el("tracks").tHead?.offsetHeight || headHeight;
   buildViewModel(preparedFilter);
+  if (!stagedView && !folderViewCount && remoteWorkspace?.progress?.loading) tracksEmpty.textContent = 'Reading folder…';
+  if (!stagedView && !folderViewCount && activeFolderPath() && remoteWorkspace?.progress && !remoteWorkspace.progress.loading) {
+    tracksEmpty.textContent = remoteWorkspace.progress.error || 'No audio files found.';
+  }
+  tracksEmpty.hidden = stagedView ? !!diffByPath?.size : folderViewCount > 0;
   if(anchor){const index=anchor.kind==='track'?itemIndexByPath.get(anchor.track.path):viewItems.findIndex(item=>item.kind==='group'&&item.key===anchor.key);if(index!=null&&index>=0)tableWrap.scrollTop=itemOffsets.top(index)-anchorOffset;}
   renderWindow({ force: true, refreshGrid: false, preserveDuplicateRows, reorderRows });
 
@@ -1749,7 +1856,7 @@ function renderTracks({ preparedFilter = null, preserveDuplicateRows = false, re
   // Sticky autofit (#151): re-fit only when what the cells show has actually
   // changed — this runs on every paint, including a plain row click.
   maybeAutofit();
-  if(commandMode!=='duplicates') scheduleAutomaticTransformPreview();
+  if(!remoteWorkspace && commandMode!=='duplicates') scheduleAutomaticTransformPreview();
   updateTransformScope();
   publishFilterState();
 }
@@ -1757,17 +1864,28 @@ function renderTracks({ preparedFilter = null, preserveDuplicateRows = false, re
 // Files owns the live counts. The full filtered summary remains available
 // through its tooltip and accessible description, without another toolbar row.
 function updateStatus(selected = selectedPaths().length, publish = true) {
-  const total = tracks.length;
+  const total = folderViewCount;
   updateSelectionSummary(selected);
-  const totalCount = el('files-total-count');
+  const filesTab = el(activeFolderView?.id || 'files-tab');
+  const totalCount = filesTab.querySelector('.files-tab-counts > span');
   const totalText = total.toLocaleString();
   if (totalCount.textContent !== totalText) totalCount.textContent = totalText;
+  syncPlayTarget();
   const files = filterText || filterConditions.length
     ? `${matchingTrackCount}/${tn("unit.file", total)}` : tn("unit.file", total);
   const summary = `${files} · ${tn("count.selected", selected)}`;
-  if (statusSel.textContent !== summary) statusSel.textContent = summary;
-  const filesTab = el('files-tab');
-  if (filesTab.title !== summary) filesTab.title = summary;
+  const progress = remoteWorkspace?.progress;
+  const reading = progress?.loading ? `Reading folder… ${progress.scanned.toLocaleString()} scanned` : '';
+  const status = progress?.error || (reading ? `${reading} · ${summary}` : summary);
+  if (remoteWorkspace) {
+    const address = el('remote-source-address');
+    const detail = progress?.error || reading;
+    address.title = detail ? `${remoteWorkspace.source.profile.name} · ${detail}` : remoteWorkspace.source.profile.name;
+    updateRefreshButton();
+  }
+  if (statusSel.textContent !== status) statusSel.textContent = status;
+  const title = activeFolderView?.path ? [activeFolderView.path, ...activeFolderView.added, summary].join(' · ') : summary;
+  if (filesTab.title !== title) filesTab.title = title;
   if (publish) publishFilterState();
 }
 
@@ -2000,6 +2118,7 @@ function onCellEdit(td) {
 
 // Enter or blur finishes the cell's raw input; Apply is the only writer.
 function commitCellEdit(td) {
+  if (isWorkspaceSourceSwitching() || (isRemoteWorkspaceActive() && !canEditRemote())) return;
   if (!td.isConnected || !td.dataset.editingSession) return;
   delete td.dataset.editingSession;
   // Leaving an invalid cell keeps its visible raw draft and the Apply gate.
@@ -2049,6 +2168,14 @@ function showView(which) {
 
 // ---- duplicate finder (#40): a read-only library scan, grouped ----
 function discardPreview() {
+  if (isWorkspaceSourceSwitching()) return;
+  if (isRemoteWorkspaceActive()) {
+    if (remoteWorkspace?.online && !applying && !undoing) {
+      cancelPendingRemoteReleaseImport(remoteWorkspace.source);
+      void remoteWorkspace.stage?.clear().catch(remoteStageError);
+    }
+    return;
+  }
   if (applying || undoing) return;
   const discard = () => {
     resetEdits({preserveEditor:true});
@@ -2223,7 +2350,7 @@ function syncPanelCellMin() {
 // tri-state to `applySelection`. Every changed file starts ticked; unticking
 // some narrows what a single Apply writes (#81).
 function syncRenamePreviewButton() {
-  el('preview').disabled = currentMode !== 'renamer' || !selectedPaths().length || applying || undoing || filterPending;
+  el('preview').disabled = Boolean(remoteWorkspace && !canEditRemote()) || currentMode !== 'renamer' || !selectedPaths().length || applying || undoing || filterPending;
 }
 function updateDiffBar(scope) {
   updateSelectionSummary(rowSelectionSet().size);
@@ -2248,7 +2375,10 @@ function updateDiffBar(scope) {
   if (applyBtn.getAttribute("aria-label") !== applyLabel) applyBtn.setAttribute("aria-label", applyLabel);
   const label = el("ab-apply-label");
   if (label.textContent !== applyLabel) label.textContent = applyLabel;
-  applyBtn.disabled = applying || undoing || commandMode==='duplicates' || filterPending || !!filterError || n === 0 || !!sharedStageSync?.pending() || !!tracksBody.querySelector('[contenteditable="true"]') || scope.planInvalid || (isAutomaticTransformPreview() && (scope.busy || scope.invalid || scope.failed));
+  const stageBlocked = remoteWorkspace
+    ? !canEditRemote() || remoteWorkspace.stage.pending()
+    : Boolean(sharedStageSync?.pending());
+  applyBtn.disabled = stageBlocked || applying || undoing || commandMode==='duplicates' || filterPending || !!filterError || n === 0 || !!tracksBody.querySelector('[contenteditable="true"]') || scope.planInvalid || (isAutomaticTransformPreview() && (scope.busy || scope.invalid || scope.failed));
   const pending = filterPending || (isAutomaticTransformPreview() && scope.busy);
   const blocked = applyBtn.disabled;
   el("diff-actionbar").dataset.blocked = String(blocked);
@@ -2342,7 +2472,7 @@ async function refreshHistory() {
 
 
 function updateRedoControl() {
-  redoBtn.disabled = !redoCount || commandMode === 'duplicates' || applying || undoing || Boolean(diffByPath && !isAutomaticTransformPreview());
+  redoBtn.disabled = Boolean(remoteWorkspace) || !redoCount || commandMode === 'duplicates' || applying || undoing || Boolean(diffByPath && !isAutomaticTransformPreview());
   const label = redoCount ? msg('topbar.redoCount', {batches:tn('unit.batch', redoCount)}) : msg('topbar.redo');
   redoBtn.title = label;
   redoBtn.setAttribute('aria-label', label);
@@ -2378,6 +2508,7 @@ const RECENT_ROOTS_KEY = "tagrex.recentRoots";
 const RECENT_ROOTS_MAX = 8;
 
 function recentRoots() {
+  if (remoteWorkspace) return remoteWorkspace.recent;
   try {
     const saved = JSON.parse(localStorage.getItem(RECENT_ROOTS_KEY) || "[]");
     return Array.isArray(saved) ? saved.filter((p) => typeof p === "string" && p) : [];
@@ -2432,7 +2563,7 @@ function toggleRecentMenu() {
     row.addEventListener("click", () => {
       closeRecentMenu();
       rootInput.value = path;
-      openLibrary();
+      openTypedFolder();
     });
     menu.appendChild(row);
   }
@@ -2472,7 +2603,7 @@ let openedRoot = "";
 
 function libraryIsDirty() {
   const typed = rootInput.value.trim();
-  return typed !== "" && typed !== openedRoot;
+  return typed !== "" && typed !== activeFolderPath();
 }
 
 // Name the open folder: the folder itself in full, its parent path dimmed and
@@ -2482,7 +2613,10 @@ function renderRootDisplay() {
   const display = el("root-display");
   const parent = display.querySelector(".path-parent");
   const name = display.querySelector(".path-name");
-  if (!openedRoot) {
+  const path = activeFolderPath();
+  const primaryPath = folderViews.get('files-tab')?.path ?? openedRoot;
+  el('files-tab-label').textContent = primaryPath ? (remoteWorkspace ? remoteLeaf(primaryPath) : folderName(primaryPath)) : msg('staging.files');
+  if (!path) {
     parent.textContent = "";
     // Not a `data-i18n` on the span (#287): the static-text pass would then
     // overwrite an open folder's name with this placeholder on every language
@@ -2492,8 +2626,8 @@ function renderRootDisplay() {
     display.title = msg("topbar.chooseFolder");
     return;
   }
-  const parts = openedRoot.split(/[\\/]/).filter(Boolean);
-  name.textContent = parts.pop() || openedRoot;
+  const parts = (remoteWorkspace ? path.split('/') : path.split(/[\\/]/)).filter(Boolean);
+  name.textContent = parts.pop() || path;
   // Only the folder it sits in, with a leading ellipsis for everything above:
   // "…/Temp music/" says where you are, "/Users/oleg…" says nothing, and that
   // is what a plain end-elided path gives you. The whole path is the tooltip.
@@ -2501,7 +2635,7 @@ function renderRootDisplay() {
     ? `${parts.length > 1 ? "…/" : "/"}${parts[parts.length - 1]}/`
     : "";
   display.classList.remove("empty");
-  display.title = openedRoot;
+  display.title = path;
   fitRootDisplay();
 }
 
@@ -2550,11 +2684,15 @@ function updateLibAction() {
 function updateRefreshButton() {
   const btn = el("lib-refresh");
   const staged = Boolean(diffByPath);
-  btn.disabled = !openedRoot || staged;
+  const reading = Boolean(remoteWorkspace?.progress?.loading);
+  btn.classList.toggle('reading-remote-folder', reading);
+  btn.querySelector('use').setAttribute('href', reading ? '#i-stop' : '#i-refresh');
+  btn.disabled = !activeFolderPath() || staged || Boolean(remoteWorkspace && (!remoteWorkspace.online || stagedView));
   btn.title = staged
     ? msg("app.rereadBlocked")
     : msg("topbar.reread");
-  btn.setAttribute("aria-label", msg("topbar.reread"));
+  if (reading) btn.title = 'Stop reading this folder';
+  btn.setAttribute("aria-label", reading ? btn.title : msg("topbar.reread"));
 }
 
 // Re-read the open folder (#212).
@@ -2565,11 +2703,15 @@ function updateRefreshButton() {
 // a path that has gone: a selection entry and a pending edit for a file no
 // longer there are dropped, and everything still present keeps both.
 async function refreshLibrary(expectedPaths = [], replacedPaths = []) {
+  if (remoteWorkspace) return remoteWorkspace.progress?.loading ? stopRemoteFolder() : refreshRemoteFolder(true);
   if (!openedRoot || diffByPath) return false;
+  const version = openVersion;
+  const current = () => version === openVersion && !isWorkspaceSourceSwitching();
   const btn = el("lib-refresh");
   btn.disabled = true;
   try {
     const fresh = await invoke("list_tracks", {});
+    if (!current()) return false;
     const present = new Set(fresh.map((track) => track.path));
     const goneFromSelection = [...selection].filter((path) => !present.has(path));
     const goneFromEdits = [...edits.keys()].filter((path) => !present.has(path));
@@ -2587,7 +2729,7 @@ async function refreshLibrary(expectedPaths = [], replacedPaths = []) {
     // Nothing left selected but files to select: the same rule the open path
     // follows, so an operation is never aimed at nothing without saying so.
     if (selection.size === 0) {
-      const firstReadable = fresh.find((track) => !track.unreadable);
+      const firstReadable = fresh.find((track) => !track.unreadable && trackInFolderView(track));
       if (firstReadable) selection.add(firstReadable.path);
     }
     renderTracks();
@@ -2613,10 +2755,10 @@ async function refreshLibrary(expectedPaths = [], replacedPaths = []) {
     );
     return expectedPaths.every(path => present.has(path));
   } catch (e) {
-    toast(String(e), true);
+    if (current()) toast(String(e), true);
     return false;
   } finally {
-    updateRefreshButton();
+    if (version === openVersion) updateRefreshButton();
   }
 }
 
@@ -2629,7 +2771,7 @@ function editRootPath() {
   closeRecentMenu();
   el("root-box").hidden = true;
   rootInput.hidden = false;
-  rootInput.value = openedRoot;
+  rootInput.value = activeFolderPath();
   rootInput.focus();
   rootInput.select();
   updateLibAction();
@@ -2648,6 +2790,7 @@ function leaveRootEdit() {
 
 // ---- actions ----
 async function openLibrary(options = {}) {
+  if (isRemoteWorkspaceActive()) return;
   const root = cleanPastedPath(rootInput.value);
   if (!root) {
     toast(msg("app.enterPath"), true);
@@ -2662,12 +2805,13 @@ async function openLibrary(options = {}) {
   // Show what is actually about to be opened, not what was pasted.
   rootInput.value = root;
   let timeout;
+  pendingLocalOpens++;
   try {
     const operation = (async () => {
       await invoke("open_library", { root });
       if (version !== openVersion) return;
       setDropFolders(null);
-      await afterOpen(root, version, savedView);
+      await afterOpen(root, version, savedView, options.tab);
     })();
     await (savedView ? Promise.race([
       operation,
@@ -2698,6 +2842,7 @@ async function openLibrary(options = {}) {
     // their recent entry instead of treating every I/O failure as deletion.
     toast(String(e), true);
   } finally {
+    pendingLocalOpens--;
     clearTimeout(timeout);
     if (version === openVersion) {
       restoringView = false;
@@ -2711,7 +2856,7 @@ async function openLibrary(options = {}) {
 // pull the track list and reset all per-session view state. `label` is what the
 // success toast names. When `dropFolders` is set (a file-set drop, #127) the
 // table defaults to drop-origin grouping; otherwise the saved group pref.
-async function afterOpen(label, version = openVersion, savedView = null) {
+async function afterOpen(label, version = openVersion, savedView = null, tab = null) {
   if (version !== openVersion) return;
   restoringView = !!savedView;
   latestBatchId = null;
@@ -2724,6 +2869,13 @@ async function afterOpen(label, version = openVersion, savedView = null) {
   // What is open is now what the field says, so the button falls back to
   // Browse… and the indicator takes over from the input (#177).
   openedRoot = label;
+  if (tab && folderViews.has(tab.id)) {
+    activeFolderView = tab;
+    tab.path = label;
+    renderFolderTabs();
+  } else {
+    resetFolderViews(label, !!dropFolders);
+  }
   rootInput.value = label;
   leaveRootEdit();
   // Opening builds a new backend session with nothing locked, and the locks
@@ -2764,6 +2916,7 @@ async function afterOpen(label, version = openVersion, savedView = null) {
   setFilterText("");
   el("filter").value = "";
   syncFilterControls(); // clears invalid query state
+  setGroupSortDir(savedView?.groupSortDir);
   setGroupBy(dropFolders ? "drop" : groupByPref(), { persist: false, rerender: false });
   folderOrderForSort();
   if (savedView) {
@@ -2831,12 +2984,13 @@ async function afterOpen(label, version = openVersion, savedView = null) {
 // a library and anything else to a file-set; `dropFolders` (the dropped dirs)
 // drives the table's drop-origin grouping, and is null for library mode.
 async function openDrop(paths, options = {}) {
-  if (!paths || !paths.length) return;
+  if (isRemoteWorkspaceActive() || !paths?.length) return;
   invalidateBpm();
   flushSessionView();
   const version = ++openVersion;
   resumableRoot = "";
   pauseAutomaticTransformPreview();
+  pendingLocalOpens++;
   try {
     const result = await invoke("open_drop", { paths });
     if (version !== openVersion) return;
@@ -2856,6 +3010,7 @@ async function openDrop(paths, options = {}) {
   } catch (e) {
     if (version === openVersion) toast(String(e), true);
   } finally {
+    pendingLocalOpens--;
     if (version === openVersion) {
       restoringView = false;
       resumeAutomaticTransformPreview();
@@ -2951,6 +3106,8 @@ function freezeMutationSurfaces({ scrollableFiles = false } = {}) {
 }
 
 async function apply() {
+  if (isWorkspaceSourceSwitching()) return;
+  if (isRemoteWorkspaceActive()) return applyRemoteStage();
   if(applying || undoing || commandMode==='duplicates' || sharedStageSync?.pending())return;
   if (!previewPlan || previewPlan.changes.length === 0) return;
   if (isAutomaticTransformPreview() && (automaticTransformScope().busy || automaticTransformScope().failed || automaticTransformScope().invalid)) return;
@@ -3093,6 +3250,8 @@ function undoKeptParts(kept) {
 }
 
 async function undo() {
+  if (isWorkspaceSourceSwitching()) return;
+  if (isRemoteWorkspaceActive()) return remoteHistoryAction(false);
   // The backend takes one job at a time; a second click would only queue (#448).
   if (applying || undoing) return;
   undoing = true;
@@ -3166,6 +3325,8 @@ async function undo() {
 
 
 async function redo() {
+  if (isWorkspaceSourceSwitching()) return;
+  if (isRemoteWorkspaceActive()) return remoteHistoryAction(true);
   if (redoBtn.disabled || applying || undoing) return;
   undoing = true;
   const releaseMutationSurfaces = freezeMutationSurfaces();
@@ -3413,7 +3574,7 @@ function showFileCtx(x, y, tr) {
   fileCtxPaths = selectedPaths();
   for (const command of ['hide', 'trash']) {
     const item = fileCtx.querySelector(`[data-cmd="${command}"]`);
-    item.disabled = !!previewPlan;
+    item.disabled = !!previewPlan || (command === 'trash' && Boolean(remoteWorkspace) && !canEditRemote());
     item.title = previewPlan ? msg('staging.applyFirst') : '';
   }
   const many = fileCtxPaths.length > 1;
@@ -3450,27 +3611,81 @@ function dropFromList(paths) {
   }
   setTracks(tracks.filter((track) => !gone.has(track.path)));
   if (selection.size === 0) {
-    const firstReadable = tracks.find((track) => !track.unreadable);
+    const firstReadable = tracks.find((track) => !track.unreadable && trackInFolderView(track));
     if (firstReadable) selection.add(firstReadable.path);
   }
   renderTracks();
   syncSelectionUI();
 }
 
+let trashInProgress = false;
 async function trashFiles(paths) {
+  if (trashInProgress || !paths.length || isWorkspaceSourceSwitching()) return;
+  const remote = remoteWorkspace;
+  if (remote && !canEditRemote()) return;
+  const version = openVersion;
+  const subject = captureSelection();
+  const current = () => version === openVersion && !isWorkspaceSourceSwitching() &&
+    remote === remoteWorkspace && isSelectionCurrent(subject);
   if(commandMode==='duplicates'){toast('Return to Search before changing files.',true);return;}
-  const ok = await confirmDialog(
-    msg("confirm.trash", { files: tn("unit.file", paths.length) }),
-    msg("action.moveToTrash"),
-    { danger: true }
-  );
-  if (!ok) return;
+  let attempted = false;
+  trashInProgress = true;
   try {
-    const trashed = await invoke("trash_files", { paths });
+    let move;
+    if (remote?.source.hello.capabilities.includes('workspace.trash_scopes')) {
+      const scopes = new Map();
+      let call;
+      for (const path of paths) {
+        const scope = remote.stage.scoped(path);
+        if (!scope?.ready()) throw new Error('Open the approved SSH folder for every selected track.');
+        call ??= scope.call;
+        if (!scopes.has(scope.root)) scopes.set(scope.root, {root:scope.root, paths:[]});
+        scopes.get(scope.root).paths.push(path);
+      }
+      const selection = {scopes:[...scopes.values()]};
+      const review = await call('connection.trash', selection);
+      move = async () => (await call('connection.trash', {
+        ...selection, review:review.review, confirmation:'move to system trash',
+      })).trashed;
+    } else if (remote) {
+      const scope = remote.stage.scoped(paths[0]);
+      if (!scope?.ready() || !paths.every(scope.contains)) {
+        throw new Error('Update the TAGnetic helper to move tracks from multiple folders to Trash.');
+      }
+      move = async () => (await scope.call('files.trash', {paths,confirmation:'move to system trash'})).trashed;
+    } else {
+      move = () => invoke("trash_files", {paths});
+    }
+    if (!current()) return;
+    const ok = await confirmDialog(
+      msg("confirm.trash", { files: tn("unit.file", paths.length) }),
+      msg("action.moveToTrash"),
+      { danger: true }
+    );
+    if (!ok || !current()) return;
+    attempted = true;
+    const trashed = await move();
+    if (remote) {
+      const removed = new Set(trashed);
+      for (const cached of remote.cache.values()) {
+        const remaining = cached.tracks.filter(track => !removed.has(track.path));
+        if (remaining.length !== cached.tracks.length) {
+          cached.tracks = remaining;
+          cached.complete = false;
+        }
+      }
+    }
+    if (!current()) return;
+    if (remote === remoteWorkspace && remote) refreshRemoteFolder();
     dropFromList(trashed);
     toast(msg("toast.trashed", { files: tn("unit.file", trashed.length) }));
   } catch (e) {
-    toast(String(e), true);
+    if (current()) {
+      if (remote && attempted) refreshRemoteFolder();
+      toast(String(e), true);
+    }
+  } finally {
+    trashInProgress = false;
   }
 }
 
@@ -3524,24 +3739,25 @@ async function pasteIntoField(field) {
   } catch (_) {
     text = "";
   }
-  if (field && field.focus) field.focus();
-  if (text) document.execCommand("insertText", false, text);
+  if (text && document.activeElement === field) document.execCommand("insertText", false, text);
 }
 
-// Act on mousedown (fires before the field loses its selection) and keep the
-// field focused so execCommand targets it.
+// Keep the field's selection during pointer interaction. Bits UI's select
+// callback owns activation for both the pointer and the keyboard.
 editCtx.addEventListener("mousedown", (e) => {
+  if (e.target.closest(".ctx-item")) e.preventDefault();
+});
+editCtx.addEventListener("tagrex:edit-menu-action", (e) => {
   const item = e.target.closest(".ctx-item");
-  if (!item || item.disabled) return;
-  e.preventDefault();
   const field = ctxField;
-  if (field && field.focus) field.focus();
+  if (!item || item.disabled || !field?.isConnected) return;
+  hideEditCtx();
+  field.focus({ preventScroll: true });
   const cmd = item.dataset.cmd;
   if (cmd === "cut") document.execCommand("cut");
   else if (cmd === "copy") document.execCommand("copy");
   else if (cmd === "selectall") document.execCommand("selectAll");
-  else if (cmd === "paste") pasteIntoField(field);
-  hideEditCtx();
+  else if (cmd === "paste") void pasteIntoField(field);
 });
 
 // Dismiss on any outside interaction.
@@ -3556,21 +3772,898 @@ document.addEventListener("keydown", (e) => {
 // ---- diff-state action bar (#117) ----
 el("dup-scan").addEventListener("click", runDuplicateScan);
 el('diff-preview').addEventListener('click', () => { if (!el('diff-preview').disabled) setFileView(true); });
-for (const [id,staged] of [['files-tab',false],['staged-tab',true]]) {
-  el(id).addEventListener('click', () => setFileView(staged));
-  el(id).addEventListener('keydown', event => {
-    if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
-    event.preventDefault();
-    const next=event.key==='Home'?false:event.key==='End'?true:!staged;
-    setFileView(next); el(next?'staged-tab':'files-tab').focus();
-  });
+
+let folderTabPending = false;
+let typedFolderAction = 'open';
+const folderTabStrip = el('folder-tab-strip');
+const folderTabAdd = el('folder-tab-add');
+
+function addFolderView(path, id = `folder-tab-${++nextFolderTabId}`) {
+  const view = { id, path, added: [], snapshot: null };
+  folderViews.set(id, view);
+  return view;
 }
+
+function resetFolderViews(path, fileSet) {
+  folderViews.clear();
+  closedFolderViews.length = 0;
+  activeFolderView = addFolderView(path, 'files-tab');
+  folderTabAdd.disabled = fileSet;
+  renderFolderTabs();
+}
+
+function renderFolderTabs() {
+  const original = el('files-tab');
+  original.hidden = !folderViews.has(original.id);
+  for (const item of folderTabStrip.querySelectorAll('.folder-tab-item')) {
+    if (!folderViews.has(item.firstElementChild.id)) item.remove();
+  }
+  for (const view of folderViews.values()) {
+    if (view.id === original.id) continue;
+    let button = el(view.id);
+    let item = button?.parentElement;
+    if (!item) {
+      item = document.createElement('div');
+      item.className = 'folder-tab-item';
+      button = document.createElement('button');
+      button.id = view.id;
+      button.type = 'button';
+      button.className = 'folder-tab-button';
+      button.dataset.slot = 'button';
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-controls', 'files-view');
+      const label = document.createElement('span');
+      label.className = 'folder-tab-label';
+      const badge = document.createElement('span');
+      badge.className = 'files-tab-counts';
+      badge.setAttribute('aria-hidden', 'true');
+      badge.append(document.createElement('span'));
+      button.append(label, badge);
+      button.addEventListener('click', () => activateFolderView(folderViews.get(button.id)));
+      button.addEventListener('auxclick', event => {
+        if (event.button === 1) closeFolderView(folderViews.get(button.id));
+      });
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.dataset.slot = 'button';
+      close.className = 'folder-tab-close';
+      close.innerHTML = '<svg class="ico" aria-hidden="true"><use href="#i-close"></use></svg>';
+      close.addEventListener('click', () => closeFolderView(folderViews.get(button.id)));
+      item.append(button, close);
+      if (!view.path && canAnimateFolderTabs()) {
+        item.classList.add('folder-tab-enter');
+        item.addEventListener('animationend', () => {
+          item.classList.remove('folder-tab-enter');
+          if (view === activeFolderView && !stagedView) revealFolderTab(view);
+        }, { once: true });
+      }
+      folderTabStrip.append(item);
+    }
+    const label = view.path ? (remoteWorkspace ? remoteLeaf(view.path) : folderName(view.path)) : msg('staging.newFolderTab');
+    button.querySelector('.folder-tab-label').textContent = label;
+    button.title = [view.path, ...view.added].filter(Boolean).join(' · ') || label;
+    item.toggleAttribute('data-empty', !view.path);
+    const close = item.lastElementChild;
+    close.title = msg('staging.closeFolderTab', { folder: label });
+    close.setAttribute('aria-label', close.title);
+  }
+  syncFileView();
+}
+
+function revealFolderTab(view) {
+  el(view.id)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function captureFolderView() {
+  return {
+    filter: filterText, queryRoot: filterRoot, groupBy, groupSortDir, sortKey, sortDir,
+    selection: [...selection], collapsed: [...collapsedGroups], active: activeRowPath,
+    order: handOrder(),
+    scroll: { top: tableWrap.scrollTop, left: tableWrap.scrollLeft },
+  };
+}
+
+function restoreFolderSelection(snapshot) {
+  selection.clear();
+  if (snapshot) {
+    for (const path of snapshot.selection) {
+      const track = trackAt(path);
+      if (track && !track.unreadable && trackInFolderView(track)) selection.add(path);
+    }
+  } else if (!remoteWorkspace && activeFolderPath()) {
+    const first = tracks.find(track => !track.unreadable && trackInFolderView(track));
+    if (first) selection.add(first.path);
+  }
+  selAnchor = null;
+  selBase.clear();
+  setActiveRowPath(snapshot?.active && selection.has(snapshot.active) ? snapshot.active : null);
+}
+
+function restoreFolderView(snapshot) {
+  const order = snapshot?.order;
+  let sortChanged = false;
+  setGroupSortDir(snapshot?.groupSortDir);
+  if (snapshot) {
+    sortChanged = snapshot.sortKey !== sortKey || snapshot.sortDir !== sortDir || snapshot.groupBy !== groupBy;
+    setGroupBy(snapshot.groupBy, { persist: false, rerender: false });
+    setSortKey(snapshot.sortKey);
+    setSortDir(snapshot.sortDir);
+  } else syncGroupButton();
+  if (activeFolderPath() && (sortChanged || order || manualOrder)) {
+    if (!sortKey) {
+      tracks.sort((a, b) => numericCollator.compare(a.path, b.path));
+      reindexTracks();
+      setManualOrder(false);
+    }
+    sortKeepingHandOrder(order);
+  }
+  collapsedGroups.clear();
+  for (const group of snapshot?.collapsed || []) collapsedGroups.add(group);
+  restoreFolderSelection(snapshot);
+  clearTimeout(filterTimer);
+  filterRenderVersion++;
+  libraryQueryClient.cancel();
+  nativeMatchPaths = null;
+  nativeMatchRevision = -1;
+  scheduledQueryRevision = -1;
+  filterPending = false;
+  filterRoot = snapshot?.queryRoot || emptyRoot();
+  filterConditions = filterRoot.children;
+  filterConditionMode = filterRoot.mode;
+  setFilterText(snapshot?.filter || '');
+  el('filter').value = filterText;
+  syncFilterControls();
+}
+
+function activateFolderView(view) {
+  if (!view || folderViewSwitchBlocked()) return false;
+  if (view === activeFolderView) {
+    setFileView(false);
+    return true;
+  }
+  tracksBody.querySelector('[contenteditable="true"]')?.blur();
+  if (stagedView) {
+    fileViewScroll.staged = { top: tableWrap.scrollTop, left: tableWrap.scrollLeft };
+  } else if (activeFolderView) activeFolderView.snapshot = captureFolderView();
+
+  displayFolderView(view);
+  return true;
+}
+
+function displayFolderView(view) {
+  const snapshot = view.snapshot;
+  if (remoteWorkspace) {
+    openedRoot = view.path;
+    setSessionRoot(view.path);
+    const cached = remoteWorkspace.cache.get(view);
+    setTracks([...(cached?.tracks || [])]);
+    remoteWorkspace.progress = cached?.progress && !cached.progress.loading ? cached.progress : null;
+    tableWrap.removeAttribute('aria-busy');
+    el('lib-refresh').classList.remove('reading-remote-folder');
+  }
+  folderViewEpoch++;
+  activeFolderView = view;
+  stagedView = false;
+  stagedMembershipPending = false;
+  scrolledCellEdit = null;
+  rootInput.value = view.path;
+  typedFolderAction = 'open';
+  leaveRootEdit();
+  restoreFolderView(snapshot);
+  syncFileView();
+  renderTracks();
+  fileViewScroll.files = snapshot?.scroll || { top: 0, left: 0 };
+  tableWrap.scrollTop = fileViewScroll.files.top;
+  tableWrap.scrollLeft = fileViewScroll.files.left;
+  renderWindow();
+  revealFolderTab(view);
+  if (remoteWorkspace) {
+    saveRemoteFolders();
+    const remote = remoteWorkspace;
+    void remote.stage?.focusFolder(view.path).then(() => {
+      if (remote === remoteWorkspace) {
+        saveRemoteFolders();
+        return publishAgentWorkspace(remote);
+      }
+    }).catch(error => { if (remote === remoteWorkspace) remoteStageError(error); });
+    if (view.path && !remoteWorkspace.cache.get(view)?.complete) refreshRemoteFolder();
+    else {
+      remoteWorkspace.scan = null;
+      remoteWorkspace.adapter.clearRemoteView();
+    }
+  }
+}
+
+function readRemoteFolders(source) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(remoteFolderPreferenceKey(source.profile)));
+    return saved && typeof saved === 'object' ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRemoteFolders() {
+  if (!remoteWorkspace) return;
+  try {
+    localStorage.setItem(remoteFolderPreferenceKey(remoteWorkspace.source.profile), JSON.stringify({
+      tabs: [...folderViews.values()].map(view => ({path:view.path, added:view.added})),
+      active: [...folderViews.values()].indexOf(activeFolderView),
+      recent: remoteWorkspace.recent,
+      workspace: remoteWorkspace.stage?.root ?? remoteWorkspace.workspaceFolder,
+      workspaces:remoteWorkspace.stage?.roots() ?? remoteWorkspace.workspaceRoots ?? [],
+    }));
+  } catch { /* browsing works with storage disabled */ }
+}
+
+function canEditRemote() {
+  const stage = remoteWorkspace?.stage;
+  return Boolean(remoteWorkspace?.online && stage &&
+    (stagedView ? stage.hasReadyRoot() : stage.contains(activeFolderPath())) && !applying && !undoing);
+}
+
+function invalidateRemoteRows(remote, paths) {
+  const changed = paths && new Set(paths);
+  invalidateRemoteCover(remote.source.connectionId, changed && (path => changed.has(path)));
+  const windows = remote.source.hello.roots.some(root => /^[A-Za-z]:\/|^\/\//.test(root));
+  for (const [view, cache] of remote.cache) {
+    if (!paths || [view.path, ...view.added].some(folder => paths.some(path => isWithinFolder(path, folder, windows)))) {
+      cache.complete = false;
+    }
+  }
+  if (remote !== remoteWorkspace) return;
+  if (stagedView && remote.scan) {
+    remote.scan = null;
+    remote.adapter.clearRemoteView();
+  } else {
+    refreshRemoteFolder();
+  }
+}
+
+function remoteStageError(error) {
+  toast(error?.message ?? String(error), true);
+}
+
+async function readRemoteStageRows(remote, snapshot) {
+  const lookup = new Map();
+  const paths = new Set(snapshot.plan?.changes.map(change => change.path));
+  for (const view of remote.cache.values()) {
+    for (const track of view.tracks) if (paths.delete(track.path)) lookup.set(track.path, track);
+  }
+  remote.stageRows = lookup;
+  const missing = [...paths].filter(path => remote !== remoteWorkspace || !trackAt(path));
+  for (let offset = 0; offset < missing.length; offset += 32) {
+    if (remote.stageSnapshot !== snapshot) return;
+    const rows = await remote.stage.readTracks(missing.slice(offset, offset + 32));
+    if (remote.stageSnapshot !== snapshot) return;
+    for (const track of rows) lookup.set(track.path, track);
+  }
+  if (remote === remoteWorkspace && stagedView && lookup.size) renderTracks({preserveDuplicateRows:true});
+}
+
+function publishAgentWorkspace(remote = remoteWorkspace) {
+  const active = remote?.online && remote.stage?.ready() && remote.stage.contains(activeFolderPath());
+  return sshCore().invoke('ssh_remote_select_workspace', active
+    ? {connectionId:remote.source.connectionId,root:remote.stage.root}
+    : {connectionId:null,root:null});
+}
+
+window.__TAURI__?.event?.listen('tagrex://remote-agent-stage-changed', ({ payload }) => {
+  const remote = remoteWorkspaces.get(payload.connectionId);
+  if (remote?.online && remote.stage?.roots().includes(payload.root)) {
+    void remote.stage.refresh(payload.root).catch(error => { if (remote === remoteWorkspace) remoteStageError(error); });
+  }
+}).catch(() => {});
+
+function attachRemoteStage(remote, folder = remote.workspaceFolder) {
+  if (remote.stage) return;
+  const onlineImportHistory = remote.onlineImportHistory ??= [];
+  const stage = openRemoteStage(remote.source, (snapshot, history) => {
+    const becameReady = !remote.editorReady && remote.stage?.ready();
+    remote.editorReady = remote.stage?.ready();
+    const changed = remote.stageSnapshot !== snapshot;
+    remote.stageSnapshot = snapshot;
+    remote.stageHistory = history;
+    if (remote !== remoteWorkspace) return;
+    if (previewPlan !== snapshot.plan) {
+      setPreviewSource("remote");
+      setPreviewPlan(snapshot.plan);
+      renderPreview(snapshot.plan, {preserveView:true});
+    }
+    updateDiffBar();
+    syncRibbonSelection();
+    if (becameReady) {
+      refreshFieldEditor({force:true});
+      void publishAgentWorkspace(remote).catch(() => {});
+    }
+    if (changed && snapshot.plan) void readRemoteStageRows(remote, snapshot).catch(remoteStageError);
+  }, folder, remote.workspaceRoots, onlineImportHistory);
+  remote.stage = stage;
+  if (stage) {
+    remote.workspaceFolder = folder;
+    remote.workspaceRoots = stage.roots();
+    void stage.refresh().catch(error => { if (remote === remoteWorkspace) remoteStageError(error); });
+  }
+}
+
+async function applyRemoteStage() {
+  const remote = remoteWorkspace;
+  if (!canEditRemote() || !applySelection.size || remote.stage.pending() || hasInvalidPreview(previewPlan)) return;
+  const paths = [...applySelection];
+  const destinations = previewPlan.changes
+    .filter(change => change.rename_to && applySelection.has(change.path))
+    .map(change => change.rename_to);
+  applying = true;
+  const release = freezeMutationSurfaces({scrollableFiles:true});
+  beginStagedActivity('apply', {stop:() => {
+    stopStagedActivity();
+    void remote.stage.cancel().catch(remoteStageError);
+  }});
+  let outcome = "error";
+  let failure = "";
+  try {
+    await remote.stage.apply(paths, status => {
+      const percent = status.total ? Math.min(99, Math.round(status.processed / status.total * 100)) : 0;
+      paintStagedActivity({phase:status.status === 'writing' ? 'writing':'checking', percent,
+        detail:msg('apply.filesProgress',{done:status.processed,total:status.total,file:''})});
+    });
+    remote.stage.clearImportHistory();
+    outcome = "success";
+  } catch (error) {
+    failure = error?.message ?? String(error);
+    remoteStageError(error);
+  } finally {
+    invalidateRemoteRows(remote, outcome === 'success' ? [...paths, ...destinations] : paths);
+    applying = false;
+    release();
+    finishStagedActivity(outcome, failure);
+    syncRibbonSelection();
+    updateDiffBar();
+  }
+}
+
+async function remoteHistoryAction(redo) {
+  if (!canEditRemote()) return;
+  const remote = remoteWorkspace;
+  if (remote.stage.importPending()) return;
+  undoing = true;
+  const release = freezeMutationSurfaces();
+  beginStagedActivity(redo ? 'redo' : 'undo');
+  let outcome = "error";
+  let failure = "";
+  try {
+    let result;
+    try {
+      result = await remote.stage.historyAction(redo);
+    } catch (error) {
+      const conflict = String(error?.message ?? error).match(/^undo_conflict: (.*)$/s);
+      if (redo || !conflict) throw error;
+      const choice = await choiceDialog(msg("undo.changed.title"), {
+        subject:fileName(conflict[1].replace(/^file changed after the batch was applied: /, "")),
+        detail:msg("undo.changed.detail"),
+        primary:msg("undo.changed.keep"),
+        secondary:msg("undo.changed.overwrite"),
+        cancel:msg("undo.changed.cancel"),
+      });
+      if (!choice || remote !== remoteWorkspace) {
+        outcome = "cancelled";
+        return;
+      }
+      result = await remote.stage.historyAction(false, choice === "primary" ? "keep_changed" : "overwrite");
+    }
+    const kept = result?.report?.kept;
+    if (kept?.length) report(msg("app.undid"), undoKeptParts(kept));
+    outcome = "success";
+    invalidateRemoteRows(remote);
+  } catch (error) {
+    failure = error?.message ?? String(error);
+    remoteStageError(error);
+  } finally {
+    undoing = false;
+    release();
+    finishStagedActivity(outcome, failure);
+    syncRibbonSelection();
+    updateDiffBar();
+  }
+}
+
+function showWorkspaceSource(source, adapter) {
+  if (source && !localWorkspaceView) {
+    const view = captureFolderView();
+    localWorkspaceView = {
+      view, data:parkLocalWorkspaceData(), inputs:parkLocalLiveInputs(), openedRoot,
+      tabs:[...folderViews], closed:[...closedFolderViews], active:activeFolderView,
+      staged:stagedView, scroll:{...fileViewScroll}, addDisabled:folderTabAdd.disabled,
+      undoDisabled:undoBtn.disabled, deferredEvents:[],
+      excludedApplyPaths:new Set(excludedApplyPaths), spreadsheetBatchKind,
+      duplicateGroups, duplicateScanStarted, duplicateStatus, duplicateMessage, duplicateFoundCount,
+    };
+  }
+
+  openVersion++;
+  historyReadVersion++;
+  if (remoteWorkspace) {
+    remoteWorkspace.adapter.closeFolderChooser();
+    remoteWorkspace.parked = {
+      tabs:[...folderViews], closed:[...closedFolderViews], active:activeFolderView,
+      files:captureFolderView(), staged:stagedView, scroll:{...fileViewScroll},
+    };
+  }
+  closeRecentMenu();
+  hideFileCtx();
+  hideEditCtx();
+  el('group-menu').hidden = true;
+  el('group-btn').setAttribute('aria-expanded', 'false');
+  folderViews.clear();
+  closedFolderViews.length = 0;
+  duplicateJobs.cancel();
+  invalidateDuplicateScan();
+  duplicateGroups = [];
+  duplicateScanStarted = false;
+  duplicateStatus = 'not_scanned';
+  duplicateMessage = '';
+  duplicateFoundCount = 0;
+  excludedApplyPaths = new Set();
+  spreadsheetBatchKind = '';
+  renderStaging(null);
+  document.body.classList.remove('diffing', 'automatic-transform-preview');
+  el('ab-locked').hidden = true;
+  el('ab-plan').textContent = '';
+  el('diff-actionbar').title = '';
+
+  tableWrap.removeAttribute('aria-busy');
+  el('lib-refresh').classList.remove('reading-remote-folder');
+  const address = el('remote-source-address');
+  address.hidden = !source;
+  address.textContent = address.title = source?.profile.name ?? '';
+  remoteWorkspace = null;
+  if (!source) {
+    if (!localWorkspaceView) return;
+    const local = localWorkspaceView;
+    localWorkspaceView = null;
+    for (const [id, tab] of local.tabs) folderViews.set(id, tab);
+    closedFolderViews.push(...local.closed);
+    activeFolderView = local.active;
+    openedRoot = local.openedRoot;
+    stagedView = local.staged;
+    Object.assign(fileViewScroll, local.scroll);
+    folderTabAdd.disabled = local.addDisabled;
+    undoBtn.disabled = local.undoDisabled;
+    excludedApplyPaths = local.excludedApplyPaths;
+    spreadsheetBatchKind = local.spreadsheetBatchKind;
+    ({ duplicateGroups, duplicateScanStarted, duplicateStatus, duplicateMessage, duplicateFoundCount } = local);
+    restoreLocalWorkspaceData(local.data);
+    restoreLocalLiveInputs(local.inputs);
+    restoreFolderView(local.view);
+    if (local.data.previewPlan) {
+      renderPreview(local.data.previewPlan, {preserveView:true});
+      setApplySelection(local.data.applySelection);
+    }
+    renderFolderTabs();
+    rootInput.value = activeFolderPath();
+    typedFolderAction = 'open';
+    leaveRootEdit();
+    renderTracks();
+    tableWrap.scrollTop = local.view.scroll.top;
+    tableWrap.scrollLeft = local.view.scroll.left;
+    renderWindow();
+    updateDiffBar();
+    el('root-recent').hidden = !recentRoots().length;
+    void resumeLocalAgentEvents?.(local.deferredEvents);
+    if (sharedStageSync?.pending()) void sharedStageSync.refresh();
+    return;
+  }
+
+  const allowed = path => isApprovedRemoteFolder(source, path);
+  const connected = remoteWorkspaces.get(source.connectionId);
+  const replaced = connected ? null : [...remoteWorkspaces.values()].find(entry => entry.source.profile.id === source.profile.id);
+  const sameLibrary = replaced && remoteFolderPreferenceKey(replaced.source.profile) === remoteFolderPreferenceKey(source.profile);
+  if (replaced) {
+    remoteWorkspaces.delete(replaced.source.connectionId);
+    clearTimeout(replaced.frame);
+  }
+  if (connected || (sameLibrary && replaced.parked)) {
+    const remote = connected || { ...replaced, source, adapter, online:true, frame:0, scan:null,
+      workspaceRoots:replaced.stage?.roots() ?? replaced.workspaceRoots, editorReady:false, stage:null, stageSnapshot:null };
+    remote.source = source;
+    remoteWorkspace = remote;
+    remoteWorkspaces.set(source.connectionId, remote);
+    const parked = remote.parked;
+    for (const [id, tab] of parked.tabs) {
+      if (tab.path && !allowed(tab.path)) {
+        tab.path = '';
+        tab.added = [];
+        tab.snapshot = null;
+        remote.cache.delete(tab);
+      } else tab.added = tab.added.filter(allowed);
+      folderViews.set(id, tab);
+    }
+    closedFolderViews.push(...parked.closed.filter(view => allowed(view.path)));
+    activeFolderView = parked.active;
+    openedRoot = activeFolderView.path;
+    setSessionRoot(openedRoot);
+    stagedView = !replaced && parked.staged;
+    Object.assign(fileViewScroll, parked.scroll);
+    folderTabAdd.disabled = false;
+    setTracks([...(remote.cache.get(activeFolderView)?.tracks || [])]);
+    restoreFolderView(replaced && parked.staged ? activeFolderView.snapshot : parked.files);
+    rootInput.value = openedRoot;
+    typedFolderAction = 'open';
+    leaveRootEdit();
+    el('root-recent').hidden = !remote.recent.length;
+    if (remote.progress) tableWrap.setAttribute('aria-busy', String(remote.progress.loading));
+    renderFolderTabs();
+    renderTracks();
+    tableWrap.scrollTop = parked.files.scroll.top;
+    tableWrap.scrollLeft = parked.files.scroll.left;
+    renderWindow();
+    updateDiffBar();
+    if (replaced) {
+      attachRemoteStage(remote, openedRoot || remote.workspaceFolder);
+      if (openedRoot && !stagedView) refreshRemoteFolder();
+    } else if (remote.stageSnapshot?.plan) {
+      setPreviewSource("remote");
+      setPreviewPlan(remote.stageSnapshot.plan);
+      renderPreview(previewPlan, {preserveView:true});
+    }
+    if (!replaced) {
+      if (openedRoot && !stagedView && remote.cache.get(activeFolderView)?.preferencesStale) refreshRemoteFolder();
+      void publishAgentWorkspace(remote).catch(() => {});
+    }
+    return;
+  }
+
+  const saved = readRemoteFolders(source);
+  const recent = (Array.isArray(saved.recent) ? saved.recent : []).filter(allowed);
+  const workspaceFolder = allowed(saved.workspace) ? saved.workspace : undefined;
+  const workspaceRoots = Array.isArray(saved.workspaces) ? saved.workspaces.filter(allowed) : [];
+  remoteWorkspace = { source, adapter, recent, workspaceFolder, workspaceRoots, cache:new Map(), online:true, progress:null, frame:0, scan:null, parked:null };
+  remoteWorkspaces.set(source.connectionId, remoteWorkspace);
+  fileViewScroll.staged = {top:0,left:0};
+  folderTabAdd.disabled = false;
+  const tabs = Array.isArray(saved.tabs) ? saved.tabs : [];
+  const initialRoot = !source.hello.homeFallback && source.hello.roots.length === 1 ? source.hello.roots[0] : '';
+  if (!tabs.length) tabs.push({path:initialRoot});
+  tabs.forEach((tab, index) => {
+    const path = allowed(tab?.path) ? tab.path : '';
+    const view = index ? addFolderView(path) : addFolderView(path, 'files-tab');
+    if (path && Array.isArray(tab.added)) view.added = tab.added.filter(allowed);
+  });
+  el('root-recent').hidden = !recent.length;
+  activeFolderView = [...folderViews.values()][saved.active] || folderViews.values().next().value;
+  attachRemoteStage(remoteWorkspace, activeFolderView.path || workspaceFolder);
+  renderFolderTabs();
+  displayFolderView(activeFolderView);
+  updateDiffBar();
+}
+
+function pickRemoteFolder(connectionId, path, append) {
+  const remote = remoteWorkspace;
+  if (remote?.source.connectionId !== connectionId || !remote.online || stagedView) return;
+  if (!isApprovedRemoteFolder(remote.source, path)) {
+    toast('Choose a folder under an approved SSH root.', true);
+    return;
+  }
+  const view = activeFolderView;
+  if (append && remote.stage) {
+    void remote.stage.ensureFolder(path).catch(error => { if (remote === remoteWorkspace) remoteStageError(error); });
+  }
+  remote.recent = [path, ...remote.recent.filter(previous => previous !== path)].slice(0, RECENT_ROOTS_MAX);
+  el('root-recent').hidden = false;
+  if (append && view.path && view.path !== path) {
+    if (!view.added.includes(path)) view.added.push(path);
+    view.snapshot = captureFolderView();
+    const cached = remote.cache.get(view);
+    if (cached) cached.complete = false;
+  } else if (view.path !== path) {
+    view.path = path;
+    view.added = [];
+    view.snapshot = null;
+    remote.cache.delete(view);
+  }
+  if (view.path === path && !append) remote.cache.delete(view);
+  renderFolderTabs();
+  displayFolderView(view);
+}
+
+function refreshRemoteFolder(refreshQuery = false) {
+  const remote = remoteWorkspace;
+  const view = activeFolderView;
+  if (!remote?.online || !view?.path || stagedView) return false;
+  clearTimeout(remote.frame);
+  remote.frame = 0;
+  const paths = [view.path, ...view.added];
+  if (refreshQuery || remote.cache.has(view)) {
+    const windows = remote.source.hello.roots.some(root => /^[A-Za-z]:\/|^\/\//.test(root));
+    invalidateRemoteCover(remote.source.connectionId, path =>
+      paths.some(folder => isWithinFolder(path, folder, windows)));
+  }
+  remote.scan = {view, paths, index:0, rows:new Map(), scanned:0, skipped:0};
+  if (refreshQuery && remote.source.hello.capabilities.includes('workspace.refresh_query')) {
+    remoteNativeSearch = null;
+    const scopes = remoteQueryScopes(remote, view, false);
+    remote.scan.refreshedQuery = Promise.all([...scopes.keys()].map(scope =>
+      scope.call('files.invalidate_read_view'))).catch(error => {
+      if (remote === remoteWorkspace && activeFolderView === view) remoteStageError(error);
+    });
+  }
+  remote.adapter.startRemoteScan(paths[0]);
+  return true;
+}
+
+function stopRemoteFolder() {
+  const remote = remoteWorkspace;
+  if (!remote?.scan) return false;
+  remote.scan = null;
+  remote.adapter.clearRemoteView();
+  remote.progress = null;
+  tableWrap.removeAttribute('aria-busy');
+  updateStatus();
+  renderTracks();
+  return true;
+}
+
+function receiveRemoteRows(connectionId, rows, progress) {
+  const remote = remoteWorkspaces.get(connectionId);
+  const scan = remote?.scan;
+  const view = remote === remoteWorkspace ? activeFolderView : remote?.parked?.active;
+  if (!scan || scan.view !== view) return;
+  scan.rows.set(scan.paths[scan.index], rows);
+  remote.progress = {...progress, scanned:scan.scanned + progress.scanned, skipped:scan.skipped + progress.skipped};
+  if (remote === remoteWorkspace) tableWrap.setAttribute('aria-busy', String(progress.loading || (!progress.error && scan.index + 1 < scan.paths.length)));
+  if (!progress.loading && !progress.error && scan.index + 1 < scan.paths.length) {
+    scan.scanned += progress.scanned;
+    scan.skipped += progress.skipped;
+    remote.adapter.startRemoteScan(scan.paths[++scan.index]);
+    return;
+  }
+  if (remote.frame) return;
+  remote.frame = setTimeout(() => {
+    remote.frame = 0;
+    if (remote.scan !== scan) return;
+    let updated = scan.rows.get(scan.paths[0]) || [];
+    if (scan.paths.length > 1) {
+      const byPath = new Map();
+      for (const page of scan.rows.values()) for (const row of page) byPath.set(row.path, row);
+      updated = [...byPath.values()];
+    }
+    const complete = !remote.progress.loading && !remote.progress.error;
+    if (!updated.length && !complete && remote.cache.has(scan.view)) {
+      if (remote === remoteWorkspace) {
+        if (remote.progress.error) {
+          toast(remote.progress.error, true);
+          remoteNativeSearch = null;
+          renderTracks();
+        } else {
+          updateStatus();
+        }
+      }
+      return;
+    }
+    remote.cache.set(scan.view, {tracks:[...updated],complete,progress:remote.progress});
+    if (remote !== remoteWorkspace || activeFolderView !== scan.view) return;
+    const ordered = manualOrder ? handOrder() : scan.view.snapshot?.order;
+    setTracks([...updated]);
+    sortKeepingHandOrder(ordered);
+    if (!stagedView && !selection.size && scan.view.snapshot?.selection.length && !scan.restoredSelection) {
+      restoreFolderSelection(scan.view.snapshot);
+      scan.restoredSelection = selection.size > 0 || complete;
+    }
+    if (!remote.progress.loading) {
+      for (const path of selection) if (!trackAt(path)) selection.delete(path);
+      if (activeRowPath && !trackAt(activeRowPath)) setActiveRowPath(null);
+      if (remote.progress.error && updated.length) toast(remote.progress.error, true);
+    }
+    renderTracks();
+  }, 80);
+}
+
+let remoteNativeSearch = null;
+function updateRemoteFilter() {
+  if (!hasLibraryQuery() || commandMode === 'duplicates') {
+    if (remoteNativeSearch) filterPending = false;
+    remoteNativeSearch = null;
+    nativeMatchPaths = null;
+    return;
+  }
+  try {
+    const model = filterModel();
+    if (model.regex || model.customFields.length) {
+      updateRemoteNativeSearch(model);
+      return;
+    }
+    if (remoteNativeSearch) filterPending = false;
+    remoteNativeSearch = null;
+    const matches = matchLibraryRows(tracks, model);
+    nativeMatchPaths = new Set(matches.map(index => tracks[index].path));
+    filterMessage = '';
+    setFilterError(false);
+  } catch (error) {
+    filterMessage = error.message;
+    setFilterError(true);
+  }
+}
+
+function updateRemoteNativeSearch(query) {
+  const remote = remoteWorkspace, view = activeFolderView, inStage = stagedView;
+  const key = JSON.stringify([query, contentRevision, inStage ? remote.stageSnapshot?.revision : null]);
+  const prior = remoteNativeSearch;
+  if (prior?.remote === remote && prior.view === view && prior.inStage === inStage && prior.key === key) {
+    nativeMatchPaths = prior.paths;
+    filterPending = prior.pending;
+    return;
+  }
+  const scopes = remoteQueryScopes(remote, view, inStage);
+  const state = {remote,view,inStage,key,paths:null,pending:Boolean(scopes.size)};
+  remoteNativeSearch = state;
+  nativeMatchPaths = null;
+  filterPending = state.pending;
+  filterMessage = '';
+  setFilterError(false);
+  if (!state.pending) return;
+  const current = () => remoteNativeSearch === state && remote === remoteWorkspace &&
+    view === activeFolderView && inStage === stagedView;
+  // Wait for the current incoming scan burst before building a native query
+  // index. New pages, filters and tabs discard the old request.
+  setTimeout(async () => {
+    if (!current()) return;
+    if (remote.progress?.loading) {
+      remoteNativeSearch = null;
+      return;
+    }
+    try {
+      if (remote.scan?.view === view) await remote.scan.refreshedQuery;
+      if (!current()) return;
+      const results = await Promise.all([...scopes].map(async ([scope, list]) => {
+        const paths = [];
+        let offset = 0, snapshot;
+        while (current() && offset != null) {
+          const page = await scope.call('files.search', {...list,offset,snapshot,
+            request:{requestId:filterRenderVersion,query}});
+          paths.push(...page.paths);
+          snapshot = page.snapshot;
+          offset = page.next_offset;
+        }
+        return paths;
+      }));
+      if (!current()) return;
+      state.paths = new Set(results.flat());
+    } catch (error) {
+      if (!current()) return;
+      filterMessage = error?.message ?? String(error);
+      setFilterError(true);
+    }
+    if (!current()) return;
+    state.pending = false;
+    renderTracks();
+  }, 100);
+}
+
+function closeFolderView(view) {
+  if (!view || folderViewSwitchBlocked() || view.id === 'files-tab') return;
+  const tabs = [...folderViews.values()];
+  const index = tabs.indexOf(view);
+  if (view === activeFolderView && !activateFolderView(tabs[index + 1] || tabs[index - 1])) return;
+  folderViews.delete(view.id);
+  if (remoteWorkspace) { remoteWorkspace.cache.delete(view); saveRemoteFolders(); }
+  if (view.path) closedFolderViews.push(view);
+  if (closedFolderViews.length > 24) closedFolderViews.shift();
+  renderFolderTabs();
+  el(stagedView ? 'staged-tab' : activeFolderView.id)?.focus({ preventScroll: true });
+}
+
+function folderTabIsScoped() {
+  const view = activeFolderView;
+  return !!view && (view.id !== 'files-tab' || folderViews.size > 1 ||
+    view.path !== openedRoot || view.added.length > 0);
+}
+
+function existingFolderView(path, except = null) {
+  const key = folderPathKey(path, PLATFORM === 'win');
+  return [...folderViews.values()].find(view => view !== except && view.path &&
+    !view.added.length && folderPathKey(view.path, PLATFORM === 'win') === key);
+}
+
+async function loadFolderInTab(path, append) {
+  const folder = cleanPastedPath(path);
+  const view = activeFolderView;
+  if (!folder || !view || folderTabPending || folderViewSwitchBlocked()) return;
+  if (!openedRoot) {
+    if (!folderCommandBlocked()) await openLibrary({ tab: view });
+    return;
+  }
+  const epoch = folderViewEpoch;
+  const version = openVersion;
+  const current = () => version === openVersion && epoch === folderViewEpoch && !isRemoteWorkspaceActive();
+  folderTabPending = true;
+  try {
+    const admitted = await invoke('add_library_folder', { folder });
+    if (!current() || folderViewSwitchBlocked()) return;
+    if (append && view.path) {
+      const key = folderPathKey(admitted, PLATFORM === 'win');
+      if ([view.path, ...view.added].some(path => folderPathKey(path, PLATFORM === 'win') === key)) return;
+      view.snapshot = captureFolderView();
+      view.added.push(admitted);
+    } else {
+      const existing = existingFolderView(admitted, view);
+      if (existing) {
+        const discardBlank = !view.path && view.id !== 'files-tab';
+        activateFolderView(existing);
+        if (discardBlank) folderViews.delete(view.id);
+        renderFolderTabs();
+        focusFolderTab(existing);
+        return;
+      }
+      view.path = admitted;
+      view.added = [];
+      view.snapshot = null;
+    }
+    renderFolderTabs();
+    displayFolderView(view);
+    focusFolderTab(view);
+  } catch (error) {
+    if (current()) toast(String(error), true);
+  } finally {
+    folderTabPending = false;
+    if (current()) updateLibAction();
+  }
+}
+
+function focusFolderTab(view) {
+  revealFolderTab(view);
+  el(view.id)?.focus({ preventScroll: true });
+}
+
+el('files-tab').addEventListener('click', () => {
+  const root = folderViews.get('files-tab');
+  if (root) activateFolderView(root);
+  else setFileView(false);
+});
+el('staged-tab').addEventListener('click', () => setFileView(true));
+folderTabAdd.addEventListener('click', () => {
+  if (folderTabPending || folderViewSwitchBlocked()) return;
+  if (!document.dispatchEvent(new CustomEvent('tagrex:request-folder-tab', { cancelable: true }))) return;
+  if (!folderViews.size) activeFolderView = addFolderView('', 'files-tab');
+  const view = addFolderView('');
+  renderFolderTabs();
+  crossfadeFolderPanel(tableWrap, () => {
+    if (folderViews.has(view.id) && activateFolderView(view)) focusFolderTab(view);
+  });
+});
+folderTabStrip.parentElement.addEventListener('keydown', event => {
+  const current = event.target.closest('[role=tab]');
+  if (!current || folderViewSwitchBlocked()) return;
+  if (event.key === 'Delete') {
+    const view = [...folderViews.values()].find(candidate => candidate.id === current.id);
+    if (view?.id !== 'files-tab' && view) {
+      event.preventDefault();
+      closeFolderView(view);
+    }
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.code === 'KeyT' && closedFolderViews.length) {
+    event.preventDefault();
+    const previous = closedFolderViews.pop();
+    const view = existingFolderView(previous.path) || previous;
+    folderViews.set(view.id, view);
+    renderFolderTabs();
+    if (activateFolderView(view)) el(view.id).focus();
+    return;
+  }
+  if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+  event.preventDefault();
+  const tabs = [...folderTabStrip.parentElement.querySelectorAll('[role=tab]:not([hidden])')];
+  const index = tabs.indexOf(current);
+  const target = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1)
+    : tabs[(index + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+  target?.click();
+  target?.focus();
+});
 
 // The ribbon reuses the table selection and native folder-open paths. A folder
 // addition builds a file set from the current files plus the chosen directory;
 // the backend resolves/deduplicates these paths without writing media.
 let ribbonFolderBusy = false;
-let appendTypedFolder = false;
 function folderCommandBlocked() {
   if (applying || undoing || ribbonFolderBusy) return true;
   if (edits.size || pendingImportCover || hasLiveInputs() || previewPlan?.changes?.length) {
@@ -3587,9 +4680,13 @@ async function addFolderToList(root) {
   if (!paths.at(-1)) return;
   ribbonFolderBusy = true;
   try { await openDrop(paths, { restore: savedView }); }
-  finally { ribbonFolderBusy = false; appendTypedFolder = false; }
+  finally { ribbonFolderBusy = false; typedFolderAction = 'open'; }
 }
 function launchAudioTools(mode, paths, opener) {
+  if (isWorkspaceSourceSwitching()) return;
+  const remote = remoteWorkspace;
+  if (remote && (!canEditRemote() || (mode === 'convert' && !paths.length) ||
+    paths.some(path => !remote.stage.contains(path)))) return;
   let ordered = paths;
   if ((mode === 'convert' || mode === 'join') && paths.length > 1) {
     const remaining = new Set(paths);
@@ -3599,11 +4696,17 @@ function launchAudioTools(mode, paths, opener) {
   const libraryVersion = openVersion;
   const refresh = (exported, replaced = []) => libraryVersion === openVersion &&
     (!dropFolders || replaced.length > 0) && refreshLibrary(exported, replaced);
+  const refreshSsh = async (exported, replaced = []) => {
+    if (remote !== remoteWorkspace || !remote?.online) return false;
+    invalidateRemoteRows(remote, [...exported, ...replaced]);
+    return !stagedView && Boolean(activeFolderView?.path);
+  };
   const canReplace = () => libraryVersion === openVersion && !diffByPath && !applying && !undoing &&
     ordered.every(path => !edits.has(path));
   document.dispatchEvent(new CustomEvent('tagrex:audio-studio', {
     detail: { mode, paths: [...ordered], opener, pendingPaths,
-      canReplace, refreshLibrary: openedRoot ? refresh : undefined },
+      canReplace,
+      refreshLibrary: remote ? refreshSsh : openedRoot ? refresh : undefined },
   }));
 }
 document.addEventListener('tagrex:audio-entry', event => {
@@ -3625,12 +4728,24 @@ function syncRibbonSelection() {
       : movableDirections(ribbonOrderGroups(), selection);
   el('ribbon-move-up').disabled = !moves?.up;
   el('ribbon-move-down').disabled = !moves?.down;
-  el('group-btn').disabled = applying || undoing;
+  const stageOwnsView = stagedView && folderTabIsScoped();
+  const folderActionBlocked = applying || undoing || stageOwnsView || Boolean(remoteWorkspace && (!remoteWorkspace.online || stagedView));
+  el('ribbon-open-folder').disabled = folderActionBlocked;
+  el('ribbon-add-folder').disabled = folderActionBlocked;
+  el('lib-action').disabled = folderActionBlocked;
+  el('root-display').disabled = folderActionBlocked;
+  if (remoteWorkspace) {
+    const importPending = remoteWorkspace.stage?.importPending();
+    undoBtn.disabled = !remoteWorkspace.online || !remoteWorkspace.stageHistory?.undo || applying || undoing || importPending;
+    redoBtn.disabled = !remoteWorkspace.online || !remoteWorkspace.stageHistory?.redo || applying || undoing || importPending;
+  }
+  el('root-recent').disabled = folderActionBlocked;
+  el('group-btn').disabled = applying || undoing || (!stagedView && !activeFolderPath());
   const blocks = new Map();
   const paths = selectedPaths();
   for (const path of paths) for (const block of trackAt(path)?.tag_blocks || []) blocks.set(block.kind, {kind:block.kind, label:block.label});
   const hiddenSelected = paths.reduce((count, path) => count + Number(!viewPathIndex.has(path)), 0);
-  document.dispatchEvent(new CustomEvent('tagrex:ribbon-state', {detail:{count:paths.length, hiddenSelected, busy:applying || undoing || commandMode==='duplicates', blocks:[...blocks.values()]}}));
+  document.dispatchEvent(new CustomEvent('tagrex:ribbon-state', {detail:{count:paths.length, hiddenSelected, busy:applying || undoing || (Boolean(remoteWorkspace) && !canEditRemote()) || commandMode==='duplicates', blocks:[...blocks.values()]}}));
 }
 function ribbonOrderGroups() {
   return groupBy ? [...groupPaths.values()] : [viewPaths];
@@ -3650,10 +4765,10 @@ el('ribbon-move-up').addEventListener('click', () => moveRibbonSelection(-1));
 el('ribbon-move-down').addEventListener('click', () => moveRibbonSelection(1));
 
 el('ribbon-open-folder').addEventListener('click', () => {
-  if (!folderCommandBlocked()) { appendTypedFolder = false; browseForFolder(); }
+  browseForFolder();
 });
 el('ribbon-add-folder').addEventListener('click', () => {
-  if (!folderCommandBlocked()) browseForFolder({ append: true });
+  browseForFolder({ append: true });
 });
 el('ribbon-select-all').addEventListener('click', () => {
   if (applying || undoing) return;
@@ -3675,8 +4790,50 @@ el('selection-summary-clear').addEventListener('click', () => {
 // Immediate command writes have their own transaction and never consume live
 // inputs or the global Apply scope. The native result refreshes only the staged
 // old snapshots; its desired values and included rows stay exactly as chosen.
+async function writeRemoteQuick(tool, args) {
+  const remote = remoteWorkspace;
+  if (!canEditRemote()) throw new Error('The SSH workspace is unavailable.');
+  applying = true;
+  const release = freezeMutationSurfaces({scrollableFiles:true});
+  beginStagedActivity('apply', {stop:() => {
+    stopStagedActivity();
+    void remote.stage.cancel().catch(remoteStageError);
+  }});
+  let outcome = 'error', failure = '';
+  try {
+    const result = await remote.stage.quick(tool, args, status => {
+      const percent = status.total ? Math.min(99, Math.round(status.processed / status.total * 100)) : 0;
+      paintStagedActivity({phase:status.status === 'writing' ? 'writing' : 'checking', percent,
+        detail:msg('apply.filesProgress',{done:status.processed,total:status.total,file:''})});
+    });
+    invalidateRemoteRows(remote, args.paths);
+    const count = result?.files || 0;
+    toast(count ? `Wrote changes to ${count} ${count === 1 ? 'file' : 'files'}. Staged edits kept.` : 'No changes to write.');
+    outcome = 'success';
+  } catch (error) {
+    failure = error?.message ?? String(error);
+    throw error;
+  } finally {
+    finishStagedActivity(outcome, failure);
+    applying = false;
+    release();
+    updateDiffBar();
+    syncRibbonSelection();
+  }
+}
 async function writeQuickPlan(plan) {
+  if (isWorkspaceSourceSwitching()) return;
   if (!plan.changes.length) { toast('No changes to write.'); return; }
+  if (isRemoteWorkspaceActive()) {
+    if (hasInvalidPreview(plan)) throw new Error('Correct invalid values before writing.');
+    const reviewed = plan.changes.flatMap(change => change.tag_changes.map(field => ({
+      path:change.path, field:field.field, value:field.new, old:field.old ?? null,
+    })));
+    if (!reviewed.length) { toast('No changes to write.'); return; }
+    const edits = reviewed.map(({path, field, value}) => ({path, field, value}));
+    const expected = reviewed.map(({path, field, old}) => ({path, field, value:old}));
+    return writeRemoteQuick('draft.create', {paths:[...new Set(edits.map(edit => edit.path))], edits, expected});
+  }
   if (hasInvalidPreview(plan)) throw new Error('Correct invalid values before writing.');
   applying = true;
   el('diff-preview').disabled = true;
@@ -3742,13 +4899,34 @@ async function writeQuickPlan(plan) {
 }
 
 document.addEventListener('tagrex:number-format', () => renderTracks());
+async function invokeRibbonPreview(command, args) {
+  if (!remoteWorkspace) return invoke(command, args);
+  const tool = {
+    preview_numbering_dialog:'desktop.preview_numbers',
+    preview_field_operations:'desktop.preview_fields',
+  }[command];
+  if (!tool || !canEditRemote()) throw new Error('The SSH preview is unavailable.');
+  const stage = remoteWorkspace.stage;
+  const {working, ...params} = args;
+  const scopes = command === 'preview_field_operations' ? captureRemoteTools(params.paths) : [];
+  await stage.flush();
+  if (tool === 'desktop.preview_numbers') return stage.previewNumbers(params);
+  const plans = await Promise.all(scopes.map(async ({scope, paths}) =>
+    hydratePlan(await scope.call(tool, {...params, paths, fresh_warnings:true}))));
+  return {
+    ...plans[0],
+    changes:plans.flatMap(plan => plan.changes),
+    locked_skipped:plans.flatMap(plan => plan.locked_skipped ?? []),
+    unrendered:[...(working?.unrendered ?? []), ...plans.flatMap(plan => plan.unrendered ?? [])],
+  };
+}
 const fieldFormatActions = createFieldFormatActions({
-  invoke, captureSelection, isSelectionCurrent, getPlan:() => previewPlan, inputRevision:liveInputRevision,
+  invoke:invokeRibbonPreview, captureSelection, isSelectionCurrent, getPlan:() => previewPlan, inputRevision:liveInputRevision,
   workingField, trackAt, isFieldLocked, adoptTagOnlyPreview, recordLiveFields, writeQuickPlan,
   fieldCatalogue:() => EXTENDED_FIELDS.map(([key]) => ({key,label:fieldLabel(key)})), labelField:fieldLabel,
 });
 const numberingActions = createNumberingActions({
-  invoke,captureSelection,isSelectionCurrent,getPlan:()=>previewPlan,inputRevision:liveInputRevision,
+  invoke:invokeRibbonPreview,captureSelection,isSelectionCurrent,getPlan:()=>previewPlan,inputRevision:liveInputRevision,
   read:workingField,
   group:path=>{
     if(displayedGroupByPath.has(path))return displayedGroupByPath.get(path);
@@ -3766,11 +4944,33 @@ const numberingActions = createNumberingActions({
 connectRibbonActions(async (action, options) => {
   if (action === 'numbering-cancel') return numberingActions(action, options);
   if (action === 'field-format-cancel') return fieldFormatActions(action, options);
+  if (isRemoteWorkspaceActive() && !canEditRemote()) throw new Error('Open a writable SSH music folder to use this command.');
   if (applying || undoing) throw new Error('Wait for the current operation to finish.');
   if (action.startsWith('numbering-')) return numberingActions(action, options);
   if (action.startsWith('field-format-')) return fieldFormatActions(action, options);
   if (action === 'stage-optimised-artwork') {
     const plan = options.plan;
+    if (isRemoteWorkspaceActive()) {
+      const paths = plan.changes.map(change => change.path);
+      if (!plan.sshArtworkReviews) {
+        if (!plan.sshArtworkReview) throw new Error('Reopen the SSH artwork optimiser to review the current files.');
+        await remoteWorkspace.stage.prepare('desktop.artwork_stage', {
+          ...plan.sshArtworkReview, paths,
+        });
+        return;
+      }
+      const source = remoteWorkspace;
+      const selected = new Set(paths);
+      const requests = plan.sshArtworkReviews.map(review => ({
+        draft:review.draft, revision:review.revision, paths:review.paths.filter(path => selected.delete(path)),
+      })).filter(review => review.paths.length);
+      if (selected.size) throw new Error('Reopen the SSH artwork optimiser to review the current files.');
+      for (const review of requests) {
+        if (source !== remoteWorkspace) throw new Error('The active SSH connection changed during review.');
+        await source.stage.prepare('desktop.artwork_stage', review);
+      }
+      return;
+    }
     if (plan.changes.some(({ path }) => diffByPath?.get(path)?.cover_change || diffByPath?.get(path)?.block_changes?.length)) {
       throw new Error('Pending artwork changed. Reopen the optimiser to review the current files.');
     }
@@ -3799,6 +4999,20 @@ connectRibbonActions(async (action, options) => {
   const subject = captureSelection();
   const paths = subject.paths;
   if (!paths.length) throw new Error('Select files first.');
+  if (isRemoteWorkspaceActive() && action === 'remove-tags') {
+    if (options.kind !== 'text') {
+      el('ribbon-remove-dialog').hidden = true;
+      const writing = options.mode === 'write';
+      const proceed = await confirmDialog(writing ? 'Remove the selected tag blocks now?' : 'Stage removal of the selected tag blocks?',
+        writing ? 'Write' : 'Stage', {danger:true});
+      if (!proceed || !isSelectionCurrent(subject)) return {dialog:'ribbon-remove-dialog'};
+    }
+    const tool = options.kind === 'text' ? 'draft.clear_tags' : 'draft.remove_block';
+    const params = {paths, ...(options.kind === 'text' ? {} : {kind:options.kind})};
+    if (options.mode === 'write') await writeRemoteQuick(tool, params);
+    else await remoteWorkspace.stage.prepare(tool, params);
+    return {dialog:'ribbon-remove-dialog'};
+  }
   if (action === 'rename') {
     setMode('renamer');
     document.dispatchEvent(new CustomEvent('tagrex:reveal-module', {detail:'inspector'}));
@@ -3877,6 +5091,22 @@ connectRibbonActions(async (action, options) => {
     }
     return {dialog:'ribbon-format-dialog'};
   } else if (action === 'import-artwork') {
+    if (isRemoteWorkspaceActive()) {
+      const args = {
+        paths, pattern:options.pattern, first_image:options.firstImage, replace_existing:options.replaceArtwork,
+      };
+      if (options.mode === 'write') {
+        await writeRemoteQuick('draft.artwork_import', args);
+      } else {
+        const result = await remoteWorkspace.stage.prepare('desktop.artwork_import', args, true);
+        report('Artwork import prepared', [
+          {text:`${result.matched} files matched`},
+          result.missing && {text:`${result.missing} files had no matching image`, problem:true},
+          result.skipped_existing && {text:`${result.skipped_existing} files kept their existing artwork`},
+        ]);
+      }
+      return {dialog:'ribbon-import-dialog'};
+    }
     const result = await invoke('artwork_import_sources', {paths, pattern:options.pattern, firstImage:options.firstImage, replaceExisting:options.replaceArtwork});
     if (!isSelectionCurrent(subject)) throw new Error('The selection changed. Try again.');
     const plans = [];
@@ -3901,7 +5131,7 @@ connectRibbonActions(async (action, options) => {
 // ---- wire up ----
 // One button, two roles (#177): what it does is what its label says.
 el("lib-action").addEventListener("click", () =>
-  libraryIsDirty() ? (appendTypedFolder ? addFolderToList(rootInput.value) : openLibrary()) : browseForFolder()
+  libraryIsDirty() ? openTypedFolder() : browseForFolder()
 );
 el("lib-refresh").addEventListener("click", () => refreshLibrary());
 el("root-display").addEventListener("click", editRootPath);
@@ -4060,22 +5290,50 @@ function selectAllRows() {
 // Open a native folder chooser (Tauri dialog plugin). The scanner recurses into
 // subfolders, so picking a folder loads everything under it. Outside Tauri
 // (browser dev) there's no native dialog — fall back to focusing the path field.
+function openTypedFolder() {
+  const append = typedFolderAction === 'append';
+  if (remoteWorkspace) {
+    let path = rootInput.value.trim();
+    if (/^[A-Za-z]:\\|^\\\\/u.test(path)) path = path.replaceAll('\\', '/');
+    return pickRemoteFolder(remoteWorkspace.source.connectionId, path, append);
+  }
+  if (folderTabIsScoped() && !stagedView) return loadFolderInTab(rootInput.value, append);
+  if (append) return addFolderToList(rootInput.value);
+  if (folderViews.size > 1 && stagedView) return;
+  if (!folderCommandBlocked()) return openLibrary();
+}
+
 async function browseForFolder({ append = false } = {}) {
-  appendTypedFolder = append;
-  const dialog = window.__TAURI__ && window.__TAURI__.dialog;
+  if (isWorkspaceSourceSwitching() || applying || undoing || pendingLocalOpens > 0 || ribbonFolderBusy || folderTabPending) return;
+  if (remoteWorkspace) {
+    if (!stagedView && remoteWorkspace.online) remoteWorkspace.adapter.openFolderChooser(append, activeFolderPath());
+    return;
+  }
+  const scoped = folderTabIsScoped();
+  if (scoped && stagedView) {
+    toast(msg('staging.selectFolderTab'), true);
+    return;
+  }
+  if (!scoped && folderCommandBlocked()) return;
+  const version = openVersion;
+  const epoch = folderViewEpoch;
+  typedFolderAction = append ? 'append' : 'open';
+  const dialog = window.__TAURI__?.dialog;
   if (!dialog) {
-    // Browser development has no native chooser: open the field instead, which
-    // is the only way in there.
     toast(msg("app.typePath"));
     editRootPath();
     return;
   }
   try {
-    const picked = await dialog.open({ directory: true, multiple: false });
-    if (!picked) return; // user cancelled
+    const directory = scoped && (activeFolderPath() || openedRoot);
+    const picked = await dialog.open({ directory: true, multiple: false, ...(directory ? { defaultPath: directory } : {}) });
+    if (epoch !== folderViewEpoch || version !== openVersion || isRemoteWorkspaceActive()) return;
+    if (!picked) {
+      typedFolderAction = 'open';
+      return;
+    }
     rootInput.value = picked;
-    if (append) await addFolderToList(picked);
-    else await openLibrary();
+    await openTypedFolder();
   } catch (e) {
     toast(String(e), true);
   }
@@ -4083,11 +5341,11 @@ async function browseForFolder({ append = false } = {}) {
 
 rootInput.addEventListener("input", updateLibAction);
 rootInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") appendTypedFolder ? addFolderToList(rootInput.value) : openLibrary();
+  if (e.key === "Enter") openTypedFolder();
   // Escape abandons the edit: back to what is open, and out of the field.
   if (e.key === "Escape") {
-    appendTypedFolder = false;
-    rootInput.value = openedRoot;
+    typedFolderAction = 'open';
+    rootInput.value = activeFolderPath();
     leaveRootEdit();
   }
 });
@@ -4181,7 +5439,7 @@ function scheduleSelectionPanels() {
           if (!el('subtab-online').hidden) refreshReleaseMatches();
         }
         if (currentMode === 'renamer') scheduleMaskExample();
-        scheduleAutomaticTransformPreview();
+        if (!remoteWorkspace) scheduleAutomaticTransformPreview();
       } finally {
         el('fields-body').inert = false;
         el('fields-body').removeAttribute('aria-busy');
@@ -4357,6 +5615,7 @@ function selectDuplicateGroup(key){
 
 // Enter edit mode on a cell and select its text (double-click, per the hint).
 function beginCellEdit(cell) {
+  if (isWorkspaceSourceSwitching() || (isRemoteWorkspaceActive() && !canEditRemote())) return;
   if(commandMode==='duplicates')return;
   if (cell.dataset.field) {
     const field = diffByPath?.get(cell.dataset.path)?.tag_changes.find(change => change.field === cell.dataset.field);
@@ -4817,9 +6076,13 @@ el("group-btn").addEventListener("click", (e) => {
   const menu = el("group-menu");
   menu.hidden = !menu.hidden;
   el('group-btn').setAttribute('aria-expanded', String(!menu.hidden));
-  if (!menu.hidden) placeFloating(menu, el('group-btn'));
+  if (!menu.hidden) {
+    syncGroupButton();
+    placeFloating(menu, el('group-btn'));
+  }
 });
 el("group-menu").addEventListener("click", (e) => {
+  e.stopPropagation();
   const more = e.target.closest('.group-more');
   if (more) {
     const options = el('group-more-options');
@@ -4830,10 +6093,15 @@ el("group-menu").addEventListener("click", (e) => {
   }
   const opt = e.target.closest(".group-opt");
   if (!opt) return;
-  el("group-menu").hidden = true;
-  el('group-btn').setAttribute('aria-expanded', 'false');
+  if (groupBy && opt.dataset.group === groupBy) {
+    setGroupSortDir(-groupSortDir);
+    syncGroupButton();
+    renderTracks({reorderRows:true});
+    return;
+  }
+  closeGroupMenu();
   const previous = groupBy;
-  setGroupBy(opt.dataset.group, {rerender:false});
+  setGroupBy(opt.dataset.group, {persist:!remoteWorkspace, rerender:false});
   // A folder sort orders the model by folder before the column. Leaving that
   // mode must reapply the active column globally, including unmounted rows.
   const folderSortChanged = (previous === 'folder' || previous === 'drop') !== (groupBy === 'folder' || groupBy === 'drop');
@@ -4841,12 +6109,20 @@ el("group-menu").addEventListener("click", (e) => {
   renderTracks();
   el("group-btn").focus();
 });
+function closeGroupMenu(restoreFocus = false) {
+  el("group-menu").hidden = true;
+  el("group-btn").setAttribute("aria-expanded", "false");
+  if (restoreFocus) el("group-btn").focus();
+}
 document.addEventListener("click", (e) => {
   const menu = el("group-menu");
-  if (!menu.hidden && !menu.contains(e.target) && !e.target.closest("#group-btn")) menu.hidden = true;
+  if (!menu.hidden && !menu.contains(e.target) && !e.target.closest("#group-btn")) closeGroupMenu();
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !componentOwnsEscape(e)) el("group-menu").hidden = true;
+  const menu = el("group-menu");
+  if (e.key === "Escape" && !menu.hidden && !componentOwnsEscape(e)) {
+    closeGroupMenu(menu.contains(document.activeElement));
+  }
 });
 
 // Collapse/expand a group by clicking its header. Which rows exist is a model
@@ -5014,6 +6290,14 @@ el("filter").addEventListener("input", (e) => {
   scheduleFilterRender();
 });
 function scheduleFilterRender() {
+  if (remoteWorkspace) {
+    filterRenderVersion++;
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => {
+      if (remoteWorkspace) renderTracks();
+    }, 120);
+    return;
+  }
   filterRenderVersion++;
   filterPending = !filterError;
   scheduledQueryRevision=contentRevision;
@@ -5041,7 +6325,79 @@ function stopDuplicateScan() {
   duplicateActivity?.stopping(msg('bpm.stopping'), '');
   return duplicateJobs.cancel();
 }
-const duplicateJobs=createDuplicateJobs(invoke,state=>{
+const remoteDuplicateScopes = new Map();
+async function invokeDuplicate(command, args) {
+  const remote = remoteWorkspace;
+  if (command === 'library_duplicates_start' && remote) {
+    const selection = new Map();
+    for (const track of tracks) {
+      if (track.unreadable) continue;
+      const scope = remote.stage?.scoped(track.path);
+      if (!scope?.ready()) throw new Error('Open the approved SSH folder for each track before scanning for duplicates.');
+      if (!selection.has(scope)) selection.set(scope, []);
+      selection.get(scope).push(track.path);
+    }
+    const scope = selection.keys().next().value;
+    if (!scope) return {status:'complete',groups:[]};
+    const sharedScopes = remote.source.hello.capabilities.includes('workspace.duplicates_scopes');
+    if (!sharedScopes && selection.size > 1) {
+      throw new Error('Update the TAGnetic helper to scan for duplicates across approved SSH folders.');
+    }
+    const result = sharedScopes
+      ? await scope.call('connection.duplicates_start', {
+        kind:args.kind, scopes:[...selection].map(([source, paths]) => ({root:source.root, paths})),
+      })
+      : await scope.call('analysis.duplicates', {kind:args.kind, paths:selection.get(scope)});
+    remoteDuplicateScopes.set(result.job, {scope, sharedScopes});
+    return {...result,jobId:result.job};
+  }
+  const job = remoteDuplicateScopes.get(args.jobId);
+  if (!job) return invoke(command, args);
+  const call = params => job.scope.call('analysis.duplicates', params);
+  if (command === 'library_duplicates_cancel') {
+    remoteDuplicateScopes.delete(args.jobId);
+    const result = await call({action:'discard', job:args.jobId})
+      .catch(() => call({action:'cancel', job:args.jobId}));
+    return {...result,status:'cancelled'};
+  }
+  try {
+    const scan = params => call({action:'status', job:args.jobId, ...params});
+    const groupPage = {limit:100, include_members:true, paged_members:job.sharedScopes};
+    const status = await scan(groupPage);
+    const groups = status.groups.filter(group => status.status === 'complete' || Array.isArray(group.paths));
+    if (status.status === 'complete') {
+      for (let offset = status.next_offset; offset != null;) {
+        const page = await scan({...groupPage,offset});
+        groups.push(...page.groups);
+        offset = page.next_offset;
+      }
+      if (job.sharedScopes) {
+        for (const group of groups) {
+          if (group.paths) continue;
+          const paths = [];
+          for (let offset = 0; offset != null;) {
+            const page = await scan({group:group.index, offset, limit:500});
+            if (!remoteDuplicateScopes.has(args.jobId)) return {status:'cancelled'};
+            paths.push(...page.members);
+            offset = page.next_offset;
+          }
+          group.paths = paths;
+        }
+      }
+    }
+    if (status.status !== 'running') {
+      remoteDuplicateScopes.delete(args.jobId);
+      await call({action:'release', job:args.jobId}).catch(() => {});
+    }
+    return {...status,groups,groupsCount:status.group_count,remote:true};
+  } catch (error) {
+    remoteDuplicateScopes.delete(args.jobId);
+    void call({action:'discard', job:args.jobId}).catch(() => {});
+    throw error;
+  }
+}
+
+const duplicateJobs=createDuplicateJobs(invokeDuplicate,state=>{
   duplicateScanning=state.status==='running';
   duplicateStatus=state.status==='error'?'failed':state.status;
   duplicateFoundCount=state.groupsCount??state.groups?.length??0;
@@ -5061,6 +6417,12 @@ const duplicateJobs=createDuplicateJobs(invoke,state=>{
     duplicateActivity.finish(commandMode === 'duplicates' ? outcome : null, title, duplicateMessage);
     duplicateActivity = null;
   }
+  if (state.remote && state.groups) {
+    duplicateGroups = orderedDuplicateGroups(state.groups);
+    nativeMatchPaths = new Set(duplicateGroups.flatMap(group => group.paths));
+    reconcileDuplicateSelection(duplicateGroups);
+    if (commandMode === 'duplicates') renderTracks();
+  }
   if(state.groupsRevision!=null)duplicateLatestRevision=Math.max(duplicateLatestRevision,state.groupsRevision);
   if(state.status==='cancelled'||state.status==='error'||state.status==='failed'){
     // A query may already hold a pre-cancel publication. Reject its response
@@ -5075,6 +6437,7 @@ const duplicateJobs=createDuplicateJobs(invoke,state=>{
   if(state.groupsRevision!=null)refreshDuplicatePublications();
 },()=>{if(commandMode==='duplicates')scheduleFilterRender();});
 function runDuplicateScan(){
+  if (remoteWorkspace && !remoteWorkspace.stage?.ready()) return;
   if(commandMode!=='duplicates')setMode('deduplicator');
   clearTimeout(filterTimer);filterRenderVersion++;libraryQueryClient.cancel();filterPending=false;
   duplicateScanStarted=true;
@@ -5099,13 +6462,19 @@ document.addEventListener('tagrex:filter-root',event=>{
 let suggestionTimer=null, suggestionVersion=0;
 document.addEventListener('tagrex:query-suggest-dismiss',()=>{clearTimeout(suggestionTimer);suggestionVersion++;libraryQueryClient.cancelSuggestions();});
 document.addEventListener('tagrex:query-suggest',event=>{
+  const remote = remoteWorkspace, view = activeFolderView, inStage = stagedView;
   const version=++suggestionVersion,text=event.detail.text;
   clearTimeout(suggestionTimer);
   if(!text.trim()||(commandMode==='duplicates'&&!['running','complete'].includes(duplicateStatus))||(commandMode==='duplicates'&&!duplicateFoundCount)){libraryQueryClient.cancelSuggestions();document.dispatchEvent(new CustomEvent('tagrex:query-suggestions',{detail:{text,suggestions:[],proposals:[],ready:false}}));return;}
   suggestionTimer=setTimeout(async()=>{
     const parsed=interpretQueryText(text),prefix=scopedText(text);
     const proposals=parsed.complete&&parsed.nodes.length?[{nodes:parsed.nodes}]:[];
-    const respond=suggestions=>{if(version===suggestionVersion)document.dispatchEvent(new CustomEvent('tagrex:query-suggestions',{detail:{text,suggestions,proposals,highlight:parsed.remaining||prefix?.text||text,ready:true}}));};
+    const respond = suggestions => {
+      if (version !== suggestionVersion || remote !== remoteWorkspace || view !== activeFolderView || inStage !== stagedView) return;
+      document.dispatchEvent(new CustomEvent('tagrex:query-suggestions', {
+        detail:{text,suggestions,proposals,highlight:parsed.remaining||prefix?.text||text,ready:true},
+      }));
+    };
     if(parsed.complete&&!parsed.remaining)return respond([]);
     const field=parsed.field||prefix?.field;
     const needle=parsed.nodes.length?parsed.remaining:prefix?prefix.text.trim():text;
@@ -5113,11 +6482,49 @@ document.addEventListener('tagrex:query-suggest',event=>{
       const model={...filterModel(field),text:''};
       const extra=parsed.field?parsed.nodes.slice(0,-1):parsed.nodes;
       if(extra.length)model.root=normalizeRoot(model.root.mode==='all'?{...model.root,children:[...model.root.children,...extra]}:{kind:'group',id:`suggest-root-${version}`,mode:'all',children:[model.root,...extra]});
-      const suggestions=await libraryQueryClient.suggest(model,needle,field);
+      const suggestions = remote
+        ? await suggestRemoteFolders(remote, view, inStage, model, needle, field, version)
+        : await libraryQueryClient.suggest(model, needle, field);
       if(suggestions)respond(suggestions.map(s=>extra.length?{...s,nodes:[...extra,{...newCondition(s.field,s.value),operator:s.operator||defaultOperator(s.field)}]}:s));
     }catch{respond([]);}
   },160);
 });
+function remoteQueryScopes(remote, view, inStage) {
+  const scopes = new Map();
+  if (!remote.online || !remote.stage) return scopes;
+  function include(path, kind) {
+    const scope = remote.stage.scoped(path);
+    if (!scope?.ready()) return;
+    let list = scopes.get(scope);
+    if (!list) {
+      list = {folders:[], paths:[]};
+      scopes.set(scope, list);
+    }
+    list[kind].push(path);
+  }
+  if (inStage) {
+    for (const change of remote.stageSnapshot?.plan?.changes ?? []) include(change.path, 'paths');
+  } else if (view?.path) {
+    include(view.path, 'folders');
+    for (const folder of view.added) include(folder, 'folders');
+  }
+  return scopes;
+}
+async function suggestRemoteFolders(remote, view, inStage, query, text, field, requestId) {
+  if (commandMode === 'duplicates') return [];
+  const scopes = remoteQueryScopes(remote, view, inStage);
+  if (remote.scan?.view === view) await remote.scan.refreshedQuery;
+  const results = await Promise.all([...scopes].map(([scope, list]) =>
+    scope.call('files.suggest', {...list, request:{requestId, query, text, field, limit:12, strategy:'fields'}})));
+  const counts = new Map();
+  for (const result of results) for (const suggestion of result.suggestions ?? []) {
+    const key = JSON.stringify([suggestion.field,suggestion.operator,suggestion.value]);
+    const current = counts.get(key);
+    if (current) current.count += suggestion.count;
+    else counts.set(key, {...suggestion});
+  }
+  return [...counts.values()].sort((a,b) => b.count - a.count || a.field.localeCompare(b.field)).slice(0, 12);
+}
 document.addEventListener('tagrex:request-filter-state', publishFilterState);
 // The field's clear button (#547): the same as deleting the text by hand.
 el("filter-clear").addEventListener("click", () => {
@@ -5186,6 +6593,13 @@ function spreadsheetBatchProblem() {
 }
 
 async function stageSpreadsheetEdits(list, kind) {
+  if (isWorkspaceSourceSwitching()) return;
+  if (isRemoteWorkspaceActive()) {
+    if (!canEditRemote()) return;
+    remoteWorkspace.stage.edit(list);
+    await remoteWorkspace.stage.flush();
+    return;
+  }
   const problem = spreadsheetBatchProblem();
   if (problem) throw new Error(problem);
   const origin = tracks;
@@ -5228,6 +6642,7 @@ spreadsheet = initSpreadsheet({
   wrap: tableWrap,
   table: el("tracks"),
   getRows: () => navPaths,
+  getScope: () => `${openVersion}:${activeFolderView?.id ?? ''}:${stagedView}`,
   getRowIndex: (path) => navPathIndex.get(path),
   getColumns: () => tableColumnKeys(),
   getRow: renderedRow,
@@ -5243,6 +6658,7 @@ spreadsheet = initSpreadsheet({
     return changed ? changed.new ?? '' : currentFieldValue(path, field);
   },
   readOnly: (field) => {
+    if (remoteWorkspace && !canEditRemote()) return 'This SSH connection is read-only.';
     if(commandMode==='duplicates')return 'Duplicate review is read-only.';
     if (isFieldLocked(field)) return `${columnLabel(field)} is locked. Unlock it before batch editing.`;
     if (field === "file" || customColumnOf(field) || VIRTUAL_COLUMNS.some(([key]) => key === field)) {
@@ -5273,7 +6689,7 @@ spreadsheet = initSpreadsheet({
   focusRow: (path) => setActiveRowByPath(path, true),
   selectionSummary: () => {
     const hidden = [...selection].filter((path) => !navPathIndex.has(path)).length;
-    return `${tracks.length} files · ${selection.size} selected${hidden ? ` · ${hidden} hidden` : ""}`;
+    return `${folderViewCount} files · ${selection.size} selected${hidden ? ` · ${hidden} hidden` : ""}`;
   },
   hideMenus: () => { hideFileCtx(); hideEditCtx(); },
   error: (message) => toast(message, true),
@@ -5366,7 +6782,7 @@ if (TAURI) {
   let manualGeneration = 0;
   const manualPublications = new Map();
   function mirrorManualPlan(plan) {
-    if (!agentsEnabled || sharedStageSync) return;
+    if (!agentsEnabled || sharedStageSync || localWorkspaceView) return;
     const publication = { generation: manualGeneration, inputRevision: liveInputRevision(), desired: desiredPlanFingerprint(plan) };
     manualPlanSync = manualPlanSync.then(async () => {
       const revision = await invoke('mcp_set_manual_plan', { plan });
@@ -5410,7 +6826,7 @@ if (TAURI) {
       },
       context: () => ({ inputRevision: liveInputRevision(), library: tracks, busy: applying || undoing }),
       adopt: snapshot => {
-        if (!tracks.length) return false;
+        if (localWorkspaceView || !tracks.length) return false;
         setNativeStageSession(snapshot.session,snapshot.nativeDelta ? null : (snapshot.derived_fields || []),snapshot.derivedChanges || []);
         const automatic = true; // Shared fields stay editable inside mixed artwork/rename plans.
         const plan = snapshot.nativeDelta ? snapshot.plan : snapshot.plan ? hydratePlan(snapshot.plan) : null;
@@ -5458,21 +6874,30 @@ if (TAURI) {
     agentsEnabled = status.listening;
     // During source iteration the old native binary remains usable. Only a
     // backend advertising this contract receives shared-stage commands.
-    if (agentsAvailable && status.shared_staging === true) connectSharedStage(status.live_fields);
+    if (!remoteWorkspace && agentsAvailable && status.shared_staging === true) connectSharedStage(status.live_fields);
     if (agentsEnabled && !wasEnabled) mirrorManualPlan(previewPlan);
   }
   document.addEventListener('tagrex:show-shared-stage', () => {
+    if (isRemoteWorkspaceActive()) return;
     el('settings').hidden = true;
     setFileView(true);
     el('staged-tab').focus({ preventScroll: true });
   });
   document.addEventListener('tagrex:adopt-agent-draft', async event => {
+    if (isRemoteWorkspaceActive()) {
+      toast('Switch to Local to adopt this agent draft.', true);
+      return;
+    }
     if (applying || undoing || previewPlan?.changes.length || edits.size) {
       toast('Finish or discard your current edits before adopting an agent draft.', true);
       return;
     }
     try {
       const plan = await invoke('mcp_adopt_draft', event.detail);
+      if (isRemoteWorkspaceActive()) {
+        toast('Switch to Local to adopt this agent draft.', true);
+        return;
+      }
       if (previewPlan?.changes.length || edits.size) throw new Error('Your edits changed while the agent draft was loading. Try again when they are complete.');
       setPreviewSource('agent'); setPreviewPlan(plan); renderPreview(plan);
       el('settings').hidden = true;
@@ -5480,12 +6905,29 @@ if (TAURI) {
   });
   void refreshAgentState().catch(error => toast(String(error), true));
   const events = window.__TAURI__?.event;
+  events?.listen('tagrex://ssh-file-preferences', ({payload: applied}) => {
+    if (!applied) {
+      toast('SSH file preferences will update after the current review or write finishes.', true);
+      return;
+    }
+    for (const workspace of remoteWorkspaces.values()) {
+      for (const cached of workspace.cache.values()) {
+        cached.complete = false;
+        cached.preferencesStale = true;
+      }
+    }
+    if (remoteWorkspace?.online && !stagedView) refreshRemoteFolder();
+  });
   events?.listen('tagrex://agent-settings-changed', async () => {
     try { acceptSharedSettings(await invoke('load_settings', {})); }
     catch (error) { toast(String(error), true); }
   });
-  events?.listen('tagrex://agent-event', async event => {
+  const handleAgentEvent = async event => {
     const { kind, data } = event.payload || {};
+    if (localWorkspaceView && ['write_completed','session_changed','shared_stage_changed','shared_stage_refresh_failed'].includes(kind)) {
+      localWorkspaceView.deferredEvents.push(event);
+      return;
+    }
     try {
       if (kind === 'service_changed') await refreshAgentState();
       if (kind === 'shared_stage_changed') await sharedStageSync?.refresh();
@@ -5524,10 +6966,12 @@ if (TAURI) {
         if (!edits.size && !previewPlan) await afterOpen(data.root, ++openVersion);
       } else if (kind === 'session_changed' && !diffByPath) {
         const fresh = await invoke('list_tracks', {});
+        if (localWorkspaceView) { localWorkspaceView.deferredEvents.push(event); return; }
         const order = handOrder();
         setTracks(fresh); sortKeepingHandOrder(order); renderTracks();
         refreshCustomColumnCells(); refreshFieldEditor(); syncSelectionUI(); await refreshHistory();
       } else if (kind === 'ui_present') {
+        if (isRemoteWorkspaceActive()) return;
         if (data?.module) setMode(data.module);
         if (data?.path) hooks.revealPath(data.path);
         if (data?.draft) {
@@ -5541,7 +6985,11 @@ if (TAURI) {
         await publishViewPreferences();
       }
     } catch (error) { toast(String(error), true); }
-  });
+  };
+  resumeLocalAgentEvents = async events => {
+    for (const event of events) await handleAgentEvent(event);
+  };
+  events?.listen('tagrex://agent-event', handleAgentEvent);
 }
 // Put the interface into the chosen language before anything else paints (#50).
 // Early, because the panels below read their own labels back out of the DOM.
@@ -5557,7 +7005,7 @@ initShortcuts({
   // The same as the file menu's Move to Trash (#600), with its confirmation, on
   // the selection; inert while a plan is staged, like the menu.
   trash: () => {
-    if (diffByPath) return;
+    if (diffByPath || (remoteWorkspace && !canEditRemote())) return;
     const paths = selectedPaths();
     if (paths.length) trashFiles(paths);
   },
@@ -5595,6 +7043,82 @@ syncTransformPlacement();
 initStaging({ isBusy: () => applying || undoing, onClear:discardPreview });
 syncFileView();
 
+registerLocalWorkspace({
+  isBusy: () => applying || undoing || pendingLocalOpens > 0 || Boolean(tracksBody.querySelector('[contenteditable="true"]')),
+  saveView: flushSessionView,
+  async prepareSourceSwitch() {
+    const local = !isRemoteWorkspaceActive();
+    await Promise.all([stopPlayerForSourceSwitch(), local ? sharedStageSync?.flush() : remoteWorkspace?.stage?.flush(),
+      local ? undefined : publishAgentWorkspace(null).catch(() => {})]);
+  },
+  showSource: showWorkspaceSource,
+  remoteSource: () => remoteWorkspace?.online ? remoteWorkspace.source : null,
+  canEditRemote,
+  stageRemoteTagEdits: edits => { if (canEditRemote()) remoteWorkspace.stage.edit(edits); },
+  async prepareRemoteDraft(tool, args, isCurrent) {
+    if (!canEditRemote()) throw new Error('This SSH workspace is read-only');
+    const remote = remoteWorkspace;
+    return remote.stage.prepare(tool, args, false, () =>
+      remote === remoteWorkspace && remote.online && (isCurrent?.() ?? true));
+  },
+  remoteStudioScope(path) {
+    const remote = remoteWorkspace;
+    if (!remote?.online || !remote.stage?.ready()) return undefined;
+    const folder = path || activeFolderPath();
+    const stage = remote.stage.scoped(folder);
+    if (!stage?.ready()) return undefined;
+    return {connectionId:remote.source.connectionId,root:stage.root,call:stage.call,contains:stage.contains,
+      isCurrent:() => remoteWorkspace === remote && remote.online && remote.stage?.scoped(path || activeFolderPath()) === stage && stage.ready(),
+      pickFiles:(currentPath, kind, multiple) => {
+        const peers = multiple && remote.source.hello.capabilities.includes('studio.workspace_inputs')
+          ? remote.stage.roots().filter(root => remote.stage.scoped(root)?.ready())
+          : [];
+        return remote.adapter.pickDialogFiles(stage.root, currentPath || folder, kind, multiple, peers);
+      },
+      joinProgress:remote.source.hello.capabilities.includes('studio.join_start'),
+      revealFolder(path) {
+        if (remoteWorkspace !== remote || !remote.online || !remote.stage?.scoped(path)?.ready()) return;
+        const view = [...folderViews.values()].find(candidate => candidate.path === path) || addFolderView(path);
+        if (activeFolderView && !stagedView) activeFolderView.snapshot = captureFolderView();
+        const cached = remote.cache.get(view);
+        if (cached) cached.complete = false;
+        renderFolderTabs();
+        displayFolderView(view);
+        focusFolderTab(view);
+      },
+      pickFolder:(currentPath, defaultName) => remote.adapter.pickDialogFolder(stage.root, currentPath, defaultName),
+      pickMoveFolder:currentPath => remote.adapter.pickDialogFolder(
+        stage.root, currentPath, undefined,
+        remote.source.hello.capabilities.includes('workspace.reorganize_scopes') ? remote.source.hello.roots : [],
+      )};
+  },
+  captureRemoteTool(path) {
+    const remote = remoteWorkspace;
+    const scope = remote?.stage?.scoped(path);
+    if (!remote?.online || !scope?.ready()) return undefined;
+    return {
+      root:scope.root,
+      call:scope.call,
+      prepare:scope.prepare,
+      isCurrent:() => remote === remoteWorkspace && remote.online && remote.stage?.scoped(path) === scope,
+    };
+  },
+  async remoteTool(tool, args) {
+    if (!remoteWorkspace?.online || !remoteWorkspace.stage?.ready()) throw new Error('The SSH workspace is unavailable.');
+    return remoteWorkspace.stage.call(tool, args);
+  },
+  pickFolder: pickRemoteFolder,
+  receiveRows: receiveRemoteRows,
+  disconnected(connectionId) {
+    const remote = remoteWorkspaces.get(connectionId);
+    if (!remote) return;
+    remote.online = false;
+    if (remote !== remoteWorkspace) return;
+    updateRefreshButton();
+    syncRibbonSelection();
+  },
+});
+
 window.tagrex = {
   invoke,
   openLibrary,
@@ -5620,8 +7144,25 @@ window.tagrex = {
 
 // Outside editable fields Ctrl/Cmd+Z first reverts an un-applied import choice.
 document.addEventListener('keydown', event => {
-  if (applying || undoing || event.target.closest('[data-audio-studio]')) return;
+  if (applying || undoing || isWorkspaceSourceSwitching() || event.target.closest('[data-audio-studio]')) return;
   if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.key.toLowerCase() !== 'z') return;
   if (event.target.closest('input,textarea,[contenteditable="true"],[data-search-editor]')) return;
+  if (isRemoteWorkspaceActive()) {
+    const remote = remoteWorkspace;
+    if (!remote?.online) return;
+    const cancelled = cancelPendingRemoteReleaseImport(remote.source);
+    if (!cancelled && !remote.stage?.hasImportUndo()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!cancelled) {
+      const current = () => remoteWorkspace === remote && remote.online && !isWorkspaceSourceSwitching();
+      void remote.stage.undoImport(current).then(result => {
+        if (!result || !current()) return;
+        refreshFieldEditor({force:true});
+        if (result.skipped) toast('Kept staged changes that were updated after the import.');
+      }).catch(error => { if (current()) remoteStageError(error); });
+    }
+    return;
+  }
   if (undoLiveImport()) { event.preventDefault(); event.stopImmediatePropagation(); refreshFieldEditor({force:true}); }
 }, true);

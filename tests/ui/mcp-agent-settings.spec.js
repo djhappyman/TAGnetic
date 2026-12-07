@@ -28,9 +28,7 @@ for (const theme of ['dark', 'light']) for (const width of [1280, 620]) {
     await expect(panel.getByText('Pair agents from the Tagnetic desktop app.')).toBeVisible();
     await expect(page.locator('#mcp-pair-codex')).toBeDisabled();
     await expect(page.locator('#mcp-pair-opencode')).toBeDisabled();
-    await expect(panel.locator('ol > li')).toHaveCount(3);
-    await expect(panel.getByText('Install the connection', { exact: true })).toBeVisible();
-    await expect(panel.getByText('Check it is connected', { exact: true })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Copy install command' })).toHaveCount(0);
     await expect(page.locator('#mcp-agent-label')).toHaveCount(0);
     await expect(page.locator('#mcp-connection-config')).toHaveCount(0);
     const panelBox = await panel.boundingBox();

@@ -2365,7 +2365,7 @@ body.show-checkbox tr.playing td.sel {
 #pl-seek:focus-visible, #pl-volume:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #pl-seek::-webkit-slider-runnable-track {
   height: 3px;
-  background: linear-gradient(to right, var(--accent) 0 var(--seek-progress, 0%), var(--border) var(--seek-progress, 0%) 100%);
+  background: linear-gradient(to right, var(--accent) 0 var(--seek-progress, 0%), color-mix(in srgb, var(--accent) 25%, var(--border)) var(--seek-progress, 0%) max(var(--seek-progress, 0%), var(--seek-buffered, 0%)), var(--border) max(var(--seek-progress, 0%), var(--seek-buffered, 0%)) 100%);
 }
 #pl-volume::-webkit-slider-runnable-track { height: 3px; background: var(--border); }
 #pl-seek::-webkit-slider-thumb, #pl-volume::-webkit-slider-thumb {
@@ -2521,6 +2521,7 @@ td.group-cell {
   background: var(--inert-stripes-soft);
 }
 #tracks tbody tr.unreadable .file {
+  color: var(--del);
   font-style: italic;
 }
 #tracks tbody tr.unreadable .sel input {

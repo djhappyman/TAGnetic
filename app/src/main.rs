@@ -14,12 +14,14 @@ mod artwork_optimiser;
 mod audio_studio;
 mod beatport_session_control;
 mod blocking;
+mod library_folder_tabs;
 mod mcp_control;
 mod media_session;
 mod navigation;
 mod operation_control;
 mod secure_provider_image;
 mod settings_store;
+mod ssh_remote;
 mod update;
 #[cfg(target_os = "linux")]
 mod webkit_compositor;
@@ -712,28 +714,30 @@ async fn trash_files(
 #[tauri::command]
 async fn set_locked_fields(
     state: State<'_, AppState>,
+    remote: State<'_, ssh_remote::RemoteSessions>,
     fields: Vec<String>,
 ) -> Result<(), ErrorDto> {
     let state = state.inner().clone();
+    let local_fields = fields.clone();
     SESSION_QUEUE
         .run(move || {
-            with_app(&state, |app| {
-                app.set_locked_fields(&fields);
-                Ok(())
-            })
+            if let Some(app) = state.lock().map_err(shell_error)?.as_ref() {
+                app.set_locked_fields(&local_fields);
+            }
+            Ok(())
         })
-        .await
+        .await?;
+    remote.set_file_locks(fields);
+    remote.sync_file_preferences().await;
+    Ok(())
 }
 
 /// What is locked right now (#48). The UI reads it back on start rather than
 /// trusting its own copy — the lock lives in the session, and the window can be
 /// reloaded without the session ending.
 #[tauri::command]
-async fn locked_fields(state: State<'_, AppState>) -> Result<Vec<String>, ErrorDto> {
-    let state = state.inner().clone();
-    SESSION_QUEUE
-        .run(move || with_app(&state, |app| Ok(app.locked_fields())))
-        .await
+fn locked_fields(remote: State<'_, ssh_remote::RemoteSessions>) -> Vec<String> {
+    remote.file_locks()
 }
 
 #[tauri::command]
@@ -863,19 +867,14 @@ async fn probe_tags_from_name(
 /// lands on (#550), for the mask builder's list.
 #[tauri::command]
 async fn probe_text_lines(
-    state: State<'_, AppState>,
     mask: String,
     text: String,
     paths: Vec<String>,
 ) -> Result<TextLinesDto, ErrorDto> {
-    let state = state.inner().clone();
-    SESSION_QUEUE
+    SAMPLE_QUEUE
         .run(move || {
             let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-            with_app(&state, |app| {
-                app.probe_text_lines(&mask, &text, &paths)
-                    .map_err(ErrorDto::from)
-            })
+            tagrex_commands::probe_text_list_lines(&mask, &text, &paths).map_err(ErrorDto::from)
         })
         .await
 }
@@ -921,19 +920,9 @@ async fn preview_tags_from_text(
 }
 
 #[tauri::command]
-async fn probe_tags_from_text(
-    state: State<'_, AppState>,
-    mask: String,
-    text: String,
-) -> Result<TextProbeDto, ErrorDto> {
-    let state = state.inner().clone();
-    SESSION_QUEUE
-        .run(move || {
-            with_app(&state, |app| {
-                app.probe_tags_from_text(&mask, &text)
-                    .map_err(ErrorDto::from)
-            })
-        })
+async fn probe_tags_from_text(mask: String, text: String) -> Result<TextProbeDto, ErrorDto> {
+    SAMPLE_QUEUE
+        .run(move || tagrex_commands::probe_text_list(&mask, &text).map_err(ErrorDto::from))
         .await
 }
 
@@ -1534,8 +1523,28 @@ fn player_resume(player: State<Player>) -> Result<(), ErrorDto> {
 }
 
 #[tauri::command]
-fn player_stop(player: State<Player>) -> Result<(), ErrorDto> {
+fn player_stop(
+    player: State<Player>,
+    remote: State<ssh_remote::RemoteSessions>,
+) -> Result<(), ErrorDto> {
+    remote.invalidate_playback();
     player.stop().map_err(shell_error)
+}
+
+#[tauri::command]
+async fn player_stop_and_wait(
+    player: State<'_, Player>,
+    remote: State<'_, ssh_remote::RemoteSessions>,
+) -> Result<(), ErrorDto> {
+    remote.invalidate_playback();
+    let receipt = player.request_confirmed_stop().map_err(shell_error)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        receipt
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(shell_error)
+    })
+    .await
+    .map_err(shell_error)?
 }
 
 #[tauri::command]
@@ -2778,7 +2787,7 @@ async fn save_settings(
     settings: SettingsDto,
     expected_revision: Option<String>,
 ) -> Result<String, ErrorDto> {
-    save_settings_at(
+    let revision = save_settings_at(
         settings_path(&app)?,
         state.inner().clone(),
         providers.inner().clone(),
@@ -2786,7 +2795,10 @@ async fn save_settings(
         settings,
         expected_revision,
     )
-    .await
+    .await?;
+    let _document = settings_store::DOCUMENT_LOCK.lock().map_err(shell_error)?;
+    ssh_remote::update_file_settings(&app, &read_settings_quietly(&app));
+    Ok(revision)
 }
 
 async fn save_settings_at(
@@ -2864,6 +2876,9 @@ fn confirm_app_quit(window: tauri::WebviewWindow) -> Result<(), &'static str> {
 }
 
 fn main() {
+    if let Some(success) = ssh_remote::run_askpass() {
+        std::process::exit(i32::from(!success));
+    }
     // MCP stdio is a connector to the desktop owner. It must exit before a
     // WebView, single-instance handover or GUI logging can touch stdout.
     let arguments: Vec<String> = std::env::args_os()
@@ -2941,6 +2956,7 @@ fn main() {
             // opened (#166), so it takes the saved network settings here rather
             // than waiting for a library or a trip through Settings › Save.
             let settings = read_settings(&app.handle().clone());
+            app.state::<ssh_remote::RemoteSessions>().set_file_settings(&settings);
             app.state::<audio_studio::StudioState>().apply_settings(&settings);
             app.state::<ProviderState>()
                 .apply_settings(&settings)
@@ -2953,7 +2969,25 @@ fn main() {
             Ok(())
         })
         .manage(Player::new())
+        .manage(ssh_remote::RemoteSessions::default())
+        .manage(ssh_remote::studio::StudioCopies::default())
         .invoke_handler(tauri::generate_handler![
+            ssh_remote::ssh_remote_connect,
+            ssh_remote::ssh_remote_store_password,
+            ssh_remote::ssh_remote_uninstall_helper,
+            ssh_remote::ssh_remote_browse,
+            ssh_remote::ssh_remote_track_artwork,
+            ssh_remote::artwork::ssh_remote_artwork_selection,
+            ssh_remote::media::ssh_remote_play,
+            ssh_remote::ssh_remote_workspace_call,
+            ssh_remote::release_images::ssh_remote_prepare_release_image,
+            ssh_remote::ssh_remote_select_workspace,
+            ssh_remote::studio::ssh_remote_prepare_studio_file,
+            ssh_remote::studio::ssh_remote_release_studio_file,
+            ssh_remote::ssh_remote_scan_start,
+            ssh_remote::ssh_remote_scan_ack,
+            ssh_remote::ssh_remote_scan_stop,
+            ssh_remote::ssh_remote_disconnect,
             audio_studio::audio_split_open,
             audio_studio::audio_split_join_inspect,
             audio_studio::audio_split_join_open,
@@ -3008,6 +3042,7 @@ fn main() {
             mcp_control::mcp_cancel_operation,
             mcp_control::mcp_reconcile_operation,
             open_library,
+            library_folder_tabs::add_library_folder,
             open_drop,
             list_tracks,
             library_query,
@@ -3105,6 +3140,7 @@ fn main() {
             player_pause,
             player_resume,
             player_stop,
+            player_stop_and_wait,
             player_seek,
             player_set_volume,
             builtin_action_groups,

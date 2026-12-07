@@ -5,6 +5,7 @@
 // nothing about the tracks themselves is touched.
 import { el, fileName, toast } from "./dom.js";
 import { invoke } from "./invoke.js";
+import { callRemoteTool, currentRemoteSource, isRemoteWorkspaceActive } from "./workspace-source.js";
 import { selectedPaths } from "./state.js";
 import { t, tn } from "./i18n.js";
 
@@ -96,6 +97,23 @@ async function runExport() {
   // Named `outName` so it doesn't shadow the `fileName()` helper used below.
   const outName = el("export-name").value.trim();
   try {
+    if (isRemoteWorkspaceActive()) {
+      const split = kind === 'playlist' && exportSplit;
+      const request = {
+        paths,
+        format:kind,
+        ...(split ? {split, pattern:outName} : {filename:outName}),
+        ...(kind === 'report' ? {mask:el('export-mask').value} : {}),
+      };
+      const shared = currentRemoteSource()?.hello.capabilities.includes('workspace.export_scopes');
+      const result = shared
+        ? await callRemoteTool('connection.exports_create', {request})
+        : await callRemoteTool('exports.create', request);
+      toast(split
+        ? t('toast.export.playlists', {playlists:tn('unit.playlist', result.output_count)})
+        : t('toast.export.done', {tracks:tn('unit.track', paths.length), file:fileName(result.outputs[0].path)}));
+      return;
+    }
     let written;
     if (kind === "playlist" && exportSplit) {
       const files = await invoke("export_playlists", {

@@ -1,9 +1,11 @@
+import { sshCore } from "../lib/ssh-workbench";
 // The preview player (#30, #143 split it out of app.js).
 //
 // Playback is native (rodio backend): this module sends commands and polls the
 // backend's status, and everything about the transport — the queued next track,
 // repeat, volume, the seek drag — is its own business. The rest of the UI only
 // asks it to start a track or show the bar.
+import { beginWorkspaceSourceSwitch, currentRemoteSource, isRemoteWorkspaceActive, isWorkspaceSourceSwitching } from "./workspace-source.js";
 import { el, fileName, ico, toast } from "./dom.js";
 import { t } from "./i18n.js";
 import { hooks } from "./hooks.js";
@@ -36,6 +38,80 @@ let plPollTimer = null;
 // where playback was at that moment. The system runs its own clock from there,
 // so it is told again only when the picture would otherwise go wrong.
 let published = null;
+let playbackGeneration = 0;
+const pendingPlayerCommands = new Set();
+
+function streamingSource() {
+  const source = currentRemoteSource();
+  return source && ['media.open', 'media.read', 'media.close'].every(method => source.hello.capabilities.includes(method)) ? source : null;
+}
+
+function playbackAvailable() {
+  return !isWorkspaceSourceSwitching() && (!isRemoteWorkspaceActive() || Boolean(streamingSource()));
+}
+
+function invokePlayer(command, args) {
+  const request = command === "ssh_remote_play" ? sshCore().invoke(command, args) : invoke(command, args);
+  pendingPlayerCommands.add(request);
+  const forget = () => pendingPlayerCommands.delete(request);
+  request.then(forget, forget);
+  return request;
+}
+
+let remoteOpen = null;
+let remoteNext = null;
+let streamError = null;
+
+function requestTrack(path, next = false) {
+  const source = streamingSource();
+  if (!source) return invokePlayer(next ? "player_set_next" : "player_play", { path });
+  if (next && remoteNext?.path === path) return remoteNext.request;
+  const request = invokePlayer("ssh_remote_play", {
+    connectionId: source.connectionId, path, durationSecs: trackAt(path)?.duration_secs ?? null, next,
+  });
+  const requestRef = { path, request };
+  if (next) remoteNext = requestRef;
+  else {
+    remoteOpen = requestRef;
+    remoteNext = null;
+  }
+  request.then(done, done);
+  function done() {
+    if (remoteOpen === requestRef) remoteOpen = null;
+    if (remoteNext === requestRef) remoteNext = null;
+  }
+  return request;
+}
+
+function syncPlayTarget() {
+  if (!playingPath) plToggle.disabled = !playbackAvailable() || !currentPlayTarget();
+}
+
+function syncPlayerSource() {
+  playbackGeneration++;
+  remoteOpen = null;
+  remoteNext = null;
+  streamError = null;
+  const available = playbackAvailable();
+  if (available && !plPollTimer) plPollTimer = setInterval(pollPlayerStatus, 300);
+  plToggle.disabled = !available || (!playingPath && !currentPlayTarget());
+  setPlayerControlsEnabled(available && Boolean(playingPath));
+}
+
+// The native acknowledgement is sent after the actor silences the sink and
+// clears its queue, rather than when IPC has only enqueued the Stop message.
+// Workspace holds the transition guard until it commits the source change.
+export async function stopPlayerForSourceSwitch() {
+  const release = isWorkspaceSourceSwitching() ? null : beginWorkspaceSourceSwitch();
+  try {
+    await Promise.allSettled(pendingPlayerCommands);
+    await invoke("player_stop_and_wait", {});
+    seekRefusedFor = null;
+    playerIdle();
+  } finally {
+    release?.();
+  }
+}
 
 // A native range keeps seeking keyboard-accessible without decoding the audio
 // a second time. CSS draws the completed fraction in the current accent colour.
@@ -164,6 +240,7 @@ function showPlayerLabel(path) {
 
 // Arm the always-visible player once a library is open and start polling.
 function showPlayerBar() {
+  if (!playbackAvailable()) return;
   playerIdle();
   plToggle.disabled = !currentPlayTarget();
   if (!plPollTimer) plPollTimer = setInterval(pollPlayerStatus, 300);
@@ -185,6 +262,8 @@ function showIdleTitle(outputUnavailable) {
 // and when opening a library.
 function playerIdle() {
   playingPath = null;
+  plSeek.style.removeProperty("--seek-buffered");
+  plSeek.removeAttribute("aria-busy");
   plPaused = false;
   plDuration = 0;
   plSeeking = false;
@@ -261,11 +340,18 @@ function applyRepeatMode(mode) {
 // Start playing `path`. Clicking the already-current track toggles play/pause.
 // Also primes the next visible track so the backend can play it gaplessly.
 function playTrack(path) {
+  if (!playbackAvailable()) return;
   if (path === playingPath) {
     togglePlay();
     return;
   }
-  invoke("player_play", { path });
+  const generation = playbackGeneration;
+  requestTrack(path).catch(error => {
+    if (generation !== playbackGeneration || playingPath !== path) return;
+    const detail = error.failure?.message || String(error);
+    toast(detail, true);
+    playerIdle();
+  });
   // No eager priming: the backend raises wants_next near the end of the track
   // and the poll answers it then, so a Repeat/queue change made mid-track still
   // decides what plays next (an appended source can't be taken back).
@@ -282,15 +368,18 @@ function playTrack(path) {
 }
 
 function togglePlay() {
-  if (!playingPath) return;
+  if (!playingPath || !playbackAvailable()) return;
   plPaused = !plPaused;
-  invoke(plPaused ? "player_pause" : "player_resume", {});
+  invokePlayer(plPaused ? "player_pause" : "player_resume", {});
   markPlayingRow();
 }
 
 // Manual stop returns the bar to its idle state (still visible, #31).
 function stopPlayback() {
-  invoke("player_stop", {});
+  if (!playbackAvailable()) return;
+  remoteOpen = null;
+  remoteNext = null;
+  invokePlayer("player_stop", {});
   playerIdle();
 }
 
@@ -307,12 +396,17 @@ function markPlayingRow() {
 // gapless transition, i.e. auto-advance #29), update the UI and feed the next
 // track; when it wants a next track but none is queued, feed it too.
 async function pollPlayerStatus() {
+  if (!playbackAvailable()) return;
+  const generation = playbackGeneration;
   let st;
   try {
     st = await invoke("player_status", {});
   } catch (e) {
     return;
   }
+  if (generation !== playbackGeneration || !playbackAvailable() || remoteOpen) return;
+  if (st.stream_error && st.stream_error !== streamError) toast(st.stream_error, true);
+  streamError = st.stream_error;
   const changed = st.path !== playingPath;
   playingPath = st.path;
   plPaused = st.is_paused;
@@ -329,13 +423,13 @@ async function pollPlayerStatus() {
     showPlayerLabel(st.path);
     plTitle.title = `${st.path}\n${t("player.findTrack")}`;
     playerBar.classList.remove("idle");
-      setPlayerControlsEnabled(true);
+    setPlayerControlsEnabled(true);
     markPlayingRow();
   }
   // Keep the queue primed for gapless continuation.
   if (st.wants_next) {
     const next = queuedAfter(st.path);
-    if (next) invoke("player_set_next", { path: next });
+    if (next) requestTrack(next, true).catch(() => {});
   }
   // A decoder that refuses to seek leaves the clock where the audio actually is
   // (#190), so the bar snaps back on the next poll by itself — all that is
@@ -347,6 +441,11 @@ async function pollPlayerStatus() {
     seekRefusedFor = null;
   }
   plDuration = st.duration_secs || 0;
+  if (st.remote) {
+    plSeek.setAttribute("aria-busy", String(Boolean(st.buffering)));
+    const buffered = plDuration ? Math.min(100, (st.buffered_secs || 0) / plDuration * 100) : 0;
+    plSeek.style.setProperty("--seek-buffered", `${buffered.toFixed(2)}%`);
+  }
   // While the slider is being dragged the bar shows the drag target; a poll
   // landing mid-drag must not pull the clock back to where the backend still
   // is. Both the text and the slider's accessible value go through this one
@@ -391,7 +490,7 @@ function publishNowPlaying(position) {
   invoke("media_session_update", {
     now: {
       state: plPaused ? "paused" : "playing",
-      path: playingPath,
+      path: isRemoteWorkspaceActive() ? null : playingPath,
       ...tags,
       duration_secs: plDuration,
       position_secs: position,
@@ -416,7 +515,8 @@ function nowPlayingStale(position) {
 // row when paused, which is a choice made on screen; a media key is pressed
 // without looking, and after Next the selection is still the first track.
 function onMediaControl(control) {
-  switch (control && control.action) {
+  if (!playbackAvailable()) return;
+  switch (control?.action) {
     case "toggle":
       if (playingPath) togglePlay();
       else playPauseFromBar();
@@ -450,6 +550,7 @@ function onMediaControl(control) {
 // list — then the backend auto-advances down the list to the end (#99 redesign,
 // the per-row play button was removed).
 function currentPlayTarget() {
+  if (!playbackAvailable()) return null;
   const paths = hooks.navigablePaths();
   if (!paths.length) return null;
   if (activeRowPath && paths.includes(activeRowPath)) return activeRowPath;
@@ -457,6 +558,7 @@ function currentPlayTarget() {
 }
 
 function playPauseFromBar() {
+  if (!playbackAvailable()) return;
   // While actually playing, the button is a pause button — pause the current
   // track (don't jump to whatever row is selected).
   if (playingPath && !plPaused) {
@@ -476,6 +578,7 @@ plStop.addEventListener("click", stopPlayback);
 // While dragging, show the target time locally and suppress poll overrides;
 // commit the seek to the backend on release.
 plSeek.addEventListener("input", () => {
+  if (!playbackAvailable()) return;
   plSeeking = true;
   const target = (Number(plSeek.value) / 1000) * plDuration;
   updateSeekDisplay(target);
@@ -494,13 +597,13 @@ plSeek.addEventListener("keyup", (event) => {
 // Prev/Next step through the same playable files the gapless queue uses. At an
 // end they wrap only when Repeat all is on, matching what auto-advance does.
 el("pl-prev").addEventListener("click", () => {
-  if (!playingPath) return;
+  if (!playingPath || !playbackAvailable()) return;
   const target =
     prevVisiblePath(playingPath) || (repeatMode === "all" ? hooks.navigablePaths().at(-1) ?? null : null);
   if (target) playTrack(target);
 });
 el("pl-next").addEventListener("click", () => {
-  if (!playingPath) return;
+  if (!playingPath || !playbackAvailable()) return;
   const target = nextVisiblePath(playingPath) || (repeatMode === "all" ? firstVisiblePath() : null);
   if (target) playTrack(target);
 });
@@ -516,7 +619,7 @@ el("pl-volume").addEventListener("input", (e) => {
 // scrolls it into view; says so when the file is not in the open library, which
 // happens after opening a different folder while playback carries on.
 plTitle.addEventListener("click", () => {
-  if (!playingPath) return;
+  if (!playingPath || !playbackAvailable()) return;
   if (!hooks.revealPath(playingPath)) {
     toast(t("toast.player.gone"));
   }
@@ -542,17 +645,20 @@ const PRIME_LEAD_SECS = 5;
 // left nothing to play and stopped. So a seek that close to the end queues the
 // next track itself first; the backend ignores it when one is already queued.
 async function seekTo(secs) {
-  if (playingPath && plDuration && plDuration - secs <= PRIME_LEAD_SECS) {
+  if (!playingPath || !playbackAvailable()) return;
+  const generation = playbackGeneration;
+  if (plDuration && plDuration - secs <= PRIME_LEAD_SECS) {
     const next = queuedAfter(playingPath);
-    if (next) await invoke("player_set_next", { path: next });
+    if (next) await requestTrack(next, true).catch(() => {});
   }
-  invoke("player_seek", { secs });
+  if (generation !== playbackGeneration || !playbackAvailable()) return;
+  invokePlayer("player_seek", { secs });
 }
 
 // Whether `path` is the track the backend reports as playing. The file table
 // tints that row as it renders, and the transport state is this module's.
 function isPlayingPath(path) {
-  return path === playingPath;
+  return playbackAvailable() && path === playingPath;
 }
 
 // The transport's own persisted state, restored as the module loads — it used
@@ -561,8 +667,16 @@ function isPlayingPath(path) {
 applyRepeatMode(repeatMode);
 applyVolume(storedVolume(), { persist: false });
 playerIdle();
+document.addEventListener("tagrex:workspace-source", syncPlayerSource);
+document.addEventListener("tagrex:remote-disconnected", () => {
+  if (isRemoteWorkspaceActive() && !currentRemoteSource()) {
+    invokePlayer("player_stop", {}).catch(() => {});
+    playerIdle();
+    syncPlayerSource();
+  }
+});
 
 const tauriEvents = window.__TAURI__ && window.__TAURI__.event;
 if (tauriEvents) tauriEvents.listen("tagrex://media-control", (e) => onMediaControl(e.payload));
 
-export { fmtTime, showPlayerBar, playTrack, isPlayingPath };
+export { fmtTime, showPlayerBar, playTrack, isPlayingPath, syncPlayTarget };

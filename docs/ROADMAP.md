@@ -103,6 +103,29 @@ output verification. See [audio studio design](design/audio-split-studio.md).
 - Verify each complete workflow with disposable fixtures and independent readback,
   retaining Preview/Review/Apply/Undo, selection and unrelated staged edits.
 
+## Next — SSH remote tagging
+
+**1.5.5 checkpoint.** SSH libraries use the local workbench and the same Rust
+tagging tools. The app manages the helper, which reads and writes the original
+files on the server and keeps its own staging and Undo history.
+
+- Linux native verification covered Apply and Undo across two approved folders,
+  with independent server-side tag and decoded-audio checks.
+- Recursive folder tabs keep their views and grouping, with one Staged view per
+  connection. The connection menu restores saved folders and server palettes.
+- The helper covers recovered writes, remote agent staging, shared artwork,
+  streamed playback and Audio Studio. The [implementation plan](plans/ssh-remote-tagging.md)
+  records the verification and the limits of interrupted-write recovery.
+- The [reviewed optimisation pass](plans/ssh-remote-tagging.md#integrated-scan-measurements)
+  reduced median scan time by 57% on a fresh SSH connection and 52% on a reused
+  connection in the measured 2,048-track library. The cold file-read test
+  showed a 6% reduction.
+- Interactive desktop verification used Linux. GitHub builds the Windows,
+  macOS and Linux helper targets and installers.
+
+[Implementation plan](plans/ssh-remote-tagging.md) ·
+[SSH tagging epic #30](https://github.com/djhappyman/TAGnetic/issues/30)
+
 ## Next — performance and confidence at scale
 
 - Measure native input-to-preview-to-render latency, scrolling and selection with 10k/20k libraries, then larger 50k/100k stress cases. Separate backend timing, IPC and rendering costs.

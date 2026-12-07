@@ -12,7 +12,11 @@ use tagrex_service::{
 };
 use tauri::{Emitter, Manager, State};
 
-use super::{settings_store, AppState, ProviderState};
+use super::{
+    settings_store,
+    ssh_remote::{AgentWorkspace, RemoteSessions, AGENT_HELPER_UPDATE},
+    AppState, ProviderState,
+};
 
 pub struct AgentControl {
     service: Arc<Service>,
@@ -188,6 +192,60 @@ impl DesktopBackend for DesktopActions {
     fn call(&self, action: &str, args: Value) -> Result<Value, ServiceError> {
         let player = self.app.state::<tagrex_player::Player>();
         match action {
+            "ssh.workspace" => {
+                let sessions = self.app.state::<RemoteSessions>();
+                let principal_id = args["principal_id"].as_str().ok_or_else(|| {
+                    ServiceError::new("denied", "An SSH agent grant is required.")
+                })?;
+                let workspace = sessions.bound_agent_workspace(principal_id);
+                let action = args["action"].as_str().unwrap_or("");
+                if action == "status" {
+                    return Ok(match workspace {
+                        Some(workspace) => {
+                            json!({"available":true,"scope":workspace.scope(),"root":workspace.root})
+                        }
+                        None => {
+                            json!({"available":false,"reason":"Pair this agent with a connected SSH library in TAGnetic."})
+                        }
+                    });
+                }
+                let workspace = workspace.ok_or_else(|| {
+                    ServiceError::new(
+                        "ssh_workspace_unavailable",
+                        "Pair this agent with a connected SSH library in TAGnetic.",
+                    )
+                })?;
+                if args["scope"].as_str() != Some(workspace.scope().as_str()) {
+                    return Err(ServiceError::new(
+                        "scope_changed",
+                        "Use the scope from this agent's SSH workspace status.",
+                    ));
+                }
+                let tool = match action {
+                    "snapshot" => "files.snapshot",
+                    "page" => "files.page",
+                    "query" => "files.query",
+                    "read" => "files.read",
+                    "release" => "handles.release",
+                    "staging" => "staging.get",
+                    "stage_tags" => "draft.create",
+                    _ => return Err(service_error("Unsupported SSH action")),
+                };
+                let result = tauri::async_runtime::block_on(sessions.agent_workspace_request(
+                    principal_id,
+                    &workspace,
+                    tool,
+                    args["request"].clone(),
+                ))
+                .map_err(|error| ServiceError::new(error.code, error.message))?;
+                if action == "stage_tags" {
+                    let _ = self.app.emit(
+                        "tagrex://remote-agent-stage-changed",
+                        json!({"connectionId":workspace.connection_id,"root":workspace.root}),
+                    );
+                }
+                Ok(result)
+            }
             "playback.status" => serde_json::to_value(player.status()).map_err(service_error),
             "playback.play" => {
                 let path = args
@@ -409,6 +467,7 @@ impl SettingsBackend for DesktopSettings {
         if let Some(app) = self.state.lock().map_err(service_error)?.as_ref() {
             app.apply_settings(&settings);
         }
+        super::ssh_remote::update_file_settings(&self.app, &settings);
         let _ = self.app.emit("tagrex://agent-settings-changed", ());
         Ok(())
     }
@@ -485,6 +544,17 @@ pub async fn mcp_status(
     let service = control.service.clone();
     let profile = control.profile.clone();
     let listening = control.host.lock().await.is_some();
+    let ssh_workspace = app
+        .try_state::<RemoteSessions>()
+        .and_then(|sessions| sessions.selected_agent_workspace())
+        .map(|(workspace, agent_stage)| {
+            json!({
+                "connection_id":workspace.connection_id,
+                "scope":workspace.scope(),
+                "root":workspace.root,
+                "agent_stage":agent_stage,
+            })
+        });
     tauri::async_runtime::spawn_blocking(move || {
         let mut clients = service.list_clients().map_err(shell_error)?;
         let drafts = service.drafts().map_err(shell_error)?;
@@ -511,7 +581,7 @@ pub async fn mcp_status(
             json!({"listening":listening,"shared_staging":true,"live_fields":service.live_field_capabilities().map_err(shell_error)?,
             "clients":clients,"drafts":drafts,
             "operations":service.operations().map_err(shell_error)?,"analysis":service.analysis_jobs().map_err(shell_error)?,
-            "recovery":recovery,
+            "recovery":recovery,"ssh_workspace":ssh_workspace,
             "profile":profile,"executable":std::env::current_exe().map_err(shell_error)?}),
         )
     })
@@ -600,29 +670,77 @@ async fn set_enabled(control: &AgentControl, enabled: bool) -> Result<(), ErrorD
     Ok(())
 }
 
+fn approved_ssh_workspace(
+    grant: &Grant,
+    scope: Option<&str>,
+    selected: Option<AgentWorkspace>,
+) -> Result<Option<AgentWorkspace>, ErrorDto> {
+    if !grant.actions.contains("ssh_read") && !grant.actions.contains("ssh_stage") {
+        return Ok(None);
+    }
+    if !grant.roots.is_empty()
+        || !grant.write_files.is_empty()
+        || grant
+            .actions
+            .iter()
+            .any(|action| !matches!(action.as_str(), "read" | "ssh_read" | "ssh_stage"))
+    {
+        return Err(shell_error("SSH pairing requires a dedicated SSH grant."));
+    }
+    selected
+        .filter(|workspace| scope == Some(workspace.scope().as_str()))
+        .map(Some)
+        .ok_or_else(|| shell_error("Choose the SSH music folder again before pairing."))
+}
+
 #[tauri::command]
 pub async fn mcp_pair_client(
     window: tauri::WebviewWindow,
     control: State<'_, AgentControl>,
     label: String,
     grant: Grant,
+    ssh_scope: Option<String>,
 ) -> Result<Value, ErrorDto> {
     trusted_window(&window)?;
+    let app = window.app_handle().clone();
+    let selected = app
+        .try_state::<RemoteSessions>()
+        .and_then(|sessions| sessions.selected_agent_workspace());
+    let supported = selected
+        .as_ref()
+        .is_some_and(|(_, agent_stage)| *agent_stage);
+    let workspace = approved_ssh_workspace(
+        &grant,
+        ssh_scope.as_deref(),
+        selected.map(|(workspace, _)| workspace),
+    )?;
+    if workspace.is_some() && !supported {
+        return Err(shell_error(AGENT_HELPER_UPDATE));
+    }
     let service = control.service.clone();
     let profile = control.profile.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let executable = std::env::current_exe().map_err(shell_error)?;
         let dir = profile.join("mcp").join("credentials");
         tagrex_service::private_storage::ensure_private_dir(&dir).map_err(shell_error)?;
         let paired = service.pair_client(label, grant).map_err(shell_error)?;
+        let sessions = app.state::<RemoteSessions>();
+        if let Some(workspace) = workspace {
+            if let Err(error) = sessions.bind_agent_workspace(&paired.principal_id, workspace) {
+                let _ = service.revoke_client(&paired.principal_id);
+                return Err(shell_error(error.message));
+            }
+        }
         let file = dir.join(format!("{}.token", paired.principal_id));
         // Only this trusted path gets the credential; the UI displays its path.
         if let Err(error) = tagrex_mcp::write_credential_file(&file, &paired.credential) {
+            sessions.forget_agent_workspace(&paired.principal_id);
             let _ = service.revoke_client(&paired.principal_id);
             return Err(shell_error(error));
         }
         Ok(
-            json!({"principal_id":paired.principal_id,"credential_file":file,"profile":profile,
-            "executable":std::env::current_exe().map_err(shell_error)?}),
+            json!({"principal_id":paired.principal_id,"credential_file":file,
+            "profile":profile,"executable":executable}),
         )
     })
     .await
@@ -636,9 +754,13 @@ pub async fn mcp_revoke_client(
     principal_id: String,
 ) -> Result<(), ErrorDto> {
     trusted_window(&window)?;
+    let app = window.app_handle().clone();
     let service = control.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        service.revoke_client(&principal_id).map_err(shell_error)
+        service.revoke_client(&principal_id).map_err(shell_error)?;
+        app.state::<RemoteSessions>()
+            .forget_agent_workspace(&principal_id);
+        Ok(())
     })
     .await
     .map_err(shell_error)?
@@ -1044,4 +1166,45 @@ pub async fn mcp_patch_query_presets(
     })
     .await
     .map_err(shell_error)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_agent_pairing_requires_the_exact_approved_scope_and_a_dedicated_grant() {
+        let selected = AgentWorkspace {
+            connection_id: 42,
+            root: "/remote/music".into(),
+        };
+        let mut grant = Grant {
+            actions: ["read", "ssh_read", "ssh_stage"].map(String::from).into(),
+            ..Grant::default()
+        };
+        let scope = selected.scope();
+        for rejected in [
+            None,
+            Some("ssh-15-/remote/music"),
+            Some("ssh-42-/different"),
+        ] {
+            assert!(approved_ssh_workspace(&grant, rejected, Some(selected.clone())).is_err());
+        }
+        assert!(approved_ssh_workspace(&grant, Some(&scope), None).is_err());
+        assert!(
+            approved_ssh_workspace(&grant, Some(&scope), Some(selected.clone())).unwrap()
+                == Some(selected.clone())
+        );
+
+        grant.roots.push(PathBuf::from("/local"));
+        assert!(approved_ssh_workspace(&grant, Some(&scope), Some(selected.clone())).is_err());
+        grant.roots.clear();
+        grant.actions.insert("write".into());
+        assert!(approved_ssh_workspace(&grant, Some(&scope), Some(selected.clone())).is_err());
+        assert!(
+            approved_ssh_workspace(&Grant::default(), None, Some(selected))
+                .unwrap()
+                .is_none()
+        );
+    }
 }

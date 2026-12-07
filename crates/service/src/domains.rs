@@ -57,6 +57,9 @@ impl Service {
                     state.image_receipts.remove(id);
                     released = true;
                 }
+                if principal.id == SSH_OWNER_ID && state.ssh_release_images.remove(id).is_some() {
+                    released = true;
+                }
                 if !released {
                     return Err(missing_handle());
                 }
@@ -280,21 +283,7 @@ impl Service {
                 };
                 self.store_asset(principal, cover)
             }
-            "artwork.upload" => {
-                self.grant(principal, "stage")?;
-                let cover = CoverArtDto {
-                    data_base64: required(args, "data_base64")?.into(),
-                    mime: String::new(),
-                    kind: args
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("front")
-                        .into(),
-                    description: String::new(),
-                    data_ref: None,
-                };
-                self.store_asset(principal, cover)
-            }
+            "artwork.upload" => self.upload_artwork(principal, args),
             "artwork.inspect" => {
                 let state = lock(&self.0.state)?;
                 let asset = state
@@ -419,6 +408,92 @@ impl Service {
             "exports.create" | "artwork.export" | "analysis.duplicates" | "analysis.bpm" => {
                 self.output_call(principal, tool, args)
             }
+            "ssh.workspace" => {
+                let action = required(args, "action")?;
+                let grant_action = if action == "stage_tags" {
+                    "ssh_stage"
+                } else {
+                    "ssh_read"
+                };
+                let grant = self.grant(principal, grant_action)?;
+                if !matches!(
+                    action,
+                    "status"
+                        | "snapshot"
+                        | "page"
+                        | "query"
+                        | "read"
+                        | "release"
+                        | "staging"
+                        | "stage_tags"
+                ) {
+                    return Err(ServiceError::invalid(
+                        "Choose a supported SSH workspace action",
+                    ));
+                }
+                let mut request = args.get("request").cloned().unwrap_or_else(|| json!({}));
+                if !request.is_object() {
+                    return Err(ServiceError::invalid("The SSH request must be an object"));
+                }
+                let limit = grant.max_files.min(MAX_PAGE);
+                if matches!(action, "page" | "query" | "staging") {
+                    request["limit"] = json!(number(&request, "limit", limit).clamp(1, limit));
+                }
+                if action == "release" {
+                    request = json!({"handle":required(&request, "handle")?});
+                }
+                if matches!(action, "read" | "stage_tags") {
+                    let paths = request
+                        .get("paths")
+                        .and_then(Value::as_array)
+                        .filter(|paths| !paths.is_empty() && paths.len() <= grant.max_files)
+                        .ok_or_else(|| {
+                            ServiceError::invalid(
+                                "Supply explicit remote file paths within your grant limit",
+                            )
+                        })?;
+                    if paths.iter().any(|path| !path.is_string()) {
+                        return Err(ServiceError::invalid("Remote paths must be strings"));
+                    }
+                    // Only typed fields are admitted; never forward draft or
+                    // selection handles from a different SSH principal.
+                    if action == "stage_tags" {
+                        let edits = request
+                            .get("edits")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| ServiceError::invalid("Provide explicit tag edits"))?;
+                        for edit in edits {
+                            let path = edit.get("path").ok_or_else(denied)?;
+                            let field = edit
+                                .get("field")
+                                .and_then(Value::as_str)
+                                .ok_or_else(denied)?;
+                            if !paths.contains(path)
+                                || (!grant.fields.is_empty() && !grant.fields.contains(field))
+                            {
+                                return Err(denied());
+                            }
+                        }
+                        request = json!({"paths":paths,"edits":edits});
+                    } else {
+                        request = json!({"paths":paths});
+                    }
+                }
+                let backend = lock(&self.0.desktop)?.clone().ok_or_else(|| {
+                    ServiceError::new("unavailable", "This host has no desktop adapter")
+                })?;
+                let result = backend.call(
+                    tool,
+                    json!({
+                        "principal_id":principal.id(),
+                        "action":action,
+                        "scope":args.get("scope"),
+                        "request":request,
+                    }),
+                )?;
+                self.check_grant(principal, grant_action)?;
+                Ok(result)
+            }
             "session.open" | "session.refresh" | "playback.status" | "playback.play"
             | "playback.pause" | "playback.stop" | "playback.seek" | "playback.volume"
             | "ui.present" | "ui.preferences" => {
@@ -484,6 +559,142 @@ impl Service {
         }
         Ok(source.into())
     }
+    pub(super) fn begin_ssh_release_image(
+        &self,
+        principal: &Principal,
+        args: &Value,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let grant = self.grant(principal, "outputs")?;
+        let track = Path::new(required(args, "path")?);
+        if permitted(&grant, track, false)? != track || !track.is_file() {
+            return Err(denied());
+        }
+        let mime = args
+            .get("mime")
+            .and_then(Value::as_str)
+            .filter(|mime| mime.len() <= 255)
+            .ok_or_else(|| ServiceError::invalid("Invalid release image media type"))?;
+        let length = args
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .filter(|bytes| (1..=tagrex_core::provider::MAX_IMAGE_BYTES).contains(bytes))
+            .ok_or_else(|| {
+                ServiceError::new("quota", "Release images must have 1..64 MiB encoded bytes")
+            })? as usize;
+        let handle = opaque("release_image")?;
+        let mut state = lock(&self.0.state)?;
+        self.grant_in_state(&state, principal, "outputs")?;
+        state
+            .ssh_release_images
+            .retain(|_, image| image.touched.elapsed() < SSH_RELEASE_IMAGE_TTL);
+        quota(state.ssh_release_images.len())?;
+        let reserved: usize = state
+            .ssh_release_images
+            .values()
+            .map(|image| image.length)
+            .sum();
+        if reserved + length > tagrex_core::provider::MAX_IMAGE_BYTES as usize {
+            return Err(ServiceError::new(
+                "quota",
+                "Prepared release images exceed the 64 MiB workspace budget",
+            ));
+        }
+        state.ssh_release_images.insert(
+            handle.clone(),
+            SshReleaseImage {
+                track: track.to_owned(),
+                mime: mime.to_owned(),
+                data: Vec::new(),
+                length,
+                touched: std::time::Instant::now(),
+            },
+        );
+        Ok(json!({"handle":handle}))
+    }
+
+    pub(super) fn append_ssh_release_image(
+        &self,
+        principal: &Principal,
+        args: &Value,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let handle = required(args, "handle")?;
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ServiceError::invalid("Release image page requires an offset"))?;
+        let data = required(args, "data_base64")?;
+        if data.len() > SSH_RELEASE_IMAGE_PAGE_BYTES.div_ceil(3) * 4 {
+            return Err(ServiceError::invalid("Release image page is too large"));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| ServiceError::invalid("Invalid release image data"))?;
+        let mut state = lock(&self.0.state)?;
+        self.grant_in_state(&state, principal, "outputs")?;
+        let image = state
+            .ssh_release_images
+            .get_mut(handle)
+            .filter(|image| image.touched.elapsed() < SSH_RELEASE_IMAGE_TTL)
+            .ok_or_else(missing_handle)?;
+        let expected = (image.length - image.data.len()).min(SSH_RELEASE_IMAGE_PAGE_BYTES);
+        if offset != image.data.len() as u64 || expected == 0 || bytes.len() != expected {
+            return Err(ServiceError::invalid("Invalid release image page"));
+        }
+        image.data.extend_from_slice(&bytes);
+        image.touched = std::time::Instant::now();
+        Ok(json!({"received": image.data.len()}))
+    }
+
+    /// Validate a selected root before the SSH helper moves a connection-wide batch.
+    pub fn validate_ssh_trash(
+        &self,
+        principal: &Principal,
+        paths: &[PathBuf],
+    ) -> ServiceResult<()> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let grant = self.grant(principal, "trash")?;
+        self.grant(principal, "write")?;
+        if self.has_ssh_file_review()? {
+            return Err(ServiceError::conflict(
+                "Resolve the staged review or pending recovery before trashing files",
+            ));
+        }
+        check_paths(&grant, paths, true)
+    }
+
+    /// Accept already-framed desktop artwork through the existing bounded pool.
+    pub fn upload_artwork(&self, principal: &Principal, args: &Value) -> ServiceResult<Value> {
+        self.grant(principal, "stage")?;
+        let data = required(args, "data_base64")?;
+        if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err(ServiceError::new("quota", "Artwork exceeds 16 MiB"));
+        }
+        let result = self.store_asset(
+            principal,
+            CoverArtDto {
+                data_base64: data.into(),
+                mime: String::new(),
+                kind: args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("front")
+                    .into(),
+                description: String::new(),
+                data_ref: None,
+            },
+        )?;
+        self.check_grant(principal, "stage")?;
+        Ok(result)
+    }
+
     fn store_asset(&self, principal: &Principal, mut cover: CoverArtDto) -> ServiceResult<Value> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(cover.data_base64.as_bytes())

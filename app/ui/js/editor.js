@@ -1,3 +1,4 @@
+import { captureRemoteTools, currentRemoteSource, isRemoteWorkspaceActive, remoteTaggingAvailable } from './workspace-source.js';
 import { workingField } from './working-values.js';
 import { importedValue, recordLiveField, liveInputChanged } from "./live-preview.js";
 import { attachGenrePicker } from "../lib/genre-picker";
@@ -178,24 +179,26 @@ function refreshSharedStagedFields(changed = null) {
 // Keep raw drafts, focus and the opacity transition alive when only locks
 // change. A new selection/content revision still gets a full, fresh render.
 function reflectFieldLocks() {
+  const remote = isRemoteWorkspaceActive();
   for (const row of el("fields-body").querySelectorAll(".fe-row")) {
     if (row.classList.contains('fe-compilation')) {
       const input = row.querySelector('input[type="checkbox"]');
       const keys = JSON.parse(row.dataset.compilationKeys);
-      input.disabled = row.dataset.supported !== 'true' || keys.some(isFieldLocked);
+      input.disabled = (remote && !remoteTaggingAvailable()) || row.dataset.supported !== 'true' || keys.some(isFieldLocked);
       row.classList.toggle('locked', keys.length > 0 && keys.some(isFieldLocked));
       const button = row.querySelector('.fe-lock');
-      if (button) reflectLockButton(button);
+      if (button) { reflectLockButton(button); button.disabled = remote && !remoteTaggingAvailable(); }
       continue;
     }
     const inputs = [...row.querySelectorAll(".field-input")];
     for (const input of inputs) {
       input.disabled = !editorPaths.size || isFieldLocked(input.dataset.key);
+      input.readOnly = remote && !remoteTaggingAvailable();
       reflectFieldClear(input);
     }
     row.classList.toggle("locked", inputs.length > 0 && inputs.every(input => input.disabled));
     const button = row.querySelector(".fe-lock");
-    if (button) reflectLockButton(button);
+    if (button) { reflectLockButton(button); button.disabled = remote && !remoteTaggingAvailable(); }
   }
 }
 
@@ -290,19 +293,56 @@ function renderFixEncodingButton(line) {
   line.append(" ", button);
 }
 
+async function remoteBlockRequest(command, paths, args = {}) {
+  return Promise.all(captureRemoteTools(paths).map(async ({scope, paths}) => ({
+    scope, paths,
+    result:await scope.call('desktop.preview_mask', {command, paths, ...args}),
+  })));
+}
+
+async function previewTagBlocks(command, paths, args = {}) {
+  if (!isRemoteWorkspaceActive()) return {plan:await invoke(command, {paths, ...args})};
+  const reviews = await remoteBlockRequest(command, paths, args);
+  if (reviews.some(({result}) => typeof result.ssh_review !== 'string' || !result.ssh_review)) {
+    throw new Error('Update the TAGnetic SSH helper to review tag format changes.');
+  }
+  const plans = reviews.map(({result}) => result);
+  return {plan:{...plans[0], changes:plans.flatMap(plan => plan.changes)}, reviews};
+}
+
+async function stageBlockPreview({plan, reviews}, subject, remote, tool, args) {
+  const current = () => isSelectionCurrent(subject) && currentRemoteSource() === remote;
+  if (!current()) return false;
+  if (remote) {
+    const changed = reviews.filter(({result}) => result.changes.length);
+    if (!remoteTaggingAvailable() || changed.some(({scope}) => !scope.isCurrent())) return false;
+    await Promise.all(changed.map(({scope, paths, result}) =>
+      scope.prepare(tool, {...args, paths, ssh_review:result.ssh_review})));
+    return current();
+  } else {
+    setPreviewPlan(plan);
+    setPreviewSource("blocks");
+    hooks.renderPreview(previewPlan);
+  }
+  return true;
+}
+
 // Preview rewriting the selection's text in Unicode. The table already shows it
 // as it will read, so the preview only says which files it touches. Undo puts
 // the bytes back, so unlike a removal this needs no confirmation.
 async function previewFixEncoding() {
+  const subject = captureSelection();
+  const remote = currentRemoteSource();
+  if (!subject.paths.length) return;
   try {
-    const plan = await invoke("preview_fix_encoding", { paths: selectedPaths() });
+    const preview = await previewTagBlocks("preview_fix_encoding", subject.paths);
+    if (!isSelectionCurrent(subject) || currentRemoteSource() !== remote) return;
+    const {plan} = preview;
     if (plan.changes.length === 0) {
       toast(tr("toast.blocks.nothingToFix"));
       return;
     }
-    setPreviewPlan(plan);
-    setPreviewSource("blocks");
-    hooks.renderPreview(previewPlan);
+    if (!await stageBlockPreview(preview, subject, remote, "draft.fix_encoding", {})) return;
     toast(
       tr("toast.previewingWhat", {
         what: planText(plan).toLowerCase(),
@@ -342,13 +382,17 @@ function renderBlockStrippers(line, strippable) {
 // would not come back. That is worth a confirmation, not a footnote: the plan
 // says which blocks are in that position and the dialog repeats it.
 async function previewRemoveTagBlock(kind, label) {
-  const paths = selectedPaths();
+  const subject = captureSelection();
+  const remote = currentRemoteSource();
+  const paths = subject.paths;
   if (paths.length === 0) {
     toast(tr("toast.blocks.selectFirst", { block: label }), true);
     return;
   }
   try {
-    const plan = await invoke("preview_remove_tag_block", { paths, kind });
+    const preview = await previewTagBlocks("preview_remove_tag_block", paths, {kind});
+    if (!isSelectionCurrent(subject) || currentRemoteSource() !== remote) return;
+    const {plan} = preview;
     if (plan.changes.length === 0) {
       toast(tr("toast.blocks.noneCarry", { block: label }));
       return;
@@ -367,9 +411,7 @@ async function previewRemoveTagBlock(kind, label) {
       );
       if (!ok) return;
     }
-    setPreviewPlan(plan);
-    setPreviewSource("blocks");
-    hooks.renderPreview(previewPlan);
+    if (!await stageBlockPreview(preview, subject, remote, "draft.remove_block", {kind})) return;
     toast(tr("toast.blocks.previewRemoval", { block: label, files: tn("unit.file", plan.changes.length) }));
   } catch (e) {
     toast(String(e), true);
@@ -397,7 +439,9 @@ function renderConvertButton(line, readKinds) {
   line.append(" ", button);
 }
 
+let convertPickerRequest = 0;
 function closeConvertPicker() {
+  ++convertPickerRequest;
   const box = el("fields-blocks-convert");
   box.hidden = true;
   box.replaceChildren();
@@ -407,15 +451,28 @@ function closeConvertPicker() {
 // demand rather than on every selection change: it reads each selected file,
 // and making a row click pay for a menu nobody opened is what #184 was about.
 async function openConvertPicker(from) {
-  const paths = selectedPaths();
+  const subject = captureSelection();
+  if (!subject.paths.length) return;
+  const remote = currentRemoteSource();
+  const request = ++convertPickerRequest;
+  const current = () => request === convertPickerRequest && isSelectionCurrent(subject) && currentRemoteSource() === remote;
   const box = el("fields-blocks-convert");
   let targets;
   try {
-    targets = await invoke("tag_block_targets", { paths });
+    if (isRemoteWorkspaceActive()) {
+      const [{result:first}, ...others] = await remoteBlockRequest('tag_block_targets', subject.paths);
+      targets = {
+        kinds:first.kinds.filter(({kind}) => others.every(({result}) => result.kinds.some(option => option.kind === kind))),
+        revisions:first.revisions.filter(({kind}) => others.every(({result}) => result.revisions.some(option => option.kind === kind))),
+      };
+    } else {
+      targets = await invoke("tag_block_targets", {paths:subject.paths});
+    }
   } catch (e) {
-    toast(String(e), true);
+    if (current()) toast(String(e), true);
     return;
   }
+  if (!current()) return;
   if (!targets.kinds.length) {
     toast(tr("toast.blocks.noCommonKind"), true);
     return;
@@ -446,9 +503,9 @@ async function openConvertPicker(from) {
   go.type = "button";
   go.className = "text-btn";
   go.textContent = tr("action.preview");
-  go.addEventListener("click", () =>
-    previewConvertTagBlock(from, kindSelect.value, revisionSelect.hidden ? null : revisionSelect.value)
-  );
+  go.addEventListener("click", () => {
+    if (current()) previewConvertTagBlock(from, kindSelect.value, revisionSelect.hidden ? null : revisionSelect.value);
+  });
   const cancel = createComponentElement("button");
   cancel.type = "button";
   cancel.className = "text-btn";
@@ -480,9 +537,14 @@ function fieldLabel(key) {
 // out what would go, per file, by putting the values through the conversion in
 // memory — so the list is what will actually happen, not a guess.
 async function previewConvertTagBlock(from, to, revision) {
-  const paths = selectedPaths();
+  const subject = captureSelection();
+  const remote = currentRemoteSource();
+  const paths = subject.paths;
   try {
-    const plan = await invoke("preview_convert_tag_block", { paths, from, to, revision });
+    const args = {from, to, revision};
+    const preview = await previewTagBlocks("preview_convert_tag_block", paths, args);
+    if (!isSelectionCurrent(subject) || currentRemoteSource() !== remote) return;
+    const {plan} = preview;
     if (plan.changes.length === 0) {
       toast(tr("toast.blocks.noneCarryThat"));
       return;
@@ -526,9 +588,7 @@ async function previewConvertTagBlock(from, to, revision) {
       if (!ok) return;
     }
     closeConvertPicker();
-    setPreviewPlan(plan);
-    setPreviewSource("blocks");
-    hooks.renderPreview(previewPlan);
+    if (!await stageBlockPreview(preview, subject, remote, "draft.convert_block", args)) return;
     toast(
       tr("toast.previewingWhat", {
         what: planText(plan).toLowerCase(),

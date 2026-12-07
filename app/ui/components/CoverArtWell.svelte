@@ -8,7 +8,7 @@
   import { decodeArtwork } from './artwork';
   import { t, tn } from '../js/i18n.js';
   type Image = { mime: string; data_base64: string; kind?: string; description?: string };
-  type Model = { selected: number; loading: boolean; images: Image[]; mixed: boolean; withCover: number; external: boolean; canExport?: boolean; pendingArtwork?: boolean; action: (name: string) => void };
+  type Model = { selected: number; loading: boolean; images: Image[]; mixed: boolean; withCover: number; external: boolean; canExport?: boolean; pendingArtwork?: boolean; readOnly?: boolean; emptyLabel?: string; action: (name: string) => void };
   let { initial }: { initial: Model } = $props();
   let model = $state.raw(untrack(() => initial));
   let active = $state(0);
@@ -99,7 +99,7 @@
   <div class="cover-compact-header">
     <h2>{t('editor.coverArt')}</h2>
     <Menu.Root bind:open={menuOpen}>
-      <Menu.Trigger class="cover-edit icon" aria-label={t('action.edit')} disabled={!model.selected || model.loading}>
+      <Menu.Trigger class="cover-edit icon" aria-label={t('action.edit')} disabled={!model.selected || model.loading || model.readOnly}>
         <svg class="ico" aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m13.5 3.5 3 3M4 13l9.5-9.5a2.1 2.1 0 0 1 3 3L7 16l-4 1z"/></svg>
       </Menu.Trigger>
       <Menu.Content class="cover-edit-menu" align="end" sideOffset={5}>
@@ -120,10 +120,14 @@
       {:else if model.selected > 1}{t('cover.sharedAcross', { files: tn('unit.file', model.selected) })}{/if}
     </p>
   {:else}
-    <button type="button" class="cover-empty-target" disabled={!model.selected || model.loading} onclick={() => action('replace')}>
+    <button type="button" class="cover-empty-target" disabled={!model.selected || model.loading || model.readOnly} onclick={() => action('replace')}>
       <svg class="ico" aria-hidden="true"><use href="#i-image"/></svg>
-      <span>{model.selected ? t('cover.noCover') : t('cover.noSelection')}</span>
-      <small>{model.selected ? t('cover.replace') : t('cover.selectToEdit')}</small>
+      <span>{model.loading ? t('cover.loading') : model.emptyLabel ?? (model.selected ? t('cover.noCover') : t('cover.noSelection'))}</span>
+      {#if model.loading}
+        <progress class="cover-preview-progress" aria-label={t('cover.loading')}></progress>
+      {:else if !model.readOnly}
+        <small>{model.selected ? t('cover.replace') : t('cover.selectToEdit')}</small>
+      {/if}
     </button>
   {/if}
 </div>

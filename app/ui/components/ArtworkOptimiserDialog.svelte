@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { currentRemoteSource, isRemoteWorkspaceActive } from "../js/workspace-source.js";
   import { ChevronDown, Disc3, Image, Maximize2, X } from '@lucide/svelte';
   import ArtworkCanvas from './ArtworkCanvas.svelte';
   import ControllerDialog from './ControllerDialog.svelte';
@@ -7,6 +8,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { NativeSelect, NativeSelectOption } from '$lib/components/ui/native-select/index.js';
   import { artworkLightboxMotion } from '$lib/artwork-lightbox-motion';
+  import { readRemoteTrackArtwork } from '$lib/ssh-workbench';
   import * as Dialog from '$lib/components/ui/dialog/index.js';
   import * as Popover from '$lib/components/ui/popover/index.js';
   import { Checkbox } from '$lib/components/ui/checkbox/index.js';
@@ -290,6 +292,10 @@
 
   async function preview(group: Group, title: string, opener: HTMLButtonElement) {
     const id = ++previewRequest;
+    const remote = currentRemoteSource();
+    const remoteSelected = isRemoteWorkspaceActive();
+    const current = () => id === previewRequest && isSelectionCurrent(subject) &&
+      remote === currentRemoteSource() && remoteSelected === isRemoteWorkspaceActive();
     previewTitle = title;
     previewOpener = opener;
     previewImages = null;
@@ -300,18 +306,23 @@
       const comparison = comparisons.get(group.hash);
       let original: CoverArt | undefined = comparison?.original;
       if (!original) {
-        const { invoke } = await import('../js/invoke.js');
-        const result: { samples: Picture[] } = await invoke('read_cover_summary', { paths: group.paths.slice(0, 1) });
-        original = result.samples.find(image => image.kind === 'front');
+        if (remoteSelected) {
+          if (remote) original = (await readRemoteTrackArtwork(remote.connectionId, group.paths[0])) ?? undefined;
+        } else {
+          const { invoke } = await import('../js/invoke.js');
+          const result: { samples: Picture[] } = await invoke('read_cover_summary', { paths: group.paths.slice(0, 1) });
+          original = result.samples.find(image => image.kind === 'front');
+        }
       }
-      if (!original || !isSelectionCurrent(subject)) throw new Error('This cover is no longer available. Open the optimiser again.');
+      if (!current()) return;
+      if (!original) throw new Error('This cover is no longer available. Open the optimiser again.');
       const image = await decodeArtwork(original);
       const optimised = comparison ? await decodeArtwork(comparison.optimised) : null;
-      if (id === previewRequest) previewImages = {
+      if (current()) previewImages = {
         original: image.src, optimised: optimised?.src, width: image.naturalWidth, height: image.naturalHeight,
       };
     } catch (reason) {
-      if (id === previewRequest) previewError = String(reason);
+      if (current()) previewError = String(reason);
     }
   }
   function open(event: Event) {
@@ -350,7 +361,7 @@
       const native = (window as Window & { __TAURI__?: { event: {
         listen: (event: string, handler: (event: { payload: [number, Progress] }) => void) => Promise<() => void>;
       } } }).__TAURI__?.event;
-      if (native) unlisten = await native.listen(eventName, event => update(event.payload));
+      if (native && !isRemoteWorkspaceActive()) unlisten = await native.listen(eventName, event => update(event.payload));
       else {
         const handler = (event: Event) => update((event as CustomEvent).detail);
         document.addEventListener(eventName, handler);
@@ -646,7 +657,7 @@
     onEscapeKeydown={event => { event.preventDefault(); event.stopPropagation(); void dismissPreview(); }}
     onCloseAutoFocus={event => { event.preventDefault(); if (previewOpener?.isConnected) previewOpener.focus({ preventScroll: true }); }}>
     <Dialog.Title class="sr-only">{previewTitle} artwork</Dialog.Title>
-    <Dialog.Description class="sr-only">Inspect the artwork at full resolution.</Dialog.Description>
+    <Dialog.Description class="sr-only">Inspect and zoom the artwork.</Dialog.Description>
     {#if previewImages?.optimised}
       <div class="optimiser-preview-toggle" role="group" aria-label="Compare artwork">
         <Button variant="ghost" size="sm" aria-pressed={!showOptimised} onclick={() => { showOptimised = false; }}>Original</Button>

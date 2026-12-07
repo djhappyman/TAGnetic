@@ -1,3 +1,5 @@
+import { currentRemoteSource, isRemoteWorkspaceActive, isWorkspaceSourceSwitching, prepareRemoteDraft, remoteStudioScope } from "./workspace-source.js";
+import { remoteFolderPreferenceKey } from "../lib/ssh-workbench";
 // The RENAMER mode (#143 split it out of app.js; unified in #382).
 //
 // One mask over the selection: a `/` or `\` in it restructures folders
@@ -10,7 +12,7 @@
 import { el, toast, fileName } from "./dom.js";
 import { t, tn } from "./i18n.js";
 import { invoke } from "./invoke.js";
-import { onChainChanged, runChainOverPlan } from "./chains.js";
+import { onChainChanged, presetsFor, runChainOverPlan } from "./chains.js";
 import { hooks } from "./hooks.js";
 import {
   previewPlan,
@@ -41,6 +43,15 @@ function renamePlan(paths, mask = el("mask").value) {
   return invoke("preview_rename", { mask, paths });
 }
 
+function reorganizeRequest(paths, mask) {
+  return {
+    paths, mask, destination:el("move-dest").value || null,
+    copy:moveMode === "copy",
+    prune_empty_dirs:moveMode === "move" && el("move-prune").checked,
+    groups:presetsFor("renamer"),
+  };
+}
+
 function movePlan(paths, mask = el("mask").value) {
   return invoke("preview_move", {
     mask,
@@ -58,6 +69,15 @@ async function preview() {
     return;
   }
   try {
+    if (isRemoteWorkspaceActive()) {
+      const mask = el("mask").value;
+      const plan = reorganize
+        ? await prepareRemoteDraft("draft.move", reorganizeRequest(paths, mask))
+        : await prepareRemoteDraft("draft.rename", {paths, mask, groups:presetsFor("renamer")});
+      const missing = unrenderedParts(plan);
+      if (missing) toast(t("renamer.someUnrendered", {parts:missing}));
+      return;
+    }
     // RENAMER's own chain runs on the names this just produced (#237) — where a
     // space becoming an underscore is the usual wish, and exactly the wish that
     // must not reach the tags FROM NAME reads.
@@ -97,6 +117,9 @@ async function preview() {
 // shows this for a mask that is not in the box yet, so its list and the plan
 // it stages can never disagree.
 async function planForMask(mask, paths) {
+  if (reorganize && currentRemoteSource()?.hello.capabilities.includes("workspace.reorganize_scopes")) {
+    return prepareRemoteDraft("desktop.preview_reorganize", reorganizeRequest(paths, mask));
+  }
   const plan = await (reorganize ? movePlan(paths, mask) : renamePlan(paths, mask));
   return runChainOverPlan(plan, "renamer");
 }
@@ -177,6 +200,16 @@ function readStored(key) {
 // Outside Tauri there is none, so browser-dev gets a typed path instead — it is
 // the only way to exercise the flow there.
 async function pickDestination() {
+  if (isRemoteWorkspaceActive()) {
+    const remote = currentRemoteSource();
+    const scope = remoteStudioScope();
+    if (!scope) { toast('Open a writable SSH music folder first.', true); return; }
+    try {
+      const folder = await scope.pickMoveFolder(el("move-dest").value);
+      if (folder && currentRemoteSource() === remote) setDestination(folder);
+    } catch (e) { toast(String(e), true); }
+    return;
+  }
   const dialog = window.__TAURI__ && window.__TAURI__.dialog;
   if (!dialog) {
     const typed = prompt("Destination folder (browser dev only)");
@@ -195,8 +228,13 @@ async function pickDestination() {
 function setDestination(path) {
   el("move-dest").value = path || "";
   syncDestinationField();
-  writeStored(MOVE_DEST_STORAGE_KEY, path || "");
+  writeStored(destinationStorageKey(), path || "");
   scheduleMaskExample();
+}
+
+function destinationStorageKey() {
+  const remote = currentRemoteSource();
+  return remote ? remoteFolderPreferenceKey(remote.profile) + ".moveDestination" : MOVE_DEST_STORAGE_KEY;
 }
 
 // The field's × only while a destination is set: with none, the library is
@@ -247,9 +285,8 @@ async function refreshMaskExample() {
   box.textContent = t(path ? 'renamer.exampleLoading' : 'renamer.exampleSelect');
   if (!path) return;
   try {
-    const plan = await (reorganize ? movePlan([path]) : renamePlan([path]));
-    const out = await runChainOverPlan(plan, 'renamer');
-    if (version !== maskExampleVersion || selectedPaths()[0] !== path) return;
+    const out = await planForMask(el("mask").value, [path]);
+    if (!out || version !== maskExampleVersion || selectedPaths()[0] !== path) return;
     const change = out.changes[0];
     const to = change?.rename_to;
     const missing = !to && out.unrendered?.[0]?.field;
@@ -308,6 +345,12 @@ el("move-dest-pick").addEventListener("click", pickDestination);
 // beside it (#547).
 el("move-dest").addEventListener("click", pickDestination);
 el("move-dest-clear").addEventListener("click", () => setDestination(""));
+document.addEventListener('tagrex:workspace-source', () => {
+  if (isWorkspaceSourceSwitching()) return;
+  el("move-dest").value = readStored(destinationStorageKey()) || "";
+  syncDestinationField();
+  scheduleMaskExample();
+});
 el("carry-sidecars").addEventListener("change", (e) => setCarry("carry_sidecars", e.target.checked));
 el("carry-extras").addEventListener("change", (e) => setCarry("carry_folder_extras", e.target.checked));
 el("move-prune").addEventListener("change", () => {

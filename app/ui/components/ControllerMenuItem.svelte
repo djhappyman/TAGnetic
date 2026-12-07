@@ -13,9 +13,8 @@
     return () => observer.disconnect();
   });
   function select() {
-    // Keyboard activation must use the same caret-preserving path as a mouse.
     if (button?.closest('#edit-ctx')) {
-      button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      button.dispatchEvent(new Event('tagrex:edit-menu-action', { bubbles: true }));
     }
   }
 </script>

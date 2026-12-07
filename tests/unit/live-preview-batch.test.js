@@ -29,6 +29,7 @@ function harness(tracks, values = []) {
   const c = vm.createContext({
     presentRawField() {}, clearRawFields() {}, edits: new Map(), tracks, trackAt: path => index.get(path), setPendingImportCover() {},
     applying: false, undoing: false, captureSelection: () => subject,
+    isRemoteWorkspaceActive: () => false,
     current: true, isSelectionCurrent: () => c.current,
     locked: new Set(), isFieldLocked:field => c.locked.has(field),
     previewPlan: null, isAutomaticTransformPreview: () => false,

@@ -57,6 +57,7 @@ for(const mode of ['light','dark']) test(`all ten theme presets retain shared UI
     expect(geometry.height).toBe(32);expect(geometry.radius).toBe('10px');expect(geometry.ink).not.toBe(geometry.bg);
     await page.locator('#editor-field-title').fill('Theme preview');await expect(page.locator('#diff-apply')).toBeEnabled();
     await page.locator('#diff-preview').click();await expect(page.locator('#tracks')).toHaveClass(/show-old/);
+    await expect(page.locator('#staged-tab')).toHaveAttribute('aria-selected','true');
     await expect.poll(()=>page.evaluate(()=>getComputedStyle(document.getElementById('staged-tab')).backgroundColor===getComputedStyle(document.getElementById('root-field')).backgroundColor)).toBe(true);
     await page.screenshot({path:testInfo.outputPath(`${id}-${mode}.png`),animations:'disabled'});
     await page.locator('#diff-discard').click();await page.locator('#files-tab').click();

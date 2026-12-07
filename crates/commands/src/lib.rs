@@ -18,11 +18,12 @@ mod field_operations;
 pub use field_operations::{has_field_rules, validate_field_groups, FieldOperation};
 mod native_batch;
 mod numbering_dialog;
-pub use numbering_dialog::{NumberingDialogOptions, NumberingDialogPreview};
+pub use numbering_dialog::{NumberingDialogOptions, NumberingDialogPreview, NumberingDialogScope};
 mod playlist_load;
 mod preview_context;
 pub use preview_context::with_preview_cancellation;
 mod tabular;
+mod text_extract;
 pub use native_batch::{
     NumberBoundary, NumberingOptions, TextImportMode, TextImportOptions, TextImportPreview,
     TextImportRow, TextImportStatus, TextSidecarOptions,
@@ -33,6 +34,7 @@ pub use playlist_load::{
 pub use tabular::{
     ColumnMapping, EmptyCell, ImportColumn, TabularImportError, TabularImportOptions,
 };
+pub use text_extract::{probe_text_list, probe_text_list_lines, TextListAssignments};
 mod bounded_cache;
 pub mod duplicates;
 mod import_matching;
@@ -66,7 +68,7 @@ use tagrex_core::model::{
 };
 use tagrex_core::plan::{
     ApplyProgress, BlockChange, ChangePlan, CoverChange, Executor, FieldChange, FileChange,
-    UndoMode, UndoReport,
+    PlanError, UndoMode, UndoReport,
 };
 use tagrex_core::provider::{FetchedImage, MetadataProvider, ReleaseId, SearchQuery};
 use tagrex_core::scanner::{self, ScanOptions};
@@ -1119,12 +1121,15 @@ fn error_message(error: &AppError) -> MessageDto {
                 coded("error.journal.notRollbackable", arg("detail", inner))
             }
             PlanError::Stale(path) => coded("error.plan.stale", arg("path", path.display())),
-            PlanError::ChangedSinceApplied(path) => coded(
+            PlanError::ChangedSinceApplied(path) | PlanError::UndoPreflightConflict(path) => coded(
                 "error.plan.changedSinceApplied",
                 arg("path", path.display()),
             ),
             PlanError::RenameCollision(path) => {
                 coded("error.plan.renameCollision", arg("path", path.display()))
+            }
+            PlanError::PathLength(error) => {
+                coded("error.plan.pathLength", arg("path", error.path.display()))
             }
             PlanError::OutsideRoot(path) => {
                 coded("error.plan.outsideRoot", arg("path", path.display()))
@@ -1261,6 +1266,15 @@ fn tally_unrendered(list: &mut Vec<UnrenderedDto>, field: String, path: &Path) {
             paths: vec![path],
         }),
     }
+}
+
+fn validate_preview_sidecar_lengths(change: &FileChangeDto) -> Result<(), AppError> {
+    for (source, target) in &change.sidecar_renames {
+        for path in [source, target] {
+            tagrex_core::path_lengths::validate(Path::new(path)).map_err(PlanError::from)?;
+        }
+    }
+    Ok(())
 }
 
 /// One requested tag edit from the table: set `field` on `path` to `value`
@@ -1522,6 +1536,67 @@ impl Default for SettingsDto {
             bpm_max_minutes: default_bpm_max_minutes(),
             portable_names: default_portable_names(),
         }
+    }
+}
+
+/// The file engine's settings, without provider, connection or editor state.
+/// This is the only settings payload sent to an SSH library.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileOperationPreferences {
+    id3_v23: bool,
+    read_priority: Vec<String>,
+    cover_max_px: u32,
+    cover_quality: u8,
+    import_cover: String,
+    import_vinyl_position: bool,
+    carry_sidecars: bool,
+    sidecar_extensions: Vec<String>,
+    carry_folder_extras: bool,
+    import_skip_fields: Vec<String>,
+    multi_value_separator: String,
+    legacy_code_page: String,
+    bpm_floor: u32,
+    bpm_max_minutes: u32,
+    portable_names: bool,
+}
+
+impl Default for FileOperationPreferences {
+    fn default() -> Self {
+        Self::from(&SettingsDto::default())
+    }
+}
+
+impl From<&SettingsDto> for FileOperationPreferences {
+    fn from(settings: &SettingsDto) -> Self {
+        Self {
+            id3_v23: settings.id3_v23,
+            read_priority: settings.read_priority.clone(),
+            cover_max_px: settings.cover_max_px,
+            cover_quality: settings.cover_quality,
+            import_cover: settings.import_cover.clone(),
+            import_vinyl_position: settings.import_vinyl_position,
+            carry_sidecars: settings.carry_sidecars,
+            sidecar_extensions: settings.sidecar_extensions.clone(),
+            carry_folder_extras: settings.carry_folder_extras,
+            import_skip_fields: settings.import_skip_fields.clone(),
+            multi_value_separator: settings.multi_value_separator.clone(),
+            legacy_code_page: settings.legacy_code_page.clone(),
+            bpm_floor: settings.bpm_floor,
+            bpm_max_minutes: settings.bpm_max_minutes,
+            portable_names: settings.portable_names,
+        }
+    }
+}
+
+impl FileOperationPreferences {
+    pub fn configure_model(&self, model: &tagrex_core::model::ModelPolicy) {
+        model.configure(
+            self.id3_v23,
+            &self.read_priority,
+            &self.multi_value_separator,
+            &self.legacy_code_page,
+        );
     }
 }
 
@@ -2779,15 +2854,13 @@ impl App {
     /// here — they belong to [`ProviderHub`], which outlives any open library
     /// (#166).
     pub fn apply_settings(&self, settings: &SettingsDto) {
-        let _policy = self.model_policy.enter();
+        self.apply_file_preferences(&FileOperationPreferences::from(settings));
+    }
+
+    pub fn apply_file_preferences(&self, settings: &FileOperationPreferences) {
         self.invalidate_query();
         self.read_cache.borrow_mut().clear();
-        self.model_policy.configure(
-            settings.id3_v23,
-            &settings.read_priority,
-            &settings.multi_value_separator,
-            &settings.legacy_code_page,
-        );
+        settings.configure_model(&self.model_policy);
         self.cover_max_px.set(settings.cover_max_px);
         self.cover_quality
             .set(effective_cover_quality(settings.cover_quality));
@@ -3086,6 +3159,13 @@ impl App {
             self.invalidate_query();
         }
         revision
+    }
+
+    /// Forget a remote view's independent read results after the desktop
+    /// requests a refresh. Staging and journal state do not depend on these caches.
+    pub fn invalidate_read_view(&self) {
+        self.invalidate_query();
+        self.read_cache.borrow_mut().clear();
     }
 
     fn invalidate_query(&self) {
@@ -3758,6 +3838,8 @@ impl App {
                 }
                 Err(None) => continue,
             };
+            let target =
+                tagrex_core::path_lengths::fit_destination(target).map_err(PlanError::from)?;
             if target == *path {
                 continue;
             }
@@ -3774,6 +3856,7 @@ impl App {
                 folder_extras: Vec::new(),
             };
             self.attach_sidecars(&mut change, &mut scan)?;
+            validate_preview_sidecar_lengths(&change)?;
             changes.push(change);
         }
         let mut plan = self.plan(
@@ -3996,11 +4079,23 @@ impl App {
         paths: &[PathBuf],
     ) -> Result<PlanDto, AppError> {
         let _policy = self.model_policy.enter();
-        let _encoding_scope = cover_encoding::Scope::new();
         let mask = Mask::parse(&text_list_mask(mask_pattern))?;
         let (tracks, _) = text_list_tracks(&mask, text)?;
+        self.preview_text_assignments(
+            mask_pattern,
+            paths.iter().zip(tracks.iter().map(|(_, tags)| tags)),
+        )
+    }
+
+    pub(crate) fn preview_text_assignments<'a>(
+        &self,
+        mask_pattern: &str,
+        assignments: impl Iterator<Item = (&'a PathBuf, &'a TagMap)>,
+    ) -> Result<PlanDto, AppError> {
+        let _policy = self.model_policy.enter();
+        let _encoding_scope = cover_encoding::Scope::new();
         let mut changes = Vec::new();
-        for (path, (_, extracted)) in paths.iter().zip(tracks) {
+        for (path, extracted) in assignments {
             preview_context::check()?;
             let Ok(track) = self.read_cached(path) else {
                 // Unreadable files keep the legacy skip policy; a cancelled
@@ -4011,7 +4106,7 @@ impl App {
             preview_context::check()?;
 
             let mut tag_changes = Vec::new();
-            for (field, value) in &extracted {
+            for (field, value) in extracted {
                 let value = normalize_extracted(field, value);
                 if value.is_empty() {
                     continue;
@@ -4061,48 +4156,7 @@ impl App {
         text: &str,
         paths: &[PathBuf],
     ) -> Result<TextLinesDto, AppError> {
-        let _policy = self.model_policy.enter();
-        let mask = Mask::parse(&text_list_mask(mask_pattern))?;
-        let fields = mask.fields().iter().map(TagField::to_storage_key).collect();
-        let mut files = paths.iter();
-        let mut lines = Vec::new();
-        for line in text_list_lines(text) {
-            // Paired the way preview_tags_from_text pairs them: the nth line the
-            // mask fits goes to the nth path.
-            let entry = match mask.extract(line) {
-                Ok(tags) => {
-                    let fields: Vec<(String, String)> = tags
-                        .iter()
-                        .map(|(field, value)| {
-                            (field.to_storage_key(), normalize_extracted(field, value))
-                        })
-                        .filter(|(_, value)| !value.is_empty())
-                        .collect();
-                    let path = files.next();
-                    TextLineDto {
-                        line: line.to_string(),
-                        matched: true,
-                        invalid: invalid_readings(&fields, path.map(PathBuf::as_path)),
-                        fields,
-                        path: path.map(|path| path.to_string_lossy().into_owned()),
-                    }
-                }
-                Err(MaskError::NoMatch) => TextLineDto {
-                    line: line.to_string(),
-                    matched: false,
-                    fields: Vec::new(),
-                    invalid: Vec::new(),
-                    path: None,
-                },
-                Err(err) => return Err(err.into()),
-            };
-            lines.push(entry);
-        }
-        Ok(TextLinesDto {
-            fields,
-            lines,
-            spare_files: files.count(),
-        })
+        probe_text_list_lines(mask_pattern, text, paths)
     }
 
     /// What a mask makes of a text list (#61), for the live probe: how many
@@ -4115,34 +4169,7 @@ impl App {
         mask_pattern: &str,
         text: &str,
     ) -> Result<TextProbeDto, AppError> {
-        let _policy = self.model_policy.enter();
-        let mask = Mask::parse(&text_list_mask(mask_pattern))?;
-        let (tracks, skipped) = text_list_tracks(&mask, text)?;
-        let first = match tracks.first() {
-            Some((line, tags)) => NameProbeDto {
-                subject: (*line).to_string(),
-                fields: tags
-                    .iter()
-                    .map(|(field, value)| {
-                        (field.to_storage_key(), normalize_extracted(field, value))
-                    })
-                    .filter(|(_, value)| !value.is_empty())
-                    .collect(),
-                matched: true,
-                invalid: Vec::new(),
-            },
-            None => NameProbeDto {
-                subject: typical_text_list_line(text).to_string(),
-                fields: Vec::new(),
-                matched: false,
-                invalid: Vec::new(),
-            },
-        };
-        Ok(TextProbeDto {
-            first,
-            tracks: tracks.len(),
-            skipped,
-        })
+        probe_text_list(mask_pattern, text)
     }
 
     /// Preview applying a transformation chain, without writing (#34).
@@ -4794,6 +4821,8 @@ impl App {
                 }
                 Err(None) => continue,
             };
+            let target =
+                tagrex_core::path_lengths::fit_destination(target).map_err(PlanError::from)?;
             if target == *path {
                 continue;
             }
@@ -4810,12 +4839,16 @@ impl App {
                 folder_extras: Vec::new(),
             };
             self.attach_sidecars(&mut change, &mut scan)?;
+            validate_preview_sidecar_lengths(&change)?;
             changes.push(change);
         }
         // Whatever else lives in a folder every track is leaving (#161). Said in
         // the description because the extras ride on another file's change, so
         // the diff has no row of their own to show.
         let carried = self.attach_folder_extras(&mut changes)?;
+        for change in &changes {
+            validate_preview_sidecar_lengths(change)?;
+        }
         let notes = match carried {
             0 => Vec::new(),
             files => vec![PlanMessage::CarryingExtras { files }],
@@ -5393,6 +5426,16 @@ impl App {
         paths: &[PathBuf],
         cover: &CoverArtDto,
     ) -> Result<PlanDto, AppError> {
+        self.preview_cover_embed_with(paths, cover, |path| Ok(TagEngine::read_covers(path)?))
+    }
+
+    /// Build the same cover plan using a caller's approved file reader.
+    pub fn preview_cover_embed_with(
+        &self,
+        paths: &[PathBuf],
+        cover: &CoverArtDto,
+        read_covers: impl Fn(&Path) -> Result<Vec<CoverArt>, AppError>,
+    ) -> Result<PlanDto, AppError> {
         let _policy = self.model_policy.enter();
         validate_inline_covers(std::slice::from_ref(cover))?;
         // Resize/recompress once, up front (#41), so every file embeds the same
@@ -5405,7 +5448,7 @@ impl App {
             )
         });
         let notes = self.unshrunk_cover_notes(new_art.iter());
-        self.preview_cover_embed_art(paths, new_art.as_ref(), notes)
+        self.preview_cover_embed_art(paths, new_art.as_ref(), notes, read_covers)
     }
 
     /// Validate the complete target set before reading or processing an image.
@@ -5427,7 +5470,9 @@ impl App {
     ) -> Result<PlanDto, AppError> {
         let _policy = self.model_policy.enter();
         self.validate_track_paths(paths)?;
-        self.preview_cover_embed_art(paths, Some(&cover.art), cover.notes)
+        self.preview_cover_embed_art(paths, Some(&cover.art), cover.notes, |path| {
+            Ok(TagEngine::read_covers(path)?)
+        })
     }
 
     fn preview_cover_embed_art(
@@ -5435,11 +5480,12 @@ impl App {
         paths: &[PathBuf],
         new_art: Option<&CoverArt>,
         notes: Vec<PlanMessage>,
+        read_covers: impl Fn(&Path) -> Result<Vec<CoverArt>, AppError>,
     ) -> Result<PlanDto, AppError> {
         let _encoding_scope = cover_encoding::Scope::new();
         let mut changes = Vec::new();
         for path in paths {
-            let old = TagEngine::read_covers(path)?;
+            let old = read_covers(path)?;
             // Front cover in, every other image left as it is (#56): a picked,
             // dropped or fetched image means "this is the cover", never "throw
             // away the back and the disc".
@@ -5610,6 +5656,24 @@ impl App {
         first_image: bool,
         replace_existing: bool,
     ) -> Result<ArtworkImportSourcesDto, AppError> {
+        self.artwork_import_sources_with(
+            paths,
+            pattern,
+            first_image,
+            replace_existing,
+            read_cover_image,
+        )
+    }
+
+    /// Use the same sibling selection rules with a caller-owned image reader.
+    pub fn artwork_import_sources_with(
+        &self,
+        paths: &[PathBuf],
+        pattern: &str,
+        first_image: bool,
+        replace_existing: bool,
+        read_image: impl Fn(&Path) -> Result<CoverArtDto, AppError>,
+    ) -> Result<ArtworkImportSourcesDto, AppError> {
         let _policy = self.model_policy.enter();
         self.validate_track_paths(paths)?; // validate the entire selection first
         let names = if first_image {
@@ -5692,7 +5756,7 @@ impl App {
             } else {
                 let at = result.assignments.len();
                 result.assignments.push(LiveCoverAssignmentDto {
-                    cover: read_cover_image(&image)?,
+                    cover: read_image(&image)?,
                     paths: Vec::new(),
                 });
                 by_image.insert(image, at);
@@ -6591,7 +6655,7 @@ impl App {
                 return Err(AppError::OutsideRoot(path.to_string_lossy().into_owned()));
             }
         }
-        trash::delete_all(paths).map_err(|err| AppError::Trash(err.to_string()))?;
+        Self::trash_validated_batch(paths)?;
         self.invalidate_query();
         // A drop-of-files session lists an explicit set rather than a folder
         // (#127), and a trashed file has to leave it — otherwise the next
@@ -6603,6 +6667,12 @@ impl App {
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect())
+    }
+
+    /// Move an already-validated selection through the operating system Trash.
+    /// The caller supplies the authority and validates the complete batch first.
+    pub fn trash_validated_batch(paths: &[PathBuf]) -> Result<(), AppError> {
+        trash::delete_all(paths).map_err(|error| AppError::Trash(error.to_string()))
     }
 
     /// Apply a previewed plan to disk and record it for undo.
@@ -6754,6 +6824,15 @@ impl App {
         Ok(BatchDto::from(&batch))
     }
 
+    /// Discard readbacks and Redo entries after another native journal writes
+    /// into this App's library under the trusted workspace mutation lock.
+    pub fn invalidate_after_external_commit(&mut self) {
+        self.invalidate_query();
+        self.read_cache.borrow_mut().clear();
+        self.redo_plans.clear();
+        self.redo_revision = self.redo_revision.wrapping_add(1);
+    }
+
     /// Where the undo journal was set aside because it was damaged, the first
     /// time it is asked after opening, and `None` after that and whenever the
     /// journal opened as it was. The history it held is gone from Undo; the file
@@ -6790,18 +6869,56 @@ impl App {
         mode: UndoMode,
         progress: &mut dyn FnMut(&ApplyProgress),
     ) -> Result<UndoReportDto, AppError> {
+        self.undo_with_receipt(batch_id, mode, None, progress)
+    }
+
+    /// Strict Undo with an operation key recorded in the native journal.
+    pub fn undo_keyed(
+        &mut self,
+        batch_id: i64,
+        key: &str,
+        mode: UndoMode,
+    ) -> Result<UndoReportDto, AppError> {
+        self.undo_with_receipt(batch_id, mode, Some(key), &mut |_| {})
+    }
+
+    pub fn undo_completed(&self, batch_id: i64, key: &str) -> Result<bool, AppError> {
+        if self.journal_was_recovered {
+            return Ok(false);
+        }
+        Ok(self.journal.undo_completed(BatchId(batch_id), key)?)
+    }
+
+    fn undo_with_receipt(
+        &mut self,
+        batch_id: i64,
+        mode: UndoMode,
+        key: Option<&str>,
+        progress: &mut dyn FnMut(&ApplyProgress),
+    ) -> Result<UndoReportDto, AppError> {
         let _policy = self.model_policy.enter();
         self.invalidate_query();
         let roots = self.allowed_roots();
         self.read_cache.borrow_mut().clear();
         let batch = self.journal.batch(BatchId(batch_id))?;
-        let report = match Executor::undo_with_mode(
-            &mut self.journal,
-            BatchId(batch_id),
-            &roots,
-            mode,
-            progress,
-        ) {
+        let result = match key {
+            Some(key) => Executor::undo_with_key_mode(
+                &mut self.journal,
+                BatchId(batch_id),
+                &roots,
+                key,
+                mode,
+                progress,
+            ),
+            None => Executor::undo_with_mode(
+                &mut self.journal,
+                BatchId(batch_id),
+                &roots,
+                mode,
+                progress,
+            ),
+        };
+        let report = match result {
             Ok(report) => report,
             Err(error) => {
                 // A failed rollback may have confirmed only part of a batch.
@@ -6835,12 +6952,40 @@ impl App {
         let _policy = self.model_policy.enter();
         self.redo_revision
     }
+    /// Native paths that Undo may change, including the renamed files.
+    pub fn undo_scope(&self, batch_id: i64) -> Result<(Vec<PathBuf>, bool), AppError> {
+        let _policy = self.model_policy.enter();
+        let batch = self.journal.batch(BatchId(batch_id))?.ok_or(
+            tagrex_core::journal::JournalError::UnknownBatch(BatchId(batch_id)),
+        )?;
+        Ok((
+            Self::history_plan_paths(&batch.plan),
+            Self::history_moves_files(&batch.plan),
+        ))
+    }
+
+    pub fn redo_moves_files(&self) -> bool {
+        self.redo_plans
+            .last()
+            .is_some_and(|(_, plan)| Self::history_moves_files(plan))
+    }
+
+    fn history_moves_files(plan: &ChangePlan) -> bool {
+        plan.changes
+            .iter()
+            .any(|change| change.rename_to.is_some() || !change.sidecar_renames.is_empty())
+    }
+
     /// Native paths touched by the current top entry, for adapter grant checks.
     pub fn redo_scope(&self) -> Vec<PathBuf> {
         let _policy = self.model_policy.enter();
         let Some((_, plan)) = self.redo_plans.last() else {
             return Vec::new();
         };
+        Self::history_plan_paths(plan)
+    }
+
+    fn history_plan_paths(plan: &ChangePlan) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         for change in &plan.changes {
             paths.push(change.path.clone());
@@ -7075,6 +7220,47 @@ impl App {
             })
             .collect();
 
+        Ok(Self::align_track_evidence(&locals, tracks))
+    }
+
+    /// Match one selection on the server, including tracks approved through
+    /// different folders. The desktop and helper share the same matcher.
+    pub fn align_track_rows(
+        rows: &[TrackDto],
+        tracks: &[ImportTrackDto],
+    ) -> Vec<Option<AlignMatchDto>> {
+        let locals = rows
+            .iter()
+            .map(|row| {
+                let title = row
+                    .tags
+                    .get("title")
+                    .filter(|title| !title.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Path::new(&row.path)
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    });
+                (
+                    title,
+                    row.tags.get("artist").cloned().unwrap_or_default(),
+                    row.duration_secs.filter(|secs| *secs > 0),
+                    row.tags
+                        .get("isrc")
+                        .filter(|code| !code.is_empty())
+                        .cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Self::align_track_evidence(&locals, tracks)
+    }
+
+    fn align_track_evidence(
+        locals: &[(String, String, Option<u64>, Option<String>)],
+        tracks: &[ImportTrackDto],
+    ) -> Vec<Option<AlignMatchDto>> {
         let offset = import_matching::common_offset(
             &locals.iter().map(|local| local.2).collect::<Vec<_>>(),
             &tracks
@@ -7135,11 +7321,11 @@ impl App {
                 matching::DURATION_SEQUENCE_TOLERANCE_SECS,
             );
             if by_duration.iter().flatten().count() > content_hits {
-                return Ok(annotate(by_duration));
+                return annotate(by_duration);
             }
         }
         fill_by_length(&mut by_content, &local_refs, &candidate_refs);
-        Ok(annotate(by_content))
+        annotate(by_content)
     }
 
     /// Read-only duration evidence before an import. A frontend confirmation
@@ -7161,6 +7347,36 @@ impl App {
                     .filter(|secs| *secs > 0)
             })
             .collect::<Vec<_>>();
+        Ok(Self::import_order_from_evidence(
+            &files,
+            tracks,
+            release_tracks,
+            |index| paths[index].to_string_lossy().into_owned(),
+        ))
+    }
+
+    /// Evaluate one ordered selection without resetting the duration sequence
+    /// at each approved library boundary.
+    pub fn import_order_from_rows(
+        rows: &[TrackDto],
+        tracks: &[ImportTrackDto],
+        release_tracks: &[ImportTrackDto],
+    ) -> Option<ImportOrderProposalDto> {
+        let files = rows
+            .iter()
+            .map(|row| row.duration_secs.filter(|secs| *secs > 0))
+            .collect::<Vec<_>>();
+        Self::import_order_from_evidence(&files, tracks, release_tracks, |index| {
+            rows[index].path.clone()
+        })
+    }
+
+    fn import_order_from_evidence(
+        files: &[Option<u64>],
+        tracks: &[ImportTrackDto],
+        release_tracks: &[ImportTrackDto],
+        path: impl Fn(usize) -> String,
+    ) -> Option<ImportOrderProposalDto> {
         let listed = tracks
             .iter()
             .map(|track| track.duration_secs)
@@ -7169,16 +7385,13 @@ impl App {
             .iter()
             .map(|track| track.duration_secs)
             .collect::<Vec<_>>();
-        Ok(import_matching::order_proposal(&files, &listed, &all).map(
+        import_matching::order_proposal(files, &listed, &all).map(
             |(order, contradicted, offset_secs)| ImportOrderProposalDto {
-                order: order
-                    .into_iter()
-                    .map(|j| paths[j].to_string_lossy().into_owned())
-                    .collect(),
+                order: order.into_iter().map(path).collect(),
                 contradicted,
                 offset_secs,
             },
-        ))
+        )
     }
 
     /// Render `pattern` over `paths` for a mask-defined table column (#150) —
@@ -7301,15 +7514,59 @@ impl App {
         selection: &ImportSelectionDto,
         vinyl_sides_to_disc: bool,
     ) -> Result<PlanDto, AppError> {
+        self.preview_import_at(paths, selection, vinyl_sides_to_disc, None)
+    }
+
+    /// Preview one workspace's portion of a release import without losing
+    /// the release order used for missing track numbers and bare vinyl sides.
+    pub fn preview_import_at(
+        &self,
+        paths: &[PathBuf],
+        selection: &ImportSelectionDto,
+        vinyl_sides_to_disc: bool,
+        indices: Option<&[usize]>,
+    ) -> Result<PlanDto, AppError> {
         let _policy = self.model_policy.enter();
         let _encoding_scope = cover_encoding::Scope::new();
         let mut changes = Vec::new();
-        // Per-side running track number, used only for vinyl positions that carry
-        // a side but no digit ("B" = the single track on side B): each side (disc)
-        // restarts at 1, in the order the tracks are imported.
-        let mut side_track_counters: std::collections::HashMap<u32, u32> =
-            std::collections::HashMap::new();
+        if indices.is_some_and(|indices| {
+            indices.len() != paths.len()
+                || indices
+                    .last()
+                    .is_some_and(|last| *last >= selection.tracks.len())
+                || indices.windows(2).any(|pair| pair[0] >= pair[1])
+        }) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Release track mapping does not match the selected files",
+            )
+            .into());
+        }
+        // Bare vinyl sides count over the original ordered release selection.
+        let mut side_counters = HashMap::<u32, u32>::new();
+        let positions = selection
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| {
+                let disc = vinyl_sides_to_disc
+                    .then(|| side_disc_from_position(&track.position))
+                    .flatten();
+                let number = track_number_from_position(&track.position).unwrap_or_else(|| {
+                    if let Some(disc) = disc {
+                        let counter = side_counters.entry(disc).or_insert(0);
+                        *counter += 1;
+                        counter.to_string()
+                    } else {
+                        (index + 1).to_string()
+                    }
+                });
+                (disc, number)
+            })
+            .collect::<Vec<_>>();
+
         for (index, path) in paths.iter().enumerate() {
+            let index = indices.map_or(index, |indices| indices[index]);
             if !selection.tracks.is_empty() && index >= selection.tracks.len() {
                 continue;
             }
@@ -7354,6 +7611,7 @@ impl App {
                 (TagField::MediaType, non_empty(selection.media_type.clone())),
             ];
             if let Some(track) = selection.tracks.get(index) {
+                let (side_disc, position_number) = &positions[index];
                 let artist = non_empty(Some(track.artist.clone()))
                     .or_else(|| non_empty(selection.album_artist.clone()));
                 desired.push((TagField::Title, non_empty(Some(track.title.clone()))));
@@ -7374,11 +7632,6 @@ impl App {
                 // number restarts per side. This is an explicit per-import opt-in,
                 // so it overwrites a disc (a file's default "disc 1" must not
                 // block side B becoming disc 2).
-                let side_disc = if vinyl_sides_to_disc {
-                    side_disc_from_position(&track.position)
-                } else {
-                    None
-                };
                 // The position itself as the track number (#642), when the setting
                 // asks for it and the file can hold one; the number the standard
                 // asks for is the default. Sides to discs, an instruction for
@@ -7389,20 +7642,6 @@ impl App {
                         is_vinyl_position(position)
                             && is_writable_value_at(path, &TagField::TrackNumber, position)
                     });
-                let position_number = match side_disc {
-                    // Digits in the position are already per-side ("A1" -> 1);
-                    // a bare side ("B") has none, so take the next per-side number.
-                    Some(disc) => {
-                        track_number_from_position(&track.position).unwrap_or_else(|| {
-                            let counter = side_track_counters.entry(disc).or_insert(0);
-                            *counter += 1;
-                            counter.to_string()
-                        })
-                    }
-                    // Not a vinyl side: the position's number, else the row index.
-                    None => track_number_from_position(&track.position)
-                        .unwrap_or_else(|| (index + 1).to_string()),
-                };
 
                 // Track number: leave the file's existing number alone when it
                 // already means the same thing (an aligned "01" isn't reformatted
@@ -7422,7 +7661,7 @@ impl App {
                     None => current_number.as_deref() == Some(position_number.as_str()),
                 };
                 if !unchanged {
-                    let number = verbatim_position.map_or(position_number, str::to_string);
+                    let number = verbatim_position.unwrap_or(position_number).to_owned();
                     desired.push((TagField::TrackNumber, Some(number)));
                 }
                 // Disc number, in precedence order (#146):
@@ -7823,28 +8062,27 @@ fn is_import_image(path: &Path) -> bool {
         })
 }
 
+/// Rank the supported cover names consistently in Local and SSH inspectors.
+pub fn external_cover_rank(path: &Path) -> Option<usize> {
+    let stem = path.file_stem()?.to_str()?;
+    let extension = path.extension()?.to_str()?;
+    if !["jpg", "jpeg", "png"]
+        .iter()
+        .any(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        return None;
+    }
+    ["cover", "folder", "front"]
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(stem))
+}
+
 fn external_cover_in(dir: &Path) -> Option<PathBuf> {
-    const PREFERRED: [&str; 3] = ["cover", "folder", "front"];
-    const EXTS: [&str; 3] = ["jpg", "jpeg", "png"];
     let mut best: Option<(usize, PathBuf)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        let (Some(stem), Some(ext)) = (stem, ext) else {
-            continue;
-        };
-        if !EXTS.contains(&ext.as_str()) {
-            continue;
-        }
-        if let Some(rank) = PREFERRED.iter().position(|p| *p == stem) {
-            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+        if let Some(rank) = external_cover_rank(&path) {
+            if best.as_ref().is_none_or(|(current, _)| rank < *current) {
                 best = Some((rank, path));
             }
         }
@@ -7951,15 +8189,41 @@ pub fn publish_confined_outputs(
 /// embedding arbitrary bytes.
 pub fn read_cover_image(path: &Path) -> Result<CoverArtDto, AppError> {
     let art = read_cover_image_art(path)?;
-    Ok(CoverArtDto {
+    Ok(image_dto(art.mime, &art.data))
+}
+
+/// Make a cover from an already-open image with a bounded read.
+pub fn read_cover_image_held(
+    path: &Path,
+    file: std::fs::File,
+    max_bytes: u64,
+) -> Result<CoverArtDto, AppError> {
+    use std::io::Read;
+    let mime = mime_for_image_path(path)
+        .ok_or_else(|| AppError::NotAnImage(path.display().to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Artwork is empty or exceeds the allowed size",
+        )
+        .into());
+    }
+    Ok(image_dto(mime.to_owned(), &bytes))
+}
+
+fn image_dto(mime: String, bytes: &[u8]) -> CoverArtDto {
+    CoverArtDto {
         data_ref: None,
-        mime: art.mime,
-        kind: art.kind.to_storage_key().to_string(),
+        mime,
+        kind: CoverKind::Front.to_storage_key().to_string(),
         data_base64: base64::engine::general_purpose::STANDARD
-            .encode(&art.data)
+            .encode(bytes)
             .into(),
         ..CoverArtDto::default()
-    })
+    }
 }
 
 /// The tracks of a text list (#61): its lines, trimmed, without the blank
@@ -7967,10 +8231,11 @@ pub fn read_cover_image(path: &Path) -> Result<CoverArtDto, AppError> {
 /// is never a track — counting it would pair every later line with the wrong
 /// file.
 pub fn text_list_lines(text: &str) -> Vec<&str> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect()
+    nonempty_text_list_lines(text).collect()
+}
+
+fn nonempty_text_list_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|line| !line.is_empty())
 }
 
 /// A FROM TEXT mask with `\t` read as a tab (#61). A tracklist copied from a
@@ -8351,15 +8616,25 @@ fn text_list_tracks<'a>(
     text: &'a str,
 ) -> Result<(Vec<TextTrack<'a>>, usize), AppError> {
     let mut tracks = Vec::new();
+    let skipped = visit_text_list_tracks(mask, text, |track| tracks.push(track))?;
+    Ok((tracks, skipped))
+}
+
+fn visit_text_list_tracks<'a>(
+    mask: &Mask,
+    text: &'a str,
+    mut visit: impl FnMut(TextTrack<'a>),
+) -> Result<usize, AppError> {
     let mut skipped = 0;
-    for line in text_list_lines(text) {
+    for line in nonempty_text_list_lines(text) {
+        preview_context::check()?;
         match mask.extract(line) {
-            Ok(tags) => tracks.push((line, tags)),
+            Ok(tags) => visit((line, tags)),
             Err(MaskError::NoMatch) => skipped += 1,
             Err(err) => return Err(err.into()),
         }
     }
-    Ok((tracks, skipped))
+    Ok(skipped)
 }
 
 /// The largest text list [`read_text_list`] reads. A tracklist is a few
@@ -8884,7 +9159,8 @@ fn image_basename(index: usize) -> String {
     }
 }
 
-fn extension_for_mime(mime: &str) -> String {
+/// Choose the safe file extension shared by local and SSH artwork exports.
+pub fn extension_for_mime(mime: &str) -> String {
     match mime.trim().to_ascii_lowercase().as_str() {
         "image/jpeg" | "image/jpg" => "jpg".to_string(),
         "image/png" => "png".to_string(),
@@ -9185,6 +9461,12 @@ impl PlanDto {
             covers: self.resolve_covers(&block.covers, decoded, inline),
         }
     }
+    /// Decode a server-produced DTO for the shared native executor.
+    pub fn validated_change_plan(&self) -> Result<ChangePlan, AppError> {
+        self.validate_cover_assets()?;
+        Ok(self.to_change_plan())
+    }
+
     fn to_change_plan(&self) -> ChangePlan {
         let inline = InlineArtworkPool::default();
         let decoded: Vec<std::sync::Arc<[u8]>> = self
@@ -15199,6 +15481,57 @@ mod tests {
     }
 
     #[test]
+    fn partial_workspace_import_keeps_the_full_release_numbering() {
+        let dir = TempDir::new("import-workspace-order");
+        let paths = (0..4)
+            .map(|index| dir.tagged_flac(&format!("{index}.flac"), "Old artist", "Old title"))
+            .collect::<Vec<_>>();
+        let app = open_app(&dir);
+        let selection = ImportSelectionDto {
+            album: Some("One release".into()),
+            tracks: ["", "", "B", "B"]
+                .iter()
+                .enumerate()
+                .map(|(index, position)| ImportTrackDto {
+                    position: (*position).to_owned(),
+                    disc: None,
+                    artist: "Artist".into(),
+                    title: format!("Track {}", index + 1),
+                    duration_secs: None,
+                    isrc: None,
+                    bpm: None,
+                    key: None,
+                })
+                .collect(),
+            ..ImportSelectionDto::default()
+        };
+        let full = app.preview_import(&paths, &selection, true).unwrap();
+        let subset = app
+            .preview_import_at(
+                &[paths[1].clone(), paths[3].clone()],
+                &selection,
+                true,
+                Some(&[1, 3]),
+            )
+            .unwrap();
+        assert_eq!(
+            subset.changes,
+            [full.changes[1].clone(), full.changes[3].clone()]
+        );
+        for change in subset.changes {
+            let number = change
+                .tag_changes
+                .iter()
+                .find(|field| field.field == "track")
+                .unwrap();
+            assert_eq!(number.new.as_deref(), Some("2"));
+        }
+        assert!(app
+            .preview_import_at(&paths, &selection, true, Some(&[0, 1, 2, 4]))
+            .is_err());
+    }
+
+    #[test]
     fn auto_align_sees_past_an_artist_prefix_and_dotted_initials() {
         let dir = TempDir::new("align-prefix");
         let file = |name: &str| {
@@ -18740,6 +19073,60 @@ mod tests {
             Some("Elsewhere")
         );
         assert!(app.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tag_edit_and_undo_keep_a_max_length_portable_filename() {
+        let dir = TempDir::new("tag-long-leaf");
+        let name = format!("{}.flac", "é".repeat(125));
+        assert_eq!(name.len(), 255);
+        let track = dir.tagged_flac(&name, "Original", "Title");
+        let mut app = open_app(&dir);
+        let plan = app
+            .preview_tag_edits(&[TagEditDto {
+                path: track.to_string_lossy().into_owned(),
+                field: "artist".into(),
+                value: Some("Edited".into()),
+            }])
+            .unwrap();
+        assert!(plan.changes[0].rename_to.is_none());
+        let artist = || TagEngine::read(&track).unwrap().tags[&TagField::Artist].clone();
+        let batch = app.apply(&plan).unwrap();
+        assert_eq!(artist(), "Edited");
+        app.undo(batch.id).unwrap();
+        assert_eq!(artist(), "Original");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_preview_fits_the_leaf_to_the_available_full_path() {
+        let dir = TempDir::new("preview-long-path");
+        let title = "é".repeat(125);
+        let track = dir.tagged_flac("song.flac", "Artist", &title);
+        let mut destination = dir.0.clone();
+        while destination.as_os_str().len() < 4000 {
+            let remaining = 4000 - destination.as_os_str().len();
+            destination.push("d".repeat(remaining.saturating_sub(1).clamp(1, 240)));
+        }
+        std::fs::create_dir_all(&destination).unwrap();
+        let app = open_app(&dir);
+        let plan = app
+            .preview_move(
+                "%title%",
+                std::slice::from_ref(&track),
+                Some(destination.as_path()),
+                false,
+                false,
+            )
+            .unwrap();
+        let target = Path::new(plan.changes[0].rename_to.as_deref().unwrap());
+        assert_eq!(target.parent(), Some(destination.as_path()));
+        assert_eq!(target.extension().unwrap(), "flac");
+        let stem = target.file_stem().unwrap().to_str().unwrap();
+        assert!(title.starts_with(stem));
+        assert!(stem.len() < title.len());
+        assert!(track.exists());
+        assert!(!target.exists());
     }
 
     /// The names a rename proposes for titles Windows and FAT refuse are the

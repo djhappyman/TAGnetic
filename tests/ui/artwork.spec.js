@@ -141,7 +141,7 @@ test('production editor opens the Svelte picker directly from release artwork', 
   await expect(crumbs).not.toContainText('Belgium');
   await expect(crumbs).not.toContainText('1996');
   await expect(crumbs).not.toContainText('Vinyl');
-  await expect(card).toHaveAttribute('aria-expanded', 'false');
+  await expect(card.locator('.release-head')).toHaveAttribute('aria-expanded', 'false');
   await tile(page, 2).click(); await expect(cta(page)).toBeEnabled();
   await surface(page).click();
   await dialog(page).getByRole('button', { name: 'Rotate right', exact: true }).click();

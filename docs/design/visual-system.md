@@ -129,10 +129,13 @@ counts describe pending field edits, not enabled presets or rule executions.
 Clear never erases file tags. Preview and Apply sit together in the footer;
 Apply is the sole primary save action and names its actual file scope.
 
-Files and Staged use the same virtualized table, columns and grouping. Compact
-browser-style tabs have a darker inactive fill; the active tab joins the rounded
-folder bar, with an 8px gap before the table. Files retains its ordinary readable
-rows. Staged lists every pending file regardless of the Files filter, keeps
+Files and Staged use the same virtualized table, columns and grouping. Folder
+tabs sit on the left. Their full labels can extend into a horizontal scroll
+strip. The rounded active tab joins the folder bar, with an 8px gap before the
+table. The floating plus button opens an empty tab. Staged mirrors the folder
+tabs at the far right of the same rail. Inactive tabs remain transparent.
+Files retains its ordinary
+readable rows. Staged lists every pending file regardless of the Files filter, keeps
 old/new comparison on, and dims only unchanged cells. Switching tabs preserves
 selection, drafts and each view's scroll position. Returning a staged tag cell
 to its on-disk value removes that proposal after editing finishes, so the row

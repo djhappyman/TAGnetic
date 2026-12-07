@@ -734,3 +734,24 @@ body button.settings-search-clear:focus-visible { outline:2px solid var(--accent
   .workarea[data-pane="inspector"] .mode-col,
   .panel-help[open] > p { animation: none; }
 }
+
+
+#remote-source-address {
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--field-ghost);
+  font-size: var(--type-help-size);
+}
+
+
+@media (prefers-reduced-motion: no-preference) {
+  .reading-remote-folder > .ico { animation: remote-folder-reading 1.3s ease-in-out infinite alternate; }
+}
+
+@keyframes remote-folder-reading {
+  from { opacity: .5; }
+  to { opacity: 1; }
+}

@@ -46,8 +46,116 @@ jobs:
           RELEASE_PRERELEASE: ${{ inputs.prerelease }}
         run: node tools/personal-release.mjs plan
 
-  build:
+  build-ssh-helpers:
     needs: plan
+    name: SSH helper ${{ matrix.host }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux
+            arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - host: linux
+            arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - host: macos
+            arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - host: macos
+            arch: aarch64
+            target: aarch64-apple-darwin
+            runner: macos-15
+          - host: windows
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - host: windows
+            arch: aarch64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    env:
+      HELPER_NAME: tagnetic-remote-${{ matrix.host }}-${{ matrix.arch }}
+      HELPER_TARGET: ${{ matrix.target }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache SSH helper build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ssh-helper-${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build and verify Unix SSH helper
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          # Use musl's headers for C dependencies and let Rust link against its
+          # bundled static runtime without the GCC wrapper adding an interpreter.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --locked --release -p tagnetic-remote --target "$HELPER_TARGET"
+          binary="target/$HELPER_TARGET/release/tagnetic-remote"
+          test "$("$binary" version)" = "$RELEASE_VERSION"
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            program_headers=$(readelf -l "$binary")
+            dynamic_section=$(readelf -d "$binary")
+            if [[ "$program_headers" == *INTERP* || "$dynamic_section" == *NEEDED* ]]; then
+              echo 'The Linux SSH helper must run without shared libraries.' >&2
+              exit 1
+            fi
+          fi
+          mkdir -p ssh-helper
+          install -m 755 "$binary" "ssh-helper/$HELPER_NAME"
+
+      - name: Build and verify Windows SSH helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --locked --release -p tagnetic-remote --target $env:HELPER_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = "target/$env:HELPER_TARGET/release/tagnetic-remote.exe"
+          $version = & $binary version
+          if ($LASTEXITCODE -ne 0 -or $version -ne $env:RELEASE_VERSION) {
+            throw 'The bundled Windows SSH helper could not report the release version.'
+          }
+          New-Item -ItemType Directory -Path ssh-helper | Out-Null
+          Copy-Item -LiteralPath $binary -Destination "ssh-helper/${env:HELPER_NAME}.exe"
+
+      - name: Upload SSH helper artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ssh-helper-${{ matrix.host }}-${{ matrix.arch }}
+          if-no-files-found: error
+          path: ssh-helper/${{ env.HELPER_NAME }}${{ runner.os == 'Windows' && '.exe' || '' }}
+
+  build:
+    needs: [plan, build-ssh-helpers]
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -116,10 +224,18 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
+      - name: Download all bundled SSH helpers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ssh-helper-*
+          path: .release-ssh-helpers
+          merge-multiple: true
+
       # Personal builds have no updater service or updater signing key.
       - name: Build the app bundle
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          TAGNETIC_REMOTE_ASSETS: ${{ github.workspace }}/.release-ssh-helpers
         run: cargo tauri build --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- --locked
 
       - name: Upload bundles as artifacts

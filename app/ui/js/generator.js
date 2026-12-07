@@ -1,3 +1,4 @@
+import { isRemoteWorkspaceActive, prepareRemoteDraft } from './workspace-source.js';
 import { createTransformationWorkbench } from './transformation-workbench.js';
 import { nativeLiveFields, nativeRecompute, hasLiveInputs, hasStructuralLiveInputs, isLiveImportBusy, liveInputs, liveInputRevision, hasInvalidLiveFields, hasInvalidPreview, optimisticLivePlan } from "./live-preview.js";
 // The GENERATOR mode (#143 split it out of app.js).
@@ -467,26 +468,39 @@ async function splitVinylSides() {
     return;
   }
   let changed = 0;
+  const entries = [];
+  const locked = new Set(lockedFieldKeys());
   for (const path of paths) {
     const raw = currentFieldValue(path, "track");
     const parsed = parseVinylPosition(raw);
     if (!parsed) continue;
-    if (!edits.has(path)) edits.set(path, new Map());
-    const fields = edits.get(path);
-    fields.set("track", parsed.track ?? "1");
-    fields.set("disc", parsed.disc);
-    // Keep the raw side position (A1, B2) verbatim in POSITION — the same tag an
-    // online import fills (#352) — so %position% renaming works for hand-split
-    // files too (#353). Only side values reach here, never a bare ordinal.
-    fields.set("custom:POSITION", raw.trim());
-    changed += 1;
+    // Keep the original vinyl position available to renaming masks.
+    const parts = [["track", parsed.track ?? "1"], ["disc", parsed.disc], ["custom:POSITION", raw.trim()]];
+    const allowed = parts.filter(([field]) => !locked.has(field));
+    if (allowed.length) changed += 1;
+    entries.push(...allowed.map(([field, value]) => ({path, field, value})));
   }
   if (changed === 0) {
     toast(t("generator.noSides"));
     return;
   }
-  hooks.renderTracks();
-  await hooks.previewEdits();
+  if (isRemoteWorkspaceActive()) {
+    try {
+      await prepareRemoteDraft('draft.create', {
+        paths:[...new Set(entries.map(entry => entry.path))], edits:entries,
+      });
+    } catch (error) {
+      toast(error?.message ?? String(error), true);
+      return;
+    }
+  } else {
+    for (const {path, field, value} of entries) {
+      if (!edits.has(path)) edits.set(path, new Map());
+      edits.get(path).set(field, value);
+    }
+    hooks.renderTracks();
+    await hooks.previewEdits();
+  }
   toast(t("toast.splitSides", { positions: tn("unit.vinylPosition", changed) }));
 }
 
@@ -510,6 +524,14 @@ async function previewTransform() {
     // Reported from the plan just built, not from the staged one (#145): an
     // empty plan makes renderPreview leave the diff state, which clears the
     // staged plan out from under the message below.
+    if (isRemoteWorkspaceActive()) {
+      const scope = wasStaged ? previewPlan.changes.map(change => change.path) : paths;
+      const plan = await prepareRemoteDraft('draft.transform', {paths:scope, groups});
+      toast(plan?.changes.length
+        ? t('toast.previewing', {files:tn('unit.file', plan.changes.length)})
+        : nothingChanged(wasStaged, 'subject.theseGroups'), !plan?.changes.length);
+      return;
+    }
     const plan = wasStaged
       ? await invoke("preview_transform_over_plan", { plan: previewPlan, groups })
       : await invoke("preview_transform_groups", { paths, groups });

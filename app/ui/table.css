@@ -137,42 +137,101 @@ body.staged-view #tracks tbody tr[data-path] > td.file:not(.dirty),
 body.staged-view #tracks tbody tr[data-path] > td.position-cell { color:var(--muted); opacity:.65; }
 body.staged-view #tracks tbody tr[data-path] > td:is(.dirty,.error) { opacity:1; }
 
-/* The selected view sits on a bookmark with the same fill as the folder field. */
+/* Folder tabs share the address bar’s surface through rounded shoulders. */
 body .files-col .file-view-tabs {
   display:flex; align-items:end; flex:none; gap:4px; height:36px;
-  padding:4px 8px 0; background:var(--panel);
+  padding-block:4px 0;
+  padding-inline:var(--folder-tab-bar-edge) calc(var(--folder-tab-bar-edge) + var(--folder-tab-foot));
+  background:var(--panel);
 }
-body .files-col .file-view-tabs button[data-slot='button'] {
-  position:relative; display:flex; justify-content:flex-start; gap:8px;
-  flex:0 0 auto; width:max-content; max-width:none; min-width:116px; white-space:nowrap;
-  height:32px; min-height:32px; padding:0 14px;
-  border:0; border-radius:var(--r-compact); box-shadow:none;
+:is(.file-view-tabs, .remote-tab-strip) {
+  --folder-tab-crest:var(--r-inset);
+  --folder-tab-foot:var(--r-compact);
+  --folder-tab-bar-edge:calc(var(--r-control) + 2px);
+  position:relative; isolation:isolate; overflow:clip;
+}
+:is(.folder-tab-strip, .remote-tab-list) {
+  display:flex; align-items:end; gap:2px; min-width:0;
+  padding-inline:var(--folder-tab-foot); scroll-padding-inline:var(--folder-tab-foot);
+  overflow:auto hidden; scrollbar-width:none;
+}
+:is(.folder-tab-strip, .remote-tab-list)::-webkit-scrollbar { display:none; }
+body .files-col .folder-tab-strip { flex:0 1 auto; }
+.folder-tab-item { display:flex; align-items:center; flex:none; position:relative; min-inline-size:0; }
+.folder-tab-item[data-empty] .files-tab-counts { display:none; }
+.folder-tab-enter { animation:folder-tab-enter 220ms cubic-bezier(.2,.8,.2,1) both; }
+@keyframes folder-tab-enter {
+  from { max-inline-size:0; opacity:0; transform:translateX(-4px); overflow:clip; }
+  to { max-inline-size:14rem; opacity:1; transform:translateX(0); overflow:visible; }
+}
+.folder-tab-panel { view-transition-name:folder-tab-panel; }
+:root.folder-tab-crossfade::view-transition { pointer-events:none; }
+:root.folder-tab-crossfade::view-transition-group(root),
+:root.folder-tab-crossfade::view-transition-old(root),
+:root.folder-tab-crossfade::view-transition-new(root) { animation:none; }
+:root.folder-tab-crossfade::view-transition-old(root) { opacity:0; }
+:root.folder-tab-crossfade::view-transition-group(folder-tab-panel),
+:root.folder-tab-crossfade::view-transition-old(folder-tab-panel),
+:root.folder-tab-crossfade::view-transition-new(folder-tab-panel) { animation-duration:180ms; animation-timing-function:ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .folder-tab-enter { animation:none; overflow:visible; }
+}
+body .files-col .file-view-tabs button:is(#folder-tab-add,.folder-tab-close) {
+  display:grid; place-items:center; flex:none; width:28px; min-width:28px; height:28px; min-height:28px; padding:0; border:0;
+}
+body .files-col #folder-tab-add {
+  position:relative; z-index:2; align-self:center; margin-inline-end:var(--sp-2); border-radius:var(--r-circle);
+  background:transparent; box-shadow:none; color:var(--muted);
+}
+body .files-col #folder-tab-add:is(:hover,:focus-visible) { background:var(--row-hover); color:var(--text); }
+body .files-col .staged-view-tab { margin-inline-start:auto; }
+body .files-col .folder-tab-close { position:absolute; z-index:2; inset-inline-end:4px; color:var(--muted); border-radius:var(--r-circle); background:transparent; }
+body .files-col .folder-tab-close:is(:hover,:focus-visible) { color:var(--text); background:var(--panel); }
+body .files-col .folder-tab-close .ico { width:14px; height:14px; }
+body button[data-slot='button'].folder-tab-button {
+  position:relative; z-index:1; display:flex; align-items:center; justify-content:flex-start; gap:8px;
+  flex:none; inline-size:max-content; max-inline-size:none; min-inline-size:116px; white-space:nowrap;
+  height:32px; min-height:32px; padding-inline-start:14px;
+  border:0; border-radius:0; box-shadow:none;
   background:transparent; color:var(--muted);
+  transition:color 120ms ease-out;
   font-family:var(--font-ui); font-size:var(--type-body-size); font-weight:var(--fw-medium);
 }
-body .files-col .file-view-tabs button[data-slot='button'][aria-selected='true'] {
-  z-index:1; border-radius:var(--r-control) var(--r-control) 0 0; background:var(--bg); color:var(--text);
+body .folder-tab-item button.folder-tab-button { padding-inline-end:36px; }
+body .folder-tab-item[data-empty] button.folder-tab-button,
+body button.folder-tab-button[data-new-tab] { min-inline-size:144px; }
+body button.folder-tab-button[hidden] { display:none; }
+body button.folder-tab-button:hover:not([aria-selected='true']) { background:transparent; color:var(--text); }
+body button[data-slot='button'].folder-tab-button[aria-selected='true'] {
+  border-radius:var(--folder-tab-crest) var(--folder-tab-crest) 0 0; background:var(--bg); color:var(--text);
 }
-body .files-col .file-view-tabs button[aria-selected='true']::before,
-body .files-col .file-view-tabs button[aria-selected='true']::after {
-  content:''; position:absolute; bottom:0; width:var(--r-compact); height:var(--r-compact); pointer-events:none;
+.folder-tab-item:has(.folder-tab-button[aria-selected='true']) { z-index:1; }
+.folder-tab-indicator {
+  position:absolute; z-index:0; left:0; bottom:0; height:32px;
+  border-radius:var(--folder-tab-crest) var(--folder-tab-crest) 0 0;
+  background:var(--bg); pointer-events:none;
 }
-body .files-col .file-view-tabs button[aria-selected='true']::before {
-  right:100%; background:radial-gradient(circle at 0 0, transparent calc(var(--r-compact) - .5px), var(--bg) var(--r-compact));
+:is(button.folder-tab-button[aria-selected='true'], .folder-tab-indicator)::before,
+:is(button.folder-tab-button[aria-selected='true'], .folder-tab-indicator)::after {
+  content:''; position:absolute; bottom:0; width:var(--folder-tab-foot); height:var(--folder-tab-foot); pointer-events:none;
 }
-body .files-col .file-view-tabs button[aria-selected='true']::after {
-  left:100%; background:radial-gradient(circle at 100% 0, transparent calc(var(--r-compact) - .5px), var(--bg) var(--r-compact));
+:is(button.folder-tab-button[aria-selected='true'], .folder-tab-indicator)::before {
+  right:100%; background:radial-gradient(circle at top left, transparent calc(var(--folder-tab-foot) - .5px), var(--bg) var(--folder-tab-foot));
 }
-body .files-col .file-view-tabs button[data-slot='button']:hover:not([aria-selected='true']) { background:transparent; color:var(--text); }
-body .files-col .file-view-tabs button[data-slot='button']:focus-visible { outline:2px solid var(--accent); outline-offset:-4px; }
+:is(button.folder-tab-button[aria-selected='true'], .folder-tab-indicator)::after {
+  left:100%; background:radial-gradient(circle at top right, transparent calc(var(--folder-tab-foot) - .5px), var(--bg) var(--folder-tab-foot));
+}
+body .folder-tab-sliding button.folder-tab-button[aria-selected='true'] { background:transparent; }
+.folder-tab-sliding button.folder-tab-button[aria-selected='true']::before,
+.folder-tab-sliding button.folder-tab-button[aria-selected='true']::after { visibility:hidden; }
+body button.folder-tab-button:focus-visible { outline:2px solid var(--accent); outline-offset:-4px; }
 body .files-col:has(.file-view-tabs) .library-header { margin:0; padding:0 0 var(--sp-2); background:var(--panel); border-radius:0; }
 body .files-col:has(.file-view-tabs) .library-header #root-field { border-radius:var(--r-control); background:var(--bg); }
-body .files-col .staged-tab-count { margin-left:auto; font-size:var(--type-help-size); color:var(--muted); font-variant-numeric:tabular-nums; }
+body .files-col .staged-tab-count { font-size:var(--type-help-size); color:var(--muted); font-variant-numeric:tabular-nums; }
+body .files-col .staged-tab-count:empty { display:none; }
 
 /* Tabs show only their file count; selection belongs to the floating summary. */
 body .files-col .files-tab-counts { display:inline-flex; align-items:center; gap:2px; margin-left:auto; color:var(--muted); font-size:var(--type-help-size); font-variant-numeric:tabular-nums; }
-body .files-col .file-view-tabs { overflow-x:auto; scrollbar-width:none; }
-body .files-col .file-view-tabs::-webkit-scrollbar { display:none; }
 
 /* Overlay the table without moving its edges, player or Apply footer. */
 body .table-selection-summary { position:absolute; z-index:15; contain:layout; box-sizing:border-box; inset-inline-start:50%; bottom:16px; transform:translateX(-50%); display:flex; align-items:center; gap:var(--sp-2); width:max-content; max-width:calc(100% - 32px); min-height:36px; padding:var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3); border:1px solid var(--workbench-seam); border-radius:var(--r-pill); background:var(--panel); color:var(--text); box-shadow:0 4px 16px rgb(0 0 0 / .2); font-size:var(--text-xs); line-height:1.4; }

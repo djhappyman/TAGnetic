@@ -88,6 +88,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition{name:"files.field".into(),description:"Explicit bounded Unicode chunks of one saved tag (for large lyrics/comments).".into(),input_schema:schema("selection paths field offset limit")},
         ToolDefinition{name:"ui.present".into(),description:"Present an existing application tab or owned draft; typed desktop actions only.".into(),input_schema:schema("module path draft principal_id")},
         ToolDefinition{name:"ui.preferences".into(),description:"Read/set supported desktop view preferences without arbitrary JS or shell execution.".into(),input_schema:schema("theme palette value_font table_font_px")},
+        ToolDefinition{name:"ssh.workspace".into(),description:"Inspect the SSH library approved when this agent was paired, page/query server tracks, or prepare tag edits for the shared Staged view. Start with action status, then include the returned scope for snapshot, page, query, read, release, staging or stage_tags. Use release with request.handle to free an owned SSH snapshot. This tool never applies changes.".into(),input_schema:schema("action scope request")},
         ToolDefinition{name:"handles.release".into(),description:"Release an owned snapshot, selection, artwork, release or image handle.".into(),input_schema:schema("handle")},
     ]);
     tools

@@ -4,6 +4,7 @@
   import { Button } from '$lib/components/ui/button/index.js';
   import * as Dialog from '$lib/components/ui/dialog/index.js';
   import { sessionRoot, tracks } from '../js/state.js';
+  import { currentRemoteSource, isRemoteWorkspaceActive } from '../js/workspace-source.js';
   import { mcpInstallCommand, mcpCheckCommand, mcpPairingGrant } from '../js/mcp-install.js';
   let invoke: typeof import('../js/invoke.js').invoke;
   type Review = { draft: string; description?: string; files: number; next_offset?: number; changes: { path: string; rename_to?: string; tags?: { field: string; old?: string; new?: string }[]; artwork?: { old_count: number; new_count: number } }[] };
@@ -20,6 +21,10 @@
   let busy = $state(false);
   let error = $state('');
   let root = $state('');
+  let remote = $state(false);
+  let remoteName = $state('');
+  let sshScope = $state<string | null>(null);
+  let helperUpdateRequired = $state(false);
   let paired = $state.raw<Pairing | null>(null);
   let agent = $state<Agent>('Codex');
   let copyNotice = $state('');
@@ -44,10 +49,20 @@
   }
 
   async function refresh() {
-    root = defaultRoot();
+    remote = isRemoteWorkspaceActive();
+    const source = currentRemoteSource();
+    remoteName = source?.profile.name ?? '';
+    sshScope = null;
+    helperUpdateRequired = false;
+    root = remote ? '' : defaultRoot();
     if (!native) return;
     try {
       const status = await invoke('mcp_status', {});
+      if (remote && source && status.ssh_workspace?.connection_id === source.connectionId) {
+        root = status.ssh_workspace.root;
+        sshScope = status.ssh_workspace.scope;
+        helperUpdateRequired = status.ssh_workspace.agent_stage !== true;
+      }
       enabled = status.listening;
       const clients = Array.isArray(status.clients) ? status.clients : status.clients?.clients;
       canReconnect = Array.isArray(clients) && clients.some((client: { revoked?: boolean }) => !client.revoked);
@@ -68,11 +83,17 @@
   }
 
   function pair(client: Agent) {
-    if (!native || !ready || !available || !root || busy) return;
+    if (!native || !ready || !available || !root || helperUpdateRequired || busy) return;
     const approvedRoot = root;
+    const approvedScope = sshScope;
+    if (remote && !approvedScope) return;
     void action(async () => {
       if (!enabled) await invoke('mcp_set_enabled', { enabled: true });
-      const result = await invoke('mcp_pair_client', { label: client, grant: mcpPairingGrant(approvedRoot) });
+      const result = await invoke('mcp_pair_client', {
+        label: client,
+        grant: mcpPairingGrant(approvedRoot, Boolean(approvedScope)),
+        sshScope: approvedScope,
+      });
       paired = result;
       agent = client;
       copyNotice = '';
@@ -130,7 +151,12 @@
 
 <div class="settings-group agent-connections" data-icon="i-agent">
   <h3>MCP connection</h3>
-  <p class="settings-hint">Your agent can read, stage, write and export within the open music folder.</p>
+  {#if remote}
+    <p class="settings-hint">Your agent can read and stage tags over SSH. Review and apply changes in TAGnetic.</p>
+    {#if root}<p class="settings-hint">Pair with <strong>{remoteName}</strong> at <strong>{root}</strong>. Pair again after disconnecting or restarting TAGnetic.</p>{/if}
+  {:else}
+    <p class="settings-hint">Your agent can read, stage, write and export within the open music folder.</p>
+  {/if}
   {#if ready && available && !enabled && canReconnect}
     <div class="mcp-pair-buttons">
       <Button variant="secondary" size="sm" disabled={busy} onclick={() => action(() => invoke('mcp_set_enabled', { enabled: true }))}>Enable agent connections</Button>
@@ -138,11 +164,12 @@
   {/if}
   <div class="mcp-setup">
       <div class="mcp-pair-buttons">
-        <Button id="mcp-pair-codex" variant="secondary" size="sm" disabled={!native || !ready || !available || !root || busy} onclick={() => pair('Codex')}>Pair Codex</Button>
-        <Button id="mcp-pair-opencode" variant="secondary" size="sm" disabled={!native || !ready || !available || !root || busy} onclick={() => pair('OpenCode')}>Pair OpenCode</Button>
+        <Button id="mcp-pair-codex" variant="secondary" size="sm" disabled={!native || !ready || !available || !root || helperUpdateRequired || busy} onclick={() => pair('Codex')}>Pair Codex</Button>
+        <Button id="mcp-pair-opencode" variant="secondary" size="sm" disabled={!native || !ready || !available || !root || helperUpdateRequired || busy} onclick={() => pair('OpenCode')}>Pair OpenCode</Button>
       </div>
       {#if !native}<p class="settings-hint">Pair agents from the Tagnetic desktop app.</p>
-      {:else if !root}<p class="settings-hint">Open a music folder in Tagnetic before pairing.</p>{/if}
+      {:else if helperUpdateRequired}<p class="settings-hint">Update the TAGnetic SSH helper to pair an agent.</p>
+      {:else if !root}<p class="settings-hint">{remote ? 'Open a writable SSH music folder before pairing.' : 'Open a music folder in Tagnetic before pairing.'}</p>{/if}
       {#if paired}
         <p class="settings-hint">{agent} is paired. Run this command in your terminal to install the connection.</p>
         <textarea bind:this={commandInput} id="mcp-connection-config" aria-label={`${agent} MCP install command`} value={command} readonly rows="5" spellcheck="false"></textarea>

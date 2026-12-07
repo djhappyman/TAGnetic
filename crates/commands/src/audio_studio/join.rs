@@ -60,24 +60,69 @@ pub(super) struct ClipWaveform {
     stereo_overview_rms: Option<Vec<f32>>,
 }
 
+pub type JoinFileAccess = Arc<dyn Fn(&Path) -> std::io::Result<File> + Send + Sync>;
+
 struct JoinOrigin {
     path: PathBuf,
     key: String,
+    access: Option<JoinFileAccess>,
 }
 
 impl JoinOrigin {
-    fn open(path: &Path) -> Result<(Self, File)> {
-        let path = path.canonicalize().map_err(StudioError::new)?;
-        let file = open_regular(&path)?;
+    fn open(path: &Path, access: Option<&JoinFileAccess>) -> Result<(Self, File)> {
+        let (path, file) = if let Some(open) = access {
+            (path.to_owned(), open(path).map_err(StudioError::new)?)
+        } else {
+            let path = path.canonicalize().map_err(StudioError::new)?;
+            let file = open_regular(&path)?;
+            (path, file)
+        };
         let stamp = Stamp::of(&file)?;
         let identity = same_file::Handle::from_file(file.try_clone().map_err(StudioError::new)?)
             .map_err(StudioError::new)?;
         let key = stamp_key(&identity, &stamp);
-        Ok((Self { path, key }, file))
+        Ok((
+            Self {
+                path,
+                key,
+                access: access.cloned(),
+            },
+            file,
+        ))
+    }
+
+    fn tags(&self) -> Result<tagrex_core::model::TrackFile> {
+        if let Some(open) = &self.access {
+            let name = self
+                .path
+                .file_name()
+                .ok_or_else(|| StudioError::new("Expected an audio clip"))?;
+            let file = open(&self.path).map_err(StudioError::new)?;
+            TagEngine::read_with_props_file(file, Path::new(name))
+                .map(|read| read.file)
+                .map_err(StudioError::new)
+        } else {
+            TagEngine::read(&self.path).map_err(StudioError::new)
+        }
+    }
+
+    fn covers(&self) -> Result<Vec<CoverArt>> {
+        if let Some(open) = &self.access {
+            let name = self
+                .path
+                .file_name()
+                .ok_or_else(|| StudioError::new("Expected an audio clip"))?;
+            let file = open(&self.path).map_err(StudioError::new)?;
+            TagEngine::read_covers_file(file, Path::new(name)).map_err(StudioError::new)
+        } else {
+            TagEngine::read_covers(&self.path).map_err(StudioError::new)
+        }
     }
 
     fn check(&self) -> Result<()> {
-        if Self::open(&self.path).is_ok_and(|(current, _)| current.key == self.key) {
+        if Self::open(&self.path, self.access.as_ref())
+            .is_ok_and(|(current, _)| current.key == self.key)
+        {
             return Ok(());
         }
         Err(StudioError::new(format!(
@@ -100,8 +145,17 @@ pub(super) struct JoinedTimeline {
 type ClipCacheKey = (String, u64, u64, u32, u16, u32);
 
 impl JoinedTimeline {
-    pub(super) fn first_path(&self) -> &Path {
-        &self.origins[0].path
+    pub(super) fn first_covers(&self) -> Result<Vec<CoverArt>> {
+        self.origins[0].covers()
+    }
+
+    pub(super) fn check_confined_origins(&self) -> Result<()> {
+        if self.origins.is_empty() || self.origins.iter().any(|origin| origin.access.is_none()) {
+            return Err(StudioError::new(
+                "The joined recording has an unapproved source",
+            ));
+        }
+        self.check_origins()
     }
 
     pub(super) fn check_origins(&self) -> Result<()> {
@@ -128,9 +182,12 @@ fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<()> {
     }
 }
 
-fn read_clip(clip: &JoinClip) -> Result<(JoinOrigin, File, FrameRange)> {
+fn read_clip(
+    clip: &JoinClip,
+    access: Option<&JoinFileAccess>,
+) -> Result<(JoinOrigin, File, FrameRange)> {
     let range = clip.range()?;
-    let (origin, file) = JoinOrigin::open(Path::new(&clip.path))?;
+    let (origin, file) = JoinOrigin::open(Path::new(&clip.path), access)?;
     if clip
         .source_stamp
         .as_ref()
@@ -166,6 +223,15 @@ impl Studio {
     pub fn inspect_join(
         &self,
         paths: Vec<String>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<JoinRecording>> {
+        self.inspect_join_with_access(paths, None, cancelled)
+    }
+
+    pub fn inspect_join_with_access(
+        &self,
+        paths: Vec<String>,
+        access: Option<&JoinFileAccess>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Vec<JoinRecording>> {
         check_count(paths.len())?;
@@ -174,7 +240,7 @@ impl Studio {
             .into_iter()
             .map(|path| {
                 check_cancelled(&mut cancelled)?;
-                let (origin, file) = JoinOrigin::open(Path::new(&path))?;
+                let (origin, file) = JoinOrigin::open(Path::new(&path), access)?;
                 let probe = audio::probe_file(file.try_clone().map_err(StudioError::new)?)
                     .map_err(StudioError::new)?;
                 let info = if probe.frame_count == audio::FrameCount::Declared {
@@ -185,7 +251,7 @@ impl Studio {
                         .map_err(StudioError::new)?
                         .source
                 };
-                let tagged = TagEngine::read(&origin.path).map_err(StudioError::new)?;
+                let tagged = origin.tags()?;
                 origin.check()?;
                 check_cancelled(&mut cancelled)?;
                 Ok(JoinRecording {
@@ -203,6 +269,15 @@ impl Studio {
     pub fn trim_join(
         &self,
         clips: Vec<JoinClip>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<Option<FrameRange>>> {
+        self.trim_join_with_access(clips, None, cancelled)
+    }
+
+    pub fn trim_join_with_access(
+        &self,
+        clips: Vec<JoinClip>,
+        access: Option<&JoinFileAccess>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Vec<Option<FrameRange>>> {
         check_count(clips.len())?;
@@ -210,7 +285,7 @@ impl Studio {
             .iter()
             .map(|clip| {
                 check_cancelled(&mut cancelled)?;
-                let (origin, file, range) = read_clip(clip)?;
+                let (origin, file, range) = read_clip(clip, access)?;
                 let remaining = audio::join_edge_silence(file, range, &mut cancelled)
                     .map_err(StudioError::new)?;
                 origin.check()?;
@@ -222,6 +297,15 @@ impl Studio {
     pub fn measure_join(
         &self,
         clips: Vec<JoinClip>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<JoinLoudness>> {
+        self.measure_join_with_access(clips, None, cancelled)
+    }
+
+    pub fn measure_join_with_access(
+        &self,
+        clips: Vec<JoinClip>,
+        access: Option<&JoinFileAccess>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Vec<JoinLoudness>> {
         check_count(clips.len())?;
@@ -229,7 +313,7 @@ impl Studio {
             .iter()
             .map(|clip| {
                 check_cancelled(&mut cancelled)?;
-                let (origin, file, range) = read_clip(clip)?;
+                let (origin, file, range) = read_clip(clip, access)?;
                 let measured = audio::join_clip_loudness(file, range, &mut cancelled)
                     .map_err(StudioError::new)?;
                 origin.check()?;
@@ -244,6 +328,25 @@ impl Studio {
         cache: &Path,
         sample_rate: Option<u32>,
         channels: Option<u16>,
+        cancelled: impl FnMut() -> bool,
+        progress: impl FnMut(RecordingProgress),
+    ) -> Result<OpenedRecording> {
+        self.open_join_with_access(
+            clips,
+            cache,
+            (sample_rate, channels),
+            None,
+            cancelled,
+            progress,
+        )
+    }
+
+    pub fn open_join_with_access(
+        &self,
+        clips: Vec<JoinClip>,
+        cache: &Path,
+        (sample_rate, channels): (Option<u32>, Option<u16>),
+        access: Option<&JoinFileAccess>,
         mut cancelled: impl FnMut() -> bool,
         mut progress: impl FnMut(RecordingProgress),
     ) -> Result<OpenedRecording> {
@@ -272,10 +375,10 @@ impl Studio {
         let mut has_mp3 = false;
         for clip in &clips {
             check_cancelled(&mut cancelled)?;
-            let (origin, file, range) = read_clip(clip)?;
+            let (origin, file, range) = read_clip(clip, access)?;
             let key = origin.key.clone();
             if !origins.iter().any(|known| known.path == origin.path) {
-                let tagged = TagEngine::read(&origin.path).map_err(StudioError::new)?;
+                let tagged = origin.tags()?;
                 has_mp3 |= tagged.format == AudioFormat::Mp3;
                 let next = tagged.tags;
                 layouts.push(
@@ -447,6 +550,7 @@ impl Studio {
         let identity = same_file::Handle::from_file(file).map_err(StudioError::new)?;
         let source = Source {
             path,
+            reopen: None,
             identity: Mutex::new(Some(identity)),
             stamp,
             info,
