@@ -7,11 +7,22 @@ pub struct FolderEditOrigin {
     pub author: String,
 }
 
+/// Metadata projected from an owned provider receipt by the desktop. This
+/// crosses the SSH helper's desktop transport, outside the agent's arguments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedFolderImport {
+    pub(super) selection: tagrex_commands::ImportSelectionDto,
+    pub(super) track_totals: Vec<Option<usize>>,
+    pub(super) skip_fields: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FolderPrincipal {
     pub client: Option<Box<Principal>>,
     pub grant: Grant,
     pub origin: FolderEditOrigin,
+    pub prepared_import: Option<PreparedFolderImport>,
 }
 
 // These native operations either read the selected folder, prepare a private
@@ -121,6 +132,7 @@ impl Service {
             FolderPrincipal {
                 client: Some(Box::new(client)),
                 grant,
+                prepared_import: None,
                 origin: FolderEditOrigin {
                     folder: origin.into(),
                     author: if author.is_empty() {
@@ -142,11 +154,56 @@ impl Service {
         root: Option<&Path>,
         tool: &str,
         args: Value,
+        prepared_import: Option<PreparedFolderImport>,
     ) -> ServiceResult<Value> {
+        validate_prepared_folder_import(tool, &args, prepared_import.as_ref())?;
+        let (id, folder) = self.ssh_folder_scope(client, origin, root, prepared_import)?;
+        let result = self.call_folder(id, folder, tool, args)?;
+        if tool.starts_with("draft.") && !matches!(tool, "draft.list" | "draft.get") {
+            self.checkpoint_ssh_stage()?;
+        }
+        Ok(result)
+    }
+
+    pub fn ssh_open_folder_selection(
+        &self,
+        client: &str,
+        origin: &FolderEditOrigin,
+        root: &Path,
+        selection: &str,
+    ) -> ServiceResult<Vec<PathBuf>> {
+        let principal = self.ssh_open_folder_principal(client, origin.clone(), Some(root), None)?;
+        self.paths(&principal, &json!({"selection":selection}), "read")
+    }
+
+    pub(super) fn ssh_open_folder_principal(
+        &self,
+        client: &str,
+        origin: FolderEditOrigin,
+        root: Option<&Path>,
+        prepared_import: Option<PreparedFolderImport>,
+    ) -> ServiceResult<Principal> {
+        let (id, folder) = self.ssh_folder_scope(client, origin, root, prepared_import)?;
+        Ok(Principal {
+            id,
+            epoch: 1,
+            folder: Some(folder),
+            session_name: None,
+        })
+    }
+
+    fn ssh_folder_scope(
+        &self,
+        client: &str,
+        origin: FolderEditOrigin,
+        root: Option<&Path>,
+        prepared_import: Option<PreparedFolderImport>,
+    ) -> ServiceResult<(String, FolderPrincipal)> {
         let owner = self.0.ssh_owner.as_ref().ok_or_else(denied)?;
         if origin.folder.is_empty()
             || origin.folder.len() > 128
             || origin.author.len() > 128
+            || client.is_empty()
             || client.len() > 128
         {
             return Err(denied());
@@ -181,20 +238,15 @@ impl Service {
             }
             grant.roots = narrowed;
         }
-        let result = self.call_folder(
+        Ok((
             id,
             FolderPrincipal {
                 client: None,
                 grant,
                 origin,
+                prepared_import,
             },
-            tool,
-            args,
-        )?;
-        if tool.starts_with("draft.") && !matches!(tool, "draft.list" | "draft.get") {
-            self.checkpoint_ssh_stage()?;
-        }
-        Ok(result)
+        ))
     }
 
     fn call_folder(
@@ -213,6 +265,18 @@ impl Service {
             folder: Some(folder),
             session_name: None,
         };
+        self.with_folder_artwork(&principal, tool, args, |args| {
+            self.call(&principal, tool, args)
+        })
+    }
+
+    pub(super) fn with_folder_artwork<T>(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        args: Value,
+        call: impl FnOnce(Value) -> ServiceResult<T>,
+    ) -> ServiceResult<T> {
         let mut args = args;
         let mut temporary_asset = None;
         if tool == "draft.artwork" && !flag(&args, "remove") {
@@ -223,14 +287,14 @@ impl Service {
                 .get(asset)
                 .is_some_and(|artwork| artwork.owner == principal.id);
             if owned {
-                return self.call(&principal, tool, args);
+                return call(args);
             }
             let cover = if let Some(client) = &scope.client {
                 self.open_folder_cover(client.id(), asset)?
                     .ok_or_else(missing_handle)?
             } else {
                 use base64::Engine as _;
-                let paths = self.paths(&principal, &args, "read")?;
+                let paths = self.paths(principal, &args, "read")?;
                 let path = paths
                     .first()
                     .ok_or_else(|| ServiceError::invalid("Choose paths in the open folder."))?;
@@ -249,13 +313,13 @@ impl Service {
                     data_ref: None,
                 }
             };
-            let stored = self.store_asset(&principal, cover)?;
+            let stored = self.store_asset(principal, cover)?;
             args["asset"] = stored["asset"].clone();
             temporary_asset = stored["asset"].as_str().map(str::to_owned);
         }
-        let result = self.call(&principal, tool, args);
+        let result = call(args);
         if let Some(asset) = temporary_asset {
-            let _ = self.call(&principal, "handles.release", json!({"handle":asset}));
+            let _ = self.call(principal, "handles.release", json!({"handle":asset}));
         }
         result
     }
@@ -354,6 +418,21 @@ impl Service {
     }
 }
 
+pub(super) fn validate_prepared_folder_import(
+    tool: &str,
+    args: &Value,
+    prepared: Option<&PreparedFolderImport>,
+) -> ServiceResult<()> {
+    if prepared.is_some()
+        && (tool != "draft.import" || args.get("release").is_some() || args.get("import").is_some())
+    {
+        return Err(ServiceError::invalid(
+            "Prepared release imports require a dedicated draft import request.",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +524,7 @@ mod tests {
                     Some(&root),
                     tool,
                     args,
+                    None,
                 )
             }
         };
@@ -619,6 +699,68 @@ mod tests {
     }
 
     #[test]
+    fn numbering_draft_lists_live_files_and_leaves_unrelated_human_fields_after_discard() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().canonicalize().unwrap().join("music");
+        fs::create_dir(&library).unwrap();
+        let track = library.join("track.wav");
+        wave(&track);
+        let app =
+            tagrex_commands::App::open(&library, &temp.path().join("journal.sqlite3")).unwrap();
+        let service =
+            Service::new(Arc::new(Mutex::new(Some(app))), temp.path().join("private")).unwrap();
+        service.set_enabled(true).unwrap();
+        let paired = service
+            .pair_client(
+                "Numbering agent".into(),
+                Grant {
+                    actions: ["read".into(), "open_folders".into()].into(),
+                    ..Grant::default()
+                },
+            )
+            .unwrap();
+        service
+            .publish_human_intents(
+                vec![StageIntent {
+                    path: track.to_string_lossy().into_owned(),
+                    field: "album".into(),
+                    value: Some("Human stage".into()),
+                }],
+                service.shared_stage().unwrap().revision,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let call = |tool, args| {
+            service
+                .call_in_open_folder(
+                    &paired.principal_id,
+                    &library,
+                    "numbering",
+                    "numbering",
+                    "",
+                    tool,
+                    args,
+                )
+                .unwrap()
+        };
+        let draft = call(
+            "draft.number",
+            json!({"paths":[track],"start":4,"reset_track_on":{"kind":"field","field":"album"}}),
+        );
+        assert_eq!(draft["files"], 1);
+        let list = call("draft.list", json!({}));
+        assert_eq!(list["drafts"][0]["draft"], draft["draft"]);
+        assert_eq!(list["drafts"][0]["files"], 1);
+        call("draft.discard", json!({"draft":draft["draft"]}));
+        let plan = service.manual_plan().unwrap().unwrap();
+        let fields = &plan.changes[0].tag_changes;
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field, "album");
+        assert_eq!(fields[0].new.as_deref(), Some("Human stage"));
+    }
+
+    #[test]
     fn ssh_child_scope_stages_in_the_parent_workspace_and_keeps_its_origin() {
         let temp = tempfile::tempdir().unwrap();
         let library = temp.path().canonicalize().unwrap().join("music");
@@ -648,6 +790,7 @@ mod tests {
                 Some(root),
                 "draft.create",
                 json!({"paths":[path],"edits":[{"path":path,"field":"title","value":title}]}),
+                None,
             )
         };
         assert!(call("child", "Agent B", &album, &outside, "Outside").is_err());

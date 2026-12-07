@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **SSH agent support.** The bundled helper adds open folder tools and shared
   artwork staging. Agents can stage covers fetched from providers or prepared
   on the server. Incoming artwork updates appear while the current editor
-  keeps focus.
+  keeps focus. Agents can also stage release imports directly from a provider
+  lookup, keeping the selected track mapping and disc totals. A single ordered
+  request can stage tracks across overlapping SSH workspaces for one review.
 - **SSH Apply and Undo.** Writable tracks can be updated on Linux servers
   when the SSH account can traverse parent folders above the music library
   with search-only permissions.

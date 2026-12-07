@@ -37,6 +37,7 @@ use tagrex_core::{
     scanner::is_supported_audio,
 };
 
+mod agent_folder;
 mod folder_cover;
 mod numbering;
 mod text_list;
@@ -1146,6 +1147,9 @@ impl Library {
     }
 
     fn workspace_call_native(&self, path: &str, tool: &str, args: Value) -> RpcResult<Value> {
+        if tool == "connection.agent_folder" {
+            return self.call_connection_agent_folder(path, args);
+        }
         if tool == "connection.trash" {
             return self.trash_connection(path, args);
         }

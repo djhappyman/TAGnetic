@@ -90,12 +90,25 @@ pub(super) struct SealedPlan {
     pub id: String,
     pub digest: String,
     pub plan: PlanDto,
-    identities: BTreeMap<String, Identity>,
+    pub(super) identities: BTreeMap<String, Identity>,
     created_at: u64,
     size_bytes: usize,
     library_root: PathBuf,
     pub(super) live: bool,
     pub(super) scope: BTreeSet<super::staging::StageKey>,
+}
+impl SealedPlan {
+    pub(super) fn verify_stage_identities(&self) -> ServiceResult<()> {
+        for (path, expected) in &self.identities {
+            if Identity::read(Path::new(path))? != *expected {
+                return Err(ServiceError::new(
+                    "stale_file",
+                    "An SSH file changed while the grouped draft was being prepared.",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -293,6 +306,76 @@ fn release_track_totals(release: &ReleaseDto, indices: &[usize]) -> Vec<Option<u
         })
         .collect()
 }
+
+fn project_release_import(
+    receipt: &ReleaseReceipt,
+    track_indices: Option<&[usize]>,
+    files: usize,
+) -> ServiceResult<PreparedFolderImport> {
+    let release = &receipt.release;
+    let default_indices;
+    let indices = if let Some(indices) = track_indices {
+        if indices.len() != files {
+            return Err(ServiceError::invalid(
+                "Provide one release-track index per selected file, in selection order",
+            ));
+        }
+        indices
+    } else {
+        if files > release.tracks.len() {
+            return Err(ServiceError::invalid(
+                "Release track index outside fetched release",
+            ));
+        }
+        default_indices = (0..files).collect::<Vec<_>>();
+        &default_indices
+    };
+    let tracks = indices
+        .iter()
+        .map(|index| {
+            let t = release.tracks.get(*index).ok_or_else(|| {
+                ServiceError::invalid("Release track index outside fetched release")
+            })?;
+            Ok(tagrex_commands::ImportTrackDto {
+                position: t.position.clone(),
+                disc: t.disc,
+                artist: t.artist.clone().unwrap_or_else(|| release.artist.clone()),
+                title: t.title.clone(),
+                duration_secs: t.duration_secs,
+                isrc: t.isrc.clone(),
+                bpm: t.bpm,
+                key: t.key.clone(),
+            })
+        })
+        .collect::<ServiceResult<Vec<_>>>()?;
+    let label = release.labels.first();
+    let selection = ImportSelectionDto {
+        album: Some(release.title.clone()),
+        album_artist: Some(release.artist.clone()),
+        year: release.year.map(|year| year.to_string()),
+        genre: Some(if release.styles.is_empty() {
+            release.genres.join("; ")
+        } else {
+            release.styles.join("; ")
+        }),
+        tracks,
+        release_id: Some(release.id.clone()),
+        source: Some(receipt.source.clone()),
+        label: label.map(|label| label.name.clone()),
+        catalog_number: label.and_then(|label| label.catalog_number.clone()),
+        country: release.country.clone(),
+        track_total: None,
+        url: release.url.clone(),
+        media_type: release.format.clone(),
+        disc_total: release.disc_total.map(|total| total.to_string()),
+    };
+    Ok(PreparedFolderImport {
+        selection,
+        track_totals: release_track_totals(release, indices),
+        skip_fields: BTreeSet::new(),
+    })
+}
+
 pub(super) fn check_locked_fields(app: &App, plan: &PlanDto) -> ServiceResult<()> {
     let locked = app.locked_fields().into_iter().collect::<BTreeSet<_>>();
     if plan.changes.iter().any(|change| {
@@ -318,6 +401,18 @@ enum PlanMode {
     Stage,
     Detached,
     Quick,
+}
+
+pub(super) struct GroupPlanInput {
+    pub(super) working: Option<PlanDto>,
+    pub(super) previous: Option<SealedPlan>,
+}
+
+pub(super) struct PreparedDraft {
+    pub(super) plan: PlanDto,
+    pub(super) library_root: PathBuf,
+    pub(super) scope: BTreeSet<super::staging::StageKey>,
+    pub(super) parent: Option<String>,
 }
 
 /// A server-built folder artwork proposal. Hold each workspace's review
@@ -787,6 +882,64 @@ impl Service {
         Ok(())
     }
 
+    /// Resolve a desktop-owned provider receipt for a scoped SSH import. The
+    /// helper receives only the projected metadata, never the provider handle.
+    pub fn prepare_open_folder_import(
+        &self,
+        principal_id: &str,
+        release: &str,
+        track_indices: Option<&[usize]>,
+        files: usize,
+    ) -> ServiceResult<PreparedFolderImport> {
+        self.open_folder_author(principal_id)?;
+        if files == 0 || files > Grant::default().max_files {
+            return Err(ServiceError::invalid(
+                "Choose a nonempty selection within this folder's file budget.",
+            ));
+        }
+        let mut prepared =
+            self.owned_release_import(release, principal_id, None, track_indices, files)?;
+        prepared.skip_fields = self.import_skip_fields()?;
+        if json_accounting::size(&prepared)? > MAX_ARGUMENT_BYTES {
+            return Err(ServiceError::invalid(
+                "The release import exceeds the SSH request budget. Use a smaller selection.",
+            ));
+        }
+        Ok(prepared)
+    }
+
+    fn owned_release_import(
+        &self,
+        release: &str,
+        owner: &str,
+        paired_owner: Option<&str>,
+        track_indices: Option<&[usize]>,
+        files: usize,
+    ) -> ServiceResult<PreparedFolderImport> {
+        let state = lock(&self.0.state)?;
+        let receipt = state
+            .releases
+            .get(release)
+            .filter(|receipt| {
+                receipt.owner == owner || paired_owner == Some(receipt.owner.as_str())
+            })
+            .ok_or_else(missing_handle)?;
+        project_release_import(receipt, track_indices, files)
+    }
+
+    fn import_skip_fields(&self) -> ServiceResult<BTreeSet<String>> {
+        let backend = lock(&self.0.settings)?.clone();
+        let Some(settings) = backend else {
+            return Ok(BTreeSet::new());
+        };
+        let value = settings.read()?;
+        Ok(value
+            .get("import_skip_fields")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
     fn create_plan(
         &self,
         principal: &Principal,
@@ -794,44 +947,67 @@ impl Service {
         args: &Value,
         mode: PlanMode,
     ) -> ServiceResult<Value> {
+        let prepared = self.prepare_plan(principal, tool, args, mode, None)?;
+        self.seal(
+            principal,
+            prepared.plan,
+            prepared.library_root,
+            prepared.scope,
+            prepared.parent.as_deref(),
+            matches!(mode, PlanMode::Stage),
+        )
+    }
+
+    pub(super) fn prepare_ssh_folder_plan(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        args: &Value,
+        input: GroupPlanInput,
+    ) -> ServiceResult<PreparedDraft> {
+        self.prepare_plan(principal, tool, args, PlanMode::Stage, Some(input))
+    }
+
+    fn prepare_plan(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        args: &Value,
+        mode: PlanMode,
+        group: Option<GroupPlanInput>,
+    ) -> ServiceResult<PreparedDraft> {
         let grant = self.grant(principal, "stage")?;
         let paths = self.paths(principal, args, "stage")?;
-        let previous = if let Some(id) = args.get("draft").and_then(Value::as_str) {
-            Some(
-                lock(&self.0.state)?
-                    .plans
-                    .get(id)
-                    .filter(|p| p.owner == principal.id)
-                    .cloned()
-                    .ok_or_else(missing_handle)?,
-            )
-        } else {
-            None
-        };
-        let mut previous = previous;
-        if let Some(previous) = previous.as_mut() {
+        let (previous, working_override) = if let Some(group) = group {
+            (group.previous, Some(group.working))
+        } else if let Some(id) = args.get("draft").and_then(Value::as_str) {
+            let mut previous = lock(&self.0.state)?
+                .plans
+                .get(id)
+                .filter(|p| p.owner == principal.id)
+                .cloned()
+                .ok_or_else(missing_handle)?;
             if previous.live {
                 previous.plan = self
                     .live_projection(&previous.scope)?
                     .unwrap_or_else(|| super::staging::filtered(&previous.plan, |_| false));
             }
-        }
-        let mut import_skip: BTreeSet<String> = if tool == "draft.import" {
-            let backend = lock(&self.0.settings)?.clone();
-            match backend {
-                Some(settings) => {
-                    let value = settings.read()?;
-                    value
-                        .get("import_skip_fields")
-                        .map(|value| serde_json::from_value(value.clone()))
-                        .transpose()?
-                        .unwrap_or_default()
-                }
-                None => BTreeSet::new(),
-            }
+            (Some(previous), None)
+        } else {
+            (None, None)
+        };
+        let prepared_import = principal
+            .folder
+            .as_ref()
+            .and_then(|folder| folder.prepared_import.as_ref());
+        let mut import_skip = if tool == "draft.import" {
+            self.import_skip_fields()?
         } else {
             BTreeSet::new()
         };
+        if let Some(prepared) = prepared_import {
+            import_skip.extend(prepared.skip_fields.iter().cloned());
+        }
         let ssh_import = tool == "draft.import" && principal.id == SSH_OWNER_ID;
         if ssh_import {
             if let Some(skip) = args.get("skip_fields") {
@@ -856,7 +1032,9 @@ impl Service {
         } else {
             BTreeSet::new()
         };
-        let working = if matches!(mode, PlanMode::Quick) {
+        let working = if let Some(working) = working_override {
+            working
+        } else if matches!(mode, PlanMode::Quick) {
             None
         } else {
             let selected = paths
@@ -1251,78 +1429,52 @@ impl Service {
                 plan
             }
             "draft.import" => {
-                let mut per_file_totals = None;
-                let selection: ImportSelectionDto = if let Some(receipt) =
-                    args.get("release").and_then(Value::as_str)
-                {
-                    let state = lock(&self.0.state)?;
-                    let receipt = state
-                        .releases
-                        .get(receipt)
-                        .filter(|r| {
-                            r.owner == principal.id
-                                || principal
-                                    .folder
-                                    .as_ref()
-                                    .and_then(|scope| scope.client.as_ref())
-                                    .is_some_and(|client| r.owner == client.id)
-                        })
-                        .ok_or_else(missing_handle)?;
-                    let release = &receipt.release;
-                    let indices: Vec<usize> = args
-                        .get("track_indices")
-                        .map(|v| serde_json::from_value(v.clone()))
-                        .transpose()?
-                        .unwrap_or_else(|| (0..paths.len()).collect());
-                    if indices.len() != paths.len() {
+                let local_import = args["release"]
+                    .as_str()
+                    .map(|release| {
+                        let track_indices: Option<Vec<usize>> = args
+                            .get("track_indices")
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .transpose()?;
+                        let paired_owner = principal
+                            .folder
+                            .as_ref()
+                            .and_then(|scope| scope.client.as_ref())
+                            .map(|client| client.id());
+                        self.owned_release_import(
+                            release,
+                            principal.id(),
+                            paired_owner,
+                            track_indices.as_deref(),
+                            paths.len(),
+                        )
+                    })
+                    .transpose()?;
+                let projection = prepared_import.or(local_import.as_ref());
+                let (selection, per_file_totals) = if let Some(projection) = projection {
+                    if projection.selection.tracks.len() != paths.len()
+                        || projection.track_totals.len() != paths.len()
+                    {
                         return Err(ServiceError::invalid(
-                            "Provide one release-track index per selected file, in selection order",
+                            "The prepared release does not match the selected files.",
                         ));
                     }
-                    per_file_totals = Some(release_track_totals(release, &indices));
-                    let tracks = indices
-                        .iter()
-                        .map(|index| {
-                            let t = release.tracks.get(*index).ok_or_else(|| {
-                                ServiceError::invalid("Release track index outside fetched release")
-                            })?;
-                            Ok(tagrex_commands::ImportTrackDto {
-                                position: t.position.clone(),
-                                disc: t.disc,
-                                artist: t.artist.clone().unwrap_or_else(|| release.artist.clone()),
-                                title: t.title.clone(),
-                                duration_secs: t.duration_secs,
-                                isrc: t.isrc.clone(),
-                                bpm: t.bpm,
-                                key: t.key.clone(),
-                            })
-                        })
-                        .collect::<ServiceResult<Vec<_>>>()?;
-                    ImportSelectionDto {
-                        album: Some(release.title.clone()),
-                        album_artist: Some(release.artist.clone()),
-                        year: release.year.map(|v| v.to_string()),
-                        genre: Some(if release.styles.is_empty() {
-                            release.genres.join("; ")
-                        } else {
-                            release.styles.join("; ")
-                        }),
-                        tracks,
-                        release_id: Some(release.id.clone()),
-                        source: Some(receipt.source.clone()),
-                        label: release.labels.first().map(|l| l.name.clone()),
-                        catalog_number: release
-                            .labels
-                            .first()
-                            .and_then(|l| l.catalog_number.clone()),
-                        country: release.country.clone(),
-                        track_total: None,
-                        url: release.url.clone(),
-                        media_type: release.format.clone(),
-                        disc_total: release.disc_total.map(|d| d.to_string()),
-                    }
+                    (
+                        std::borrow::Cow::Borrowed(&projection.selection),
+                        Some(projection.track_totals.as_slice()),
+                    )
                 } else {
-                    serde_json::from_value(args.get("import").cloned().ok_or_else(||ServiceError::invalid("A fetched release handle with explicit track mapping, or typed import values, is required"))?)?
+                    (
+                        std::borrow::Cow::Owned(serde_json::from_value(
+                            args.get("import").cloned().ok_or_else(|| {
+                                ServiceError::invalid(
+                                    "A fetched release handle with explicit track mapping, or typed import values, is required",
+                                )
+                            })?,
+                        )?),
+                        None,
+                    )
                 };
                 let indices: Option<Vec<usize>> = if ssh_import && args.get("release").is_none() {
                     args.get("import_indices")
@@ -1393,12 +1545,12 @@ impl Service {
                     }
                 }
                 if let Some(totals) = per_file_totals {
-                    for (index, total) in totals.into_iter().enumerate() {
+                    for (index, total) in totals.iter().copied().enumerate() {
                         if let Some(total) = total {
                             if import_skip.contains("tracktotal") {
                                 continue;
                             }
-                            let mut one = selection.clone();
+                            let mut one = selection.as_ref().clone();
                             one.tracks = selection.tracks.get(index).cloned().into_iter().collect();
                             one.track_total = Some(total.to_string());
                             let mut overlay = app.preview_import(
@@ -1417,13 +1569,15 @@ impl Service {
                         }
                     }
                 }
-                if ssh_import {
+                if ssh_import || prepared_import.is_some() {
                     for change in &mut plan.changes {
                         change
                             .tag_changes
                             .retain(|edit| !import_skip.contains(&edit.field));
                     }
                     prune_empty_changes(&mut plan);
+                }
+                if ssh_import {
                     if let Some(asset) = args
                         .get("asset")
                         .and_then(Value::as_str)
@@ -1534,7 +1688,21 @@ impl Service {
             .as_ref()
             .map(|previous| previous.scope.clone())
             .unwrap_or_default();
-        scope.extend(super::staging::atoms(&plan)?.into_keys());
+        let scoped_agent = principal.folder.is_some();
+        let input_atoms = if scoped_agent {
+            working
+                .as_ref()
+                .map(super::staging::atoms)
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        scope.extend(
+            super::staging::atoms(&plan)?
+                .into_iter()
+                .filter_map(|(key, value)| (input_atoms.get(&key) != Some(&value)).then_some(key)),
+        );
         for (path, fields) in &intent.tags {
             for field in fields {
                 scope.insert(super::staging::StageKey::tag(path, field));
@@ -1584,24 +1752,55 @@ impl Service {
         } else {
             plan
         };
-        self.seal(
-            principal,
+        let plan = if scoped_agent && working.is_some() {
+            // A preview can carry all of its working fields forward, including
+            // unrelated human edits used only to calculate the new values.
+            // An open-folder agent owns only changed or explicitly targeted
+            // fields. Existing service callers review the full overlay.
+            let mut scoped = super::staging::filtered(&plan, |key| scope.contains(key));
+            scoped.locked_skipped = plan.locked_skipped;
+            scoped.unrendered = plan.unrendered;
+            scoped
+        } else {
+            plan
+        };
+        Ok(PreparedDraft {
             plan,
             library_root,
             scope,
-            parent.as_deref(),
-            matches!(mode, PlanMode::Stage),
-        )
+            parent,
+        })
     }
     fn seal(
         &self,
         principal: &Principal,
-        mut plan: PlanDto,
+        plan: PlanDto,
         library_root: PathBuf,
         scope: BTreeSet<super::staging::StageKey>,
         parent: Option<&str>,
         publish: bool,
     ) -> ServiceResult<Value> {
+        let id = opaque("draft")?;
+        let sealed = self.prepare_sealed(principal, plan, library_root, scope, id, publish)?;
+        let mut state = lock(&self.0.state)?;
+        let (result, event) = self.publish_sealed_locked(&mut state, principal, sealed, parent)?;
+        drop(state);
+        if let Some(event) = event {
+            self.emit("shared_stage_changed", event);
+        }
+        self.emit("service_changed", json!({"drafts_changed":true}));
+        Ok(result)
+    }
+
+    pub(super) fn prepare_sealed(
+        &self,
+        principal: &Principal,
+        mut plan: PlanDto,
+        library_root: PathBuf,
+        scope: BTreeSet<super::staging::StageKey>,
+        id: String,
+        publish: bool,
+    ) -> ServiceResult<SealedPlan> {
         let grant = self.grant(principal, "stage")?;
         self.validate_plan(principal, &grant, &plan, false)?;
         let mut identities = BTreeMap::new();
@@ -1622,7 +1821,6 @@ impl Service {
                 );
             }
         }
-        let id = opaque("draft")?;
         plan.description = format!("{} · MCP draft {id}", plan.description);
         let scope_fields = scope
             .iter()
@@ -1659,10 +1857,10 @@ impl Service {
                 principal: &principal.id,
             })?
         };
-        let mut sealed = SealedPlan {
+        Ok(SealedPlan {
             owner: principal.id.clone(),
-            id: id.clone(),
-            digest: digest.clone(),
+            id,
+            digest,
             plan,
             identities,
             created_at: now(),
@@ -1670,9 +1868,14 @@ impl Service {
             library_root,
             live: publish,
             scope,
-        };
-        let mut state = lock(&self.0.state)?;
-        self.grant_in_state(&state, principal, "stage")?;
+        })
+    }
+
+    pub(super) fn check_plan_capacity(
+        &self,
+        state: &State,
+        sealed: &SealedPlan,
+    ) -> ServiceResult<()> {
         quota(state.plans.len())?;
         let retained_bytes: usize = state.plans.values().map(|p| p.size_bytes).sum();
         let new_bytes = sealed.size_bytes;
@@ -1682,26 +1885,38 @@ impl Service {
                 "Sealed draft budget is 128 MiB; discard unused drafts",
             ));
         }
-        let (excluded, event) = if publish {
+        Ok(())
+    }
+
+    pub(super) fn publish_sealed_locked(
+        &self,
+        state: &mut State,
+        principal: &Principal,
+        mut sealed: SealedPlan,
+        parent: Option<&str>,
+    ) -> ServiceResult<(Value, Option<Value>)> {
+        self.grant_in_state(state, principal, "stage")?;
+        self.check_plan_capacity(state, &sealed)?;
+        let (excluded, event) = if sealed.live {
             let (excluded, changed) = Self::stage_agent_locked(
-                &mut state,
-                &id,
+                state,
+                &sealed.id,
                 parent,
                 &sealed.plan,
                 &sealed.scope,
                 principal,
             )?;
-            (excluded, Some(super::staging::event(&state, &changed)))
+            (excluded, Some(super::staging::event(state, &changed)))
         } else {
             (Vec::new(), None)
         };
-        let mut result = if publish {
-            describe_live(&state, &sealed, 0, 100)
+        let mut result = if sealed.live {
+            describe_live(state, &sealed, 0, 100)
         } else {
             describe(&sealed, 0, 100)
         };
         result["protected_fields"] = json!(excluded);
-        if publish {
+        if sealed.live {
             let locked_skipped = std::mem::take(&mut sealed.plan.locked_skipped);
             let unrendered = std::mem::take(&mut sealed.plan.unrendered);
             sealed.plan = super::staging::filtered(&sealed.plan, |_| false);
@@ -1717,13 +1932,8 @@ impl Service {
             sealed.size_bytes =
                 super::json_accounting::size(&sealed.plan)?.saturating_add(retained);
         }
-        state.plans.insert(id, sealed);
-        drop(state);
-        if let Some(event) = event {
-            self.emit("shared_stage_changed", event);
-        }
-        self.emit("service_changed", json!({"drafts_changed":true}));
-        Ok(result)
+        state.plans.insert(sealed.id.clone(), sealed);
+        Ok((result, event))
     }
     fn find_operation(
         &self,

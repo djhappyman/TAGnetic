@@ -60,6 +60,12 @@ pub(crate) struct RemoteError {
 }
 
 impl RemoteError {
+    pub(crate) fn workspace_problem(&self) -> Option<(&str, &str)> {
+        (self.remote_code == Some(-32004))
+            .then(|| self.message.split_once(": "))
+            .flatten()
+    }
+
     fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -686,6 +692,8 @@ struct Session {
     file_preferences: Option<FilePreferenceSync>,
     agent_stage: bool,
     open_folder_agents: bool,
+    open_folder_release_receipts: bool,
+    open_folder_grouped_stage: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -1030,8 +1038,30 @@ impl RemoteSessions {
     }
 
     pub(crate) fn available_open_folder(&self, connection_id: u32) -> bool {
+        self.require_open_folder(connection_id, false).is_ok()
+    }
+
+    pub(crate) fn supports_grouped_open_folder(&self, connection_id: u32) -> bool {
         self.session(connection_id)
-            .is_ok_and(|session| session.open_folder_agents && !*session.closed.borrow())
+            .is_ok_and(|session| session.open_folder_grouped_stage)
+    }
+
+    pub(crate) fn require_open_folder(
+        &self,
+        connection_id: u32,
+        release_receipt: bool,
+    ) -> Result<(), RemoteError> {
+        let session = self.session(connection_id)?;
+        if *session.closed.borrow() {
+            return Err(RemoteError::disconnected());
+        }
+        if !session.open_folder_agents || release_receipt && !session.open_folder_release_receipts {
+            return Err(RemoteError::new(
+                "remote.agent_helper_update",
+                "Update the TAGnetic SSH helper to use these agent tools.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn open_folder_request(
@@ -1177,6 +1207,8 @@ impl RemoteSessions {
                 .capabilities
                 .iter()
                 .any(|entry| entry == "workspace.open_folders"),
+            open_folder_release_receipts: media::has(&hello, "workspace.release_receipts"),
+            open_folder_grouped_stage: media::has(&hello, "workspace.grouped_agent_stage"),
             media: media::METHODS
                 .iter()
                 .all(|method| media::has(&hello, method))
@@ -1570,6 +1602,8 @@ mod tests {
             file_preferences: None,
             agent_stage: false,
             open_folder_agents: false,
+            open_folder_release_receipts: false,
+            open_folder_grouped_stage: false,
             _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         };
         let rejection = session.request("browse", json!({})).await.unwrap_err();
@@ -1599,6 +1633,8 @@ mod tests {
             file_preferences: None,
             agent_stage: false,
             open_folder_agents: false,
+            open_folder_release_receipts: false,
+            open_folder_grouped_stage: false,
             _permit: permit,
         })
     }
@@ -1624,6 +1660,8 @@ mod tests {
             file_preferences: None,
             agent_stage: true,
             open_folder_agents: false,
+            open_folder_release_receipts: false,
+            open_folder_grouped_stage: false,
             _permit: sessions.admission.clone().try_acquire_owned().unwrap(),
         });
         let other_session =

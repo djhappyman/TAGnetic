@@ -38,6 +38,10 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn agent_service(&self) -> &Service {
+        &self.service
+    }
+
     pub(super) fn preview_text_list(
         &self,
         paths: &[PathBuf],
@@ -360,9 +364,15 @@ impl Workspace {
                     root: Option<std::path::PathBuf>,
                     tool: String,
                     args: Value,
+                    prepared_import: Option<tagrex_service::PreparedFolderImport>,
                 }
                 let request: AgentCall = serde_json::from_value(args)
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
+                if request.prepared_import.is_some() && request.origin.is_none() {
+                    return Err(RpcError::invalid(
+                        "A prepared release requires an open folder",
+                    ));
+                }
                 return match request.origin {
                     Some(origin) => self.service.call_ssh_open_folder(
                         &request.principal,
@@ -370,6 +380,7 @@ impl Workspace {
                         request.root.as_deref(),
                         &request.tool,
                         request.args,
+                        request.prepared_import,
                     ),
                     None => {
                         self.service

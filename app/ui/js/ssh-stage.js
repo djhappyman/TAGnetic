@@ -360,15 +360,31 @@ export function openRemoteStage(source, publish, folder, rememberedRoots = [], i
   function entryForPath(path) {
     return scopes.get(chooseRoot(path));
   }
-  function partition(paths) {
+  function partition(paths, owner = entryForPath) {
     const grouped = new Map();
     for (const path of paths) {
-      const scope = entryForPath(path);
+      const scope = owner(path);
       if (!scope?.stage.ready()) throw new Error('Open the approved SSH folder for each selected file.');
       if (!grouped.has(scope)) grouped.set(scope, []);
       grouped.get(scope).push(path);
     }
     return grouped;
+  }
+  function partitionStaged(paths) {
+    const selected = new Set(paths);
+    const owners = new Map();
+    for (const scope of scopes.values()) {
+      for (const {path} of scope.snapshot?.plan?.changes ?? []) {
+        if (!selected.has(path)) continue;
+        if (owners.has(path) && owners.get(path) !== scope) {
+          throw new Error('The same track has staged changes in more than one SSH workspace.');
+        }
+        owners.set(path, scope);
+      }
+    }
+    // Opening a nested tab can change the default writer for future edits.
+    // Apply follows the workspace that already holds each reviewed change.
+    return partition(paths, path => owners.get(path) ?? entryForPath(path));
   }
   function requested(args) {
     const paths = args?.paths || args?.targets?.map(target => target.path) || (args?.path ? [args.path] : []);
@@ -584,7 +600,7 @@ export function openRemoteStage(source, publish, folder, rememberedRoots = [], i
     },
     async apply(paths, progress) {
       stopApply = false;
-      const selectedGroups = [...partition(paths)];
+      const selectedGroups = [...partitionStaged(paths)];
       const {groups, reviewedMove} = await moveDestinationGroups(selectedGroups);
       if (groups.length > 1 || reviewedMove) return applyGroup(groups, progress);
       const [scope, selected] = groups[0];
