@@ -229,6 +229,17 @@ pub(super) fn complete_frame(line: &[u8]) -> bool {
     line.len() <= FRAME_LIMIT && line.last() == Some(&b'\n')
 }
 
+pub(super) fn write_invalid_frame_reply(output: &mut impl Write) -> io::Result<()> {
+    write_reply(
+        output,
+        Value::Null,
+        Err(RpcError::new(
+            -32600,
+            "Incomplete or oversized request frame",
+        )),
+    )
+}
+
 pub fn serve(
     mut library: Library,
     mut input: impl BufRead,
@@ -242,15 +253,7 @@ pub fn serve(
             return Ok(());
         }
         if !complete_frame(&line) {
-            write_reply(
-                &mut output,
-                Value::Null,
-                Err(RpcError::new(
-                    -32600,
-                    "Incomplete or oversized request frame",
-                )),
-            )?;
-            return Ok(());
+            return write_invalid_frame_reply(&mut output);
         }
         let request = match serde_json::from_slice::<Value>(&line) {
             Err(_) => {

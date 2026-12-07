@@ -8,12 +8,16 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions, TryLockError},
     io::{self, BufReader, BufWriter, Write},
-    os::windows::{io::FromRawHandle, process::CommandExt},
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError},
         Arc,
     },
     thread,
@@ -24,8 +28,8 @@ use tagrex_service::private_storage::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        LocalFree, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
-        INVALID_HANDLE_VALUE,
+        LocalFree, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
+        ERROR_PIPE_NOT_CONNECTED, INVALID_HANDLE_VALUE,
     },
     Security::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
@@ -33,8 +37,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
     System::{
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, PIPE_NOWAIT,
-            PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, SetNamedPipeHandleState,
+            PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         },
         Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS},
     },
@@ -143,7 +147,6 @@ fn listen_generation(
     workspace: Option<&Path>,
     generation: Option<Generation>,
 ) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
     let name = active_pipe(directory)?;
     let lease = open_private_lock(&directory.join("remote-worker.lock"))?;
     lease.try_lock().map_err(|error| match error {
@@ -281,24 +284,71 @@ pub(super) fn relay(directory: &Path) -> io::Result<()> {
 
 fn relay_stream(pipe: File) -> io::Result<()> {
     let mut pipe = BufReader::new(pipe);
-    let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    let mut frame = Vec::new();
-    // The protocol replies once per request. A pending synchronous read on
-    // the pipe could otherwise block the write of the next request.
-    while protocol::read_frame(&mut input, &mut frame)? != 0 {
-        if !protocol::complete_frame(&frame) {
-            return Err(invalid("Incomplete or oversized request frame"));
+    let mut reply = Vec::new();
+    let (send, requests) = mpsc::sync_channel(0);
+    // This thread only owns stdin. If the worker closes while stdin stays
+    // open, the relay process exits without waiting for the blocking read.
+    thread::Builder::new()
+        .name("tagnetic-remote-stdin".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            loop {
+                let mut frame = Vec::new();
+                let result = protocol::read_frame(&mut input, &mut frame);
+                if matches!(result, Ok(0)) || send.send(result.map(|_| frame)).is_err() {
+                    break;
+                }
+            }
+        })?;
+    // Ordinary requests get one reply. A pending synchronous read on the
+    // pipe could otherwise block the write of the next request.
+    loop {
+        let request = match requests.recv_timeout(Duration::from_millis(250)) {
+            Ok(request) => request?,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if !pipe_connected(pipe.get_ref())? {
+                    break;
+                }
+                continue;
+            }
+        };
+        if !protocol::complete_frame(&request) {
+            return protocol::write_invalid_frame_reply(&mut output);
         }
-        pipe.get_mut().write_all(&frame)?;
-        if protocol::read_frame(&mut pipe, &mut frame)? == 0 {
+        pipe.get_mut().write_all(&request)?;
+        if protocol::read_frame(&mut pipe, &mut reply)? == 0 {
             break;
         }
-        if !protocol::complete_frame(&frame) {
+        if !protocol::complete_frame(&reply) {
             return Err(invalid("Incomplete or oversized worker reply"));
         }
-        output.write_all(&frame)?;
+        output.write_all(&reply)?;
         output.flush()?;
     }
     Ok(())
+}
+
+fn pipe_connected(pipe: &File) -> io::Result<bool> {
+    // SAFETY: the relay owns this live pipe handle and has no outstanding
+    // operations during an idle check. All peek output pointers are optional.
+    if unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } != 0
+    {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Ok(false),
+        _ => Err(error),
+    }
 }

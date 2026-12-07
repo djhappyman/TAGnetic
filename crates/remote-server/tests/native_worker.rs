@@ -46,6 +46,21 @@ fn native_worker_applies_staged_tags_and_restores_them_after_restart() {
 
     let mut worker = Worker::start(&config_home);
     let mut session = worker.connect();
+    let large_response = session
+        .call("fixture.unknown", json!({"padding": " ".repeat(64 * 1024)}))
+        .unwrap();
+    assert_eq!(large_response["error"]["code"], -32601);
+    {
+        let mut oversized = worker.connect();
+        oversized
+            .input
+            .write_all(&vec![b' '; 1024 * 1024 + 1])
+            .unwrap();
+        let line = oversized.output.recv_timeout(TIMEOUT).unwrap().unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], -32600);
+        assert_eq!(response["id"], Value::Null);
+    }
     let remote_root = wire_path(&root);
     let remote_track = wire_path(&track);
     let initial_stage = session.workspace(&remote_root, "desktop.stage", json!({}));
@@ -139,8 +154,15 @@ fn native_worker_applies_staged_tags_and_restores_them_after_restart() {
     );
 
     // Undo must be available from the persisted receipt after the worker exits.
-    drop(session);
     drop(worker);
+    assert!(
+        matches!(
+            session.output.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "relay must close when the worker exits with client stdin still open"
+    );
+    drop(session);
     let mut worker = Worker::start(&config_home);
     let mut session = worker.connect();
     session.workspace(
