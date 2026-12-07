@@ -329,14 +329,20 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
                         .map_err(|error| ServiceError::new(error.code, error.message))
                 }
             };
+            let agent_call = |tool: &'static str, args: Value| {
+                call(
+                    "workspace.agent",
+                    json!({
+                        "principal":principal,"origin":origin,"root":path,"tool":tool,"args":args,
+                    }),
+                )
+            };
             let mut upload = None;
             let local_cover = if tool == "draft.artwork" && request["remove"] != true {
-                let asset = request["asset"].as_str().ok_or_else(unavailable)?;
-                match control.service.open_folder_cover(principal, asset) {
-                    Ok(cover) => Some(cover),
-                    Err(error) if error.code == "missing_handle" => None,
-                    Err(error) => return Err(error),
-                }
+                let asset = request["asset"]
+                    .as_str()
+                    .ok_or_else(|| ServiceError::invalid("Choose artwork to stage."))?;
+                control.service.open_folder_cover(principal, asset)?
             } else {
                 None
             };
@@ -347,14 +353,20 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
                     .map_err(|_| {
                         ServiceError::new("artwork_invalid", "The selected artwork is unavailable.")
                     })?;
-                let path = request["paths"]
-                    .as_array()
-                    .and_then(|paths| paths.first())
-                    .and_then(Value::as_str)
-                    .ok_or_else(unavailable)?;
+                let track = if let Some(selection) = request["selection"].as_str() {
+                    let page = agent_call(
+                        "files.selection_page",
+                        json!({"selection":selection,"limit":1,"fields":[]}),
+                    )
+                    .await?;
+                    page["rows"][0]["path"].as_str().map(str::to_owned)
+                } else {
+                    request["paths"][0].as_str().map(str::to_owned)
+                }
+                .ok_or_else(|| ServiceError::invalid("Choose tracks in the open folder."))?;
                 let begin = call(
                     "files.release_image_begin",
-                    json!({"path":path,"mime":cover.mime,"bytes":bytes.len()}),
+                    json!({"path":track,"mime":cover.mime,"bytes":bytes.len()}),
                 )
                 .await?;
                 let handle = begin["handle"].as_str().ok_or_else(unavailable)?.to_owned();
@@ -381,11 +393,7 @@ pub(crate) fn call(app: &tauri::AppHandle, args: Value) -> Result<Value, Service
                 }
                 request["asset"] = json!(handle);
             }
-            let response = call(
-                "workspace.agent",
-                json!({"principal":principal,"origin":origin,"root":path,"tool":tool,"args":request}),
-            )
-            .await;
+            let response = agent_call(tool, request).await;
             if let Some(handle) = upload {
                 let _ = call("handles.release", json!({"handle":handle})).await;
             }

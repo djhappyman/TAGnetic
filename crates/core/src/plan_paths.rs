@@ -527,6 +527,15 @@ impl Authority {
             };
             let next = current.join(name);
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            // The walk needs an identity and a lookup handle for ancestors outside
+            // the approved roots. Requiring directory reads there rejects accounts
+            // that may traverse those ancestors but cannot list them.
+            #[cfg(target_os = "linux")]
+            let flags = if self.roots.iter().any(|root| next.starts_with(root)) {
+                flags
+            } else {
+                flags | OFlags::PATH
+            };
             let opened = match openat(directory.as_ref(), name, flags, Mode::empty()) {
                 Ok(file) => file,
                 Err(error)

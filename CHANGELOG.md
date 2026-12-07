@@ -19,8 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   appear alongside desktop edits. Agents can resize embedded covers, including
   JPEGs, and stage the result for review. Apply writes the reviewed changes.
 - **SSH agent support.** The bundled helper adds open folder tools and shared
-  artwork staging. Incoming artwork updates appear while the current editor
+  artwork staging. Agents can stage covers fetched from providers or prepared
+  on the server. Incoming artwork updates appear while the current editor
   keeps focus.
+- **SSH Apply and Undo.** Writable tracks can be updated on Linux servers
+  when the SSH account can traverse parent folders above the music library
+  with search-only permissions.
 
 ## [1.5.5] - 2026-12-07
 

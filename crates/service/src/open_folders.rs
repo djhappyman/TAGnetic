@@ -158,19 +158,24 @@ impl Service {
         let mut grant = owner.agent_grant.clone();
         if let Some(root) = root {
             let root = fs::canonicalize(root)?;
-            let narrowed: Vec<_> = grant
-                .roots
-                .iter()
-                .filter_map(|allowed| {
-                    if root.starts_with(allowed) {
-                        Some(root.clone())
-                    } else if allowed.starts_with(&root) {
-                        Some(allowed.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut narrowed = Vec::new();
+            for allowed in &grant.roots {
+                // Compare the same spelling on Windows, then keep the helper's
+                // approved path representation for the track checks.
+                #[cfg(windows)]
+                let Ok(resolved) = fs::canonicalize(allowed) else {
+                    continue;
+                };
+                #[cfg(windows)]
+                let canonical = &resolved;
+                #[cfg(not(windows))]
+                let canonical = allowed;
+                if let Ok(relative) = root.strip_prefix(canonical) {
+                    narrowed.push(allowed.join(relative));
+                } else if canonical.starts_with(&root) {
+                    narrowed.push(allowed.clone());
+                }
+            }
             if narrowed.is_empty() {
                 return Err(denied());
             }
@@ -222,14 +227,14 @@ impl Service {
             }
             let cover = if let Some(client) = &scope.client {
                 self.open_folder_cover(client.id(), asset)?
+                    .ok_or_else(missing_handle)?
             } else {
                 use base64::Engine as _;
-                let path = args["paths"]
-                    .as_array()
-                    .and_then(|paths| paths.first())
-                    .and_then(Value::as_str)
+                let paths = self.paths(&principal, &args, "read")?;
+                let path = paths
+                    .first()
                     .ok_or_else(|| ServiceError::invalid("Choose paths in the open folder."))?;
-                let path = permitted(&scope.grant, Path::new(path), false)?;
+                let path = permitted(&scope.grant, path, false)?;
                 let image = self
                     .ssh_release_image_bytes(&path, &json!([asset]))?
                     .pop()
@@ -255,16 +260,18 @@ impl Service {
         result
     }
 
-    pub fn open_folder_cover(&self, principal_id: &str, asset: &str) -> ServiceResult<CoverArtDto> {
+    pub fn open_folder_cover(
+        &self,
+        principal_id: &str,
+        asset: &str,
+    ) -> ServiceResult<Option<CoverArtDto>> {
         self.open_folder_author(principal_id)?;
         let state = lock(&self.0.state)?;
         Ok(state
             .assets
             .get(asset)
             .filter(|cover| cover.owner == principal_id)
-            .ok_or_else(missing_handle)?
-            .cover
-            .clone())
+            .map(|cover| cover.cover.clone()))
     }
 
     pub fn rename_open_folder_client(&self, principal_id: &str, label: &str) -> ServiceResult<()> {
@@ -371,7 +378,7 @@ mod tests {
 
     fn resized_jpeg_stages_as_cover_art(ssh: bool) {
         let temp = tempfile::tempdir().unwrap();
-        let library = temp.path().join("music");
+        let library = temp.path().canonicalize().unwrap().join("music");
         let album = library.join("album");
         fs::create_dir_all(&album).unwrap();
         let track = album.join("track.wav");
@@ -398,7 +405,7 @@ mod tests {
         let app = Arc::new(Mutex::new(Some(app)));
         let private = temp.path().join("private");
         let service = if ssh {
-            Service::new_ssh_workspace(app, private, fs::canonicalize(&library).unwrap(), || Ok(()))
+            Service::new_ssh_workspace(app, private, library.clone(), || Ok(()))
                 .unwrap()
                 .0
         } else {
@@ -494,7 +501,7 @@ mod tests {
     #[test]
     fn scoped_agents_cannot_escape_and_the_last_stage_writer_owns_the_field() {
         let temp = tempfile::tempdir().unwrap();
-        let library = temp.path().join("music");
+        let library = temp.path().canonicalize().unwrap().join("music");
         let album = library.join("album");
         let other = library.join("other");
         fs::create_dir_all(&album).unwrap();
@@ -614,7 +621,7 @@ mod tests {
     #[test]
     fn ssh_child_scope_stages_in_the_parent_workspace_and_keeps_its_origin() {
         let temp = tempfile::tempdir().unwrap();
-        let library = temp.path().join("music");
+        let library = temp.path().canonicalize().unwrap().join("music");
         let album = library.join("album");
         fs::create_dir_all(&album).unwrap();
         let track = album.join("track.wav");
@@ -626,7 +633,7 @@ mod tests {
         let (service, _) = Service::new_ssh_workspace(
             Arc::new(Mutex::new(Some(app))),
             temp.path().join("private"),
-            fs::canonicalize(&library).unwrap(),
+            library.clone(),
             || Ok(()),
         )
         .unwrap();
