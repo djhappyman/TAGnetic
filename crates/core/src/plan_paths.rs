@@ -684,8 +684,10 @@ impl Authority {
             rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
         )?;
         if let Some(expected) = self.reviewed.get(from) {
-            if (expected.identity.device, expected.identity.inode) != (before.st_dev, before.st_ino)
-            {
+            // Match MetadataExt's u64 identities even on Unix targets with a signed dev_t.
+            #[allow(clippy::unnecessary_cast)]
+            let observed = (before.st_dev as u64, before.st_ino as u64);
+            if (expected.identity.device, expected.identity.inode) != observed {
                 return Err(changed());
             }
         }

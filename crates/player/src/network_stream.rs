@@ -307,7 +307,7 @@ impl Iterator for Buffered {
                 .and_then(|block| block.samples.next())
                 .unwrap_or(0.0)
         };
-        self.phase = (self.phase + 1) % self.channels.get();
+        self.phase = (self.phase + 1) % self.channels;
         if !self.silent {
             self.shared
                 .progress
