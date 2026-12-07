@@ -419,6 +419,7 @@ mod tests {
             media: None,
             file_preferences: None,
             agent_stage: false,
+            open_folder_agents: false,
             _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         })
     }
