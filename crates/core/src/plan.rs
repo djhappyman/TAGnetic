@@ -16,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 use crate::journal::{
-    AppliedBatch, AppliedValue, BatchId, BlockFingerprint, CopyStamp, FileRevision, JournalError,
-    MoveStage, NativeIdentity, UndoJournal,
+    AppliedBatch, AppliedValue, BatchId, BlockFingerprint, CopyStamp, FileRevision,
+    HistoryFileVersion, HistoryFileVersions, JournalError, MoveStage, NativeIdentity, UndoJournal,
 };
 use crate::model::{
     is_storable_custom_name_at, CoverArt, Id3v2Revision, TagBlockContent, TagBlockKind, TagEngine,
@@ -207,6 +207,132 @@ pub trait PlanSource {
 /// both.
 pub struct Executor;
 
+/// Validate an approved root or reviewed file on the descriptor that the
+/// grouped executor obtained through its pinned directory authority.
+pub type GroupedFileVerifier<'a> = dyn Fn(&Path, &std::fs::File) -> std::io::Result<()> + 'a;
+
+/// Explicit transfer pairs reviewed by the SSH desktop across approved roots.
+/// No related path can use a root outside the pinned group.
+pub type GroupedTransferAuthorizer<'a> = dyn Fn(&Path, &Path) -> bool + 'a;
+
+/// Approval for the exact transfers and their pinned destination directories.
+pub struct GroupedTransferReview<'a> {
+    pub authorize: &'a GroupedTransferAuthorizer<'a>,
+    pub directories: &'a [PathBuf],
+    pub verify_directory: &'a GroupedFileVerifier<'a>,
+    pub prune_sources: Option<&'a BTreeSet<PathBuf>>,
+}
+
+impl GroupedTransferReview<'_> {
+    fn verify_destinations(&self) -> Result<(), PlanError> {
+        for path in self.directories {
+            let directory = pinned_paths::directory(path).map_err(PlanError::Io)?;
+            (self.verify_directory)(path, &directory).map_err(PlanError::Io)?;
+        }
+        Ok(())
+    }
+}
+
+struct GroupedApplyReview<'a> {
+    root: &'a GroupedFileVerifier<'a>,
+    source: &'a GroupedFileVerifier<'a>,
+    history: Option<&'a HistoryFileVersions>,
+    transfers: Option<&'a GroupedTransferReview<'a>>,
+}
+
+struct GroupedUndoReview<'a> {
+    root: &'a GroupedFileVerifier<'a>,
+    history: Option<&'a HistoryFileVersions>,
+    transfers: Option<&'a GroupedTransferReview<'a>>,
+}
+
+struct HistoryOutcomes<'a> {
+    expected: Option<&'a HistoryFileVersions>,
+    results: HistoryFileVersions,
+}
+
+impl<'a> HistoryOutcomes<'a> {
+    fn new(
+        expected: Option<&'a HistoryFileVersions>,
+        plan: &ChangePlan,
+        journal: &dyn UndoJournal,
+    ) -> Result<Self, PlanError> {
+        if let Some(expected) = expected.filter(|expected| !expected.is_empty()) {
+            let mut prepared = BTreeSet::new();
+            for change in &plan.changes {
+                if expected.contains_key(&change.path)
+                    && (change.copy
+                        || effective_rename(change).is_some()
+                        || !change.sidecar_renames.is_empty()
+                        || !writes_in_place(change)
+                        || !prepared.insert(change.path.as_path()))
+                {
+                    return Err(JournalError::NotRollbackable(
+                        "history evidence requires uniquely identified in-place files".into(),
+                    )
+                    .into());
+                }
+            }
+            if prepared.len() != expected.len() || !journal.supports_history_outcomes() {
+                return Err(JournalError::NotRollbackable(
+                    "journal cannot record the requested history evidence".into(),
+                )
+                .into());
+            }
+        }
+        Ok(Self {
+            expected,
+            results: HistoryFileVersions::new(),
+        })
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.expected
+            .is_some_and(|expected| expected.contains_key(path))
+    }
+
+    fn verify(&self, path: &Path, file: &std::fs::File) -> Result<(), PlanError> {
+        if let Some(expected) = self.expected.and_then(|expected| expected.get(path)) {
+            if HistoryFileVersion::capture(file).map_err(PlanError::Io)? != *expected {
+                return Err(PlanError::Stale(path.to_path_buf()));
+            }
+        }
+        Ok(())
+    }
+
+    fn held_reviewed_file(&self, path: &Path) -> Result<Option<std::fs::File>, PlanError> {
+        if !self.contains(path) {
+            return Ok(None);
+        }
+        let held = open_bound_file(path, false, false).map_err(PlanError::Io)?;
+        self.verify(path, &held)?;
+        Ok(Some(held))
+    }
+
+    fn record(&mut self, path: &Path, file: &std::fs::File) -> Result<(), PlanError> {
+        if self.contains(path) {
+            self.results.insert(
+                path.to_path_buf(),
+                HistoryFileVersion::capture(file).map_err(PlanError::Io)?,
+            );
+        }
+        Ok(())
+    }
+
+    fn complete(&self) -> Result<&HistoryFileVersions, PlanError> {
+        if self
+            .expected
+            .is_some_and(|expected| expected.len() != self.results.len())
+        {
+            return Err(JournalError::NotRollbackable(
+                "Missing grouped history file evidence".into(),
+            )
+            .into());
+        }
+        Ok(&self.results)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod native_flac;
 #[path = "plan_paths.rs"]
@@ -270,6 +396,93 @@ impl Executor {
         progress: &mut dyn FnMut(&ApplyProgress),
         cancel: &AtomicBool,
     ) -> Result<AppliedBatch, PlanError> {
+        Self::apply_inner(plan, journal, allowed_roots, progress, cancel, None)
+    }
+
+    /// Apply one reviewed operation spanning disjoint approved libraries.
+    /// Each row, including its rename/copy and sidecars, stays within the
+    /// original owning root. Root and source checks see held native files.
+    pub fn apply_grouped(
+        plan: &ChangePlan,
+        journal: &mut dyn UndoJournal,
+        allowed_roots: &[PathBuf],
+        verify_root: &GroupedFileVerifier<'_>,
+        verify_source: &GroupedFileVerifier<'_>,
+        progress: &mut dyn FnMut(&ApplyProgress),
+        cancel: &AtomicBool,
+    ) -> Result<AppliedBatch, PlanError> {
+        Self::apply_grouped_history(
+            plan,
+            journal,
+            allowed_roots,
+            verify_root,
+            verify_source,
+            None,
+            progress,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_grouped_history(
+        plan: &ChangePlan,
+        journal: &mut dyn UndoJournal,
+        allowed_roots: &[PathBuf],
+        verify_root: &GroupedFileVerifier<'_>,
+        verify_source: &GroupedFileVerifier<'_>,
+        history: Option<&HistoryFileVersions>,
+        progress: &mut dyn FnMut(&ApplyProgress),
+        cancel: &AtomicBool,
+    ) -> Result<AppliedBatch, PlanError> {
+        Self::apply_grouped_with_transfers(
+            plan,
+            journal,
+            allowed_roots,
+            verify_root,
+            verify_source,
+            history,
+            None,
+            progress,
+            cancel,
+        )
+    }
+
+    /// Apply reviewed transfers and their optional source-specific pruning policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_grouped_with_transfers(
+        plan: &ChangePlan,
+        journal: &mut dyn UndoJournal,
+        allowed_roots: &[PathBuf],
+        verify_root: &GroupedFileVerifier<'_>,
+        verify_source: &GroupedFileVerifier<'_>,
+        history: Option<&HistoryFileVersions>,
+        transfers: Option<&GroupedTransferReview<'_>>,
+        progress: &mut dyn FnMut(&ApplyProgress),
+        cancel: &AtomicBool,
+    ) -> Result<AppliedBatch, PlanError> {
+        Self::apply_inner(
+            plan,
+            journal,
+            allowed_roots,
+            progress,
+            cancel,
+            Some(GroupedApplyReview {
+                root: verify_root,
+                source: verify_source,
+                history,
+                transfers,
+            }),
+        )
+    }
+
+    fn apply_inner(
+        plan: &ChangePlan,
+        journal: &mut dyn UndoJournal,
+        allowed_roots: &[PathBuf],
+        progress: &mut dyn FnMut(&ApplyProgress),
+        cancel: &AtomicBool,
+        grouped_review: Option<GroupedApplyReview<'_>>,
+    ) -> Result<AppliedBatch, PlanError> {
         if crate::model::recovery_active() {
             return Err(JournalError::NotRollbackable(
                 "new user operations are refused during exact rollback".into(),
@@ -287,6 +500,12 @@ impl Executor {
         let rollback_policy = crate::model::RecoveryPolicy::capture().ok_or_else(policy_changed)?;
         ensure_operation_policy()?;
         ensure_unicode_plan(plan, allowed_roots)?;
+        for path in operation_paths(plan, &[]) {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(PlanError::Cancelled);
+            }
+            crate::path_lengths::validate(&path)?;
+        }
         if plan.changes.iter().any(|change| {
             change.copy
                 && (effective_rename(change).is_some() || !change.sidecar_renames.is_empty())
@@ -298,9 +517,53 @@ impl Executor {
             .into());
         }
         ensure_operation_policy()?;
-        let roots = canonical_roots(allowed_roots)?;
-        let _paths = pinned_paths::Scope::enter(&roots, operation_paths(plan, &[]))
-            .map_err(PlanError::Io)?;
+        let mut history = HistoryOutcomes::new(
+            grouped_review.as_ref().and_then(|review| review.history),
+            plan,
+            journal,
+        )?;
+        let transfers = grouped_review.as_ref().and_then(|review| review.transfers);
+        let roots;
+        let _paths = if let Some(review) = grouped_review {
+            let grouped = checked_grouped_roots(plan, allowed_roots, review.transfers)?;
+            roots = grouped.canonical();
+            let sources = plan
+                .changes
+                .iter()
+                .flat_map(|change| {
+                    std::iter::once(change.path.as_path()).chain(
+                        change
+                            .sidecar_renames
+                            .iter()
+                            .map(|(from, _)| from.as_path()),
+                    )
+                })
+                .collect();
+            pinned_paths::Scope::enter_grouped(
+                &roots,
+                operation_paths(plan, &[]),
+                grouped,
+                review.root,
+                Some(pinned_paths::ReviewSources {
+                    paths: sources,
+                    verify: review.source,
+                    cancel,
+                }),
+            )
+        } else {
+            roots = canonical_roots(allowed_roots)?;
+            pinned_paths::Scope::enter(&roots, operation_paths(plan, &[]))
+        }
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::Interrupted && cancel.load(Ordering::Acquire) {
+                PlanError::Cancelled
+            } else {
+                PlanError::Io(error)
+            }
+        })?;
+        if let Some(transfers) = transfers {
+            transfers.verify_destinations()?;
+        }
 
         // Keep native move identities from before any public callback. A later
         // row's preflight callback cannot endorse a replacement of an earlier row.
@@ -341,6 +604,8 @@ impl Executor {
             ensure_storable_custom_names(change)?;
             if let Some(target) = effective_rename(change) {
                 let canonical_target = resolve_target_within_roots(target, &roots)?;
+                pinned_paths::check_grouped_target(target, &canonical_target)
+                    .map_err(PlanError::Io)?;
                 // The planned spelling, not the canonical one: canonicalizing a
                 // name the file system folds can hand back the file's own.
                 ensure_target_free(&change.path, target, change.copy)?;
@@ -354,6 +619,7 @@ impl Executor {
             for (from, to) in &change.sidecar_renames {
                 ensure_within_roots(from, &roots)?;
                 let canonical_target = resolve_target_within_roots(to, &roots)?;
+                pinned_paths::check_grouped_target(to, &canonical_target).map_err(PlanError::Io)?;
                 ensure_target_free(from, to, change.copy)?;
                 if !planned_targets.insert(canonical_target.clone()) {
                     return Err(PlanError::RenameCollision(canonical_target));
@@ -390,10 +656,13 @@ impl Executor {
             // Write pruning intent before anything can remove a source parent.
             // A crash may leave some candidates unpruned; recreating an existing
             // authorized directory during Undo is harmless.
-            removed_dirs: if plan.prune_empty_dirs {
-                pruning_candidates(plan, &roots, &[])
-            } else {
-                Vec::new()
+            removed_dirs: {
+                let sources = transfers.and_then(|review| review.prune_sources);
+                if sources.map_or(plan.prune_empty_dirs, |selected| !selected.is_empty()) {
+                    pruning_candidates(plan, &roots, &[], sources)
+                } else {
+                    Vec::new()
+                }
             },
             allowed_roots: roots.clone(),
             copy_stamps: move_proofs,
@@ -408,7 +677,7 @@ impl Executor {
                 JournalError::NotRollbackable("native journal capability disappeared".into())
             })?;
             ensure_operation_policy()?;
-            return native_flac::apply(batch, captured, driver, progress, cancel);
+            return native_flac::apply(batch, captured, driver, progress, cancel, &mut history);
         }
         let mut move_context = MoveContext::compile(BatchId(0), plan, &batch.copy_stamps, &roots)?;
         ensure_operation_policy()?;
@@ -443,6 +712,7 @@ impl Executor {
                 &mut steps,
                 journal,
                 batch.id,
+                &mut history,
             )
         }));
         let removed_dirs = match phase {
@@ -478,7 +748,7 @@ impl Executor {
         batch.interrupted = false;
         let finish = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ensure_operation_policy()?;
-            journal.finish(batch.id, &batch)?;
+            journal.finish_with_history(batch.id, &batch, history.complete()?)?;
             ensure_operation_policy()
         }));
         match finish {
@@ -524,6 +794,7 @@ impl Executor {
         steps: &mut Steps,
         journal: &mut dyn UndoJournal,
         batch_id: BatchId,
+        history: &mut HistoryOutcomes<'_>,
     ) -> Result<Vec<PathBuf>, PlanError> {
         let before_blocks: HashMap<_, _> = block_fingerprints
             .iter()
@@ -549,6 +820,7 @@ impl Executor {
                         return Err(PlanError::Stale(change.path.clone()));
                     }
                 }
+                let history_file = history.held_reviewed_file(path)?;
                 ensure_not_stale_at(change, path)?;
                 if let Some(before) = before_blocks.get(change.path.as_path()) {
                     if file_fingerprint(path)?.as_slice() != *before {
@@ -574,6 +846,9 @@ impl Executor {
                     written
                         .block_outcomes
                         .insert(change.path.clone(), file_fingerprint(path)?);
+                }
+                if let Some(held) = &history_file {
+                    history.record(path, held)?;
                 }
                 Ok(())
             })?;
@@ -776,11 +1051,7 @@ impl Executor {
             }
         }
         ensure_operation_policy()?;
-        let pruned = if plan.prune_empty_dirs {
-            prune_emptied_dirs(pruning_intent, roots, &written.created_dirs)
-        } else {
-            Vec::new()
-        };
+        let pruned = prune_emptied_dirs(pruning_intent, roots, &written.created_dirs);
         pinned_paths::validate().map_err(PlanError::Io)?;
         Ok(pruned)
     }
@@ -835,6 +1106,158 @@ impl Executor {
         mode: UndoMode,
         progress: &mut dyn FnMut(&ApplyProgress),
     ) -> Result<UndoReport, PlanError> {
+        Self::undo_inner(journal, batch_id, allowed_roots, mode, progress, None, None)
+    }
+
+    /// Strict Undo with a caller-owned operation key. The durable journal
+    /// records completion with batch removal so callers can recover a lost reply.
+    pub fn undo_with_key(
+        journal: &mut dyn UndoJournal,
+        batch_id: BatchId,
+        allowed_roots: &[PathBuf],
+        operation_key: &str,
+        progress: &mut dyn FnMut(&ApplyProgress),
+    ) -> Result<UndoReport, PlanError> {
+        Self::undo_inner(
+            journal,
+            batch_id,
+            allowed_roots,
+            UndoMode::Strict,
+            progress,
+            Some(operation_key),
+            None,
+        )
+    }
+
+    pub fn undo_with_key_mode(
+        journal: &mut dyn UndoJournal,
+        batch_id: BatchId,
+        allowed_roots: &[PathBuf],
+        operation_key: &str,
+        mode: UndoMode,
+        progress: &mut dyn FnMut(&ApplyProgress),
+    ) -> Result<UndoReport, PlanError> {
+        Self::undo_inner(
+            journal,
+            batch_id,
+            allowed_roots,
+            mode,
+            progress,
+            Some(operation_key),
+            None,
+        )
+    }
+
+    /// Strict keyed Undo that reopens and verifies the same approved-root
+    /// partition that originally authorized the grouped operation.
+    pub fn undo_grouped_with_key(
+        journal: &mut dyn UndoJournal,
+        batch_id: BatchId,
+        allowed_roots: &[PathBuf],
+        operation_key: &str,
+        verify_root: &GroupedFileVerifier<'_>,
+        progress: &mut dyn FnMut(&ApplyProgress),
+    ) -> Result<UndoReport, PlanError> {
+        Self::undo_inner(
+            journal,
+            batch_id,
+            allowed_roots,
+            UndoMode::Strict,
+            progress,
+            Some(operation_key),
+            Some(GroupedUndoReview {
+                root: verify_root,
+                history: None,
+                transfers: None,
+            }),
+        )
+    }
+
+    pub fn undo_grouped_with_key_mode(
+        journal: &mut dyn UndoJournal,
+        batch_id: BatchId,
+        allowed_roots: &[PathBuf],
+        operation_key: &str,
+        mode: UndoMode,
+        verify_root: &GroupedFileVerifier<'_>,
+        progress: &mut dyn FnMut(&ApplyProgress),
+    ) -> Result<UndoReport, PlanError> {
+        Self::undo_inner(
+            journal,
+            batch_id,
+            allowed_roots,
+            mode,
+            progress,
+            Some(operation_key),
+            Some(GroupedUndoReview {
+                root: verify_root,
+                history: None,
+                transfers: None,
+            }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn undo_grouped_history(
+        journal: &mut dyn UndoJournal,
+        batch_id: BatchId,
+        allowed_roots: &[PathBuf],
+        operation_key: &str,
+        mode: UndoMode,
+        verify_root: &GroupedFileVerifier<'_>,
+        history: &HistoryFileVersions,
+        progress: &mut dyn FnMut(&ApplyProgress),
+    ) -> Result<UndoReport, PlanError> {
+        Self::undo_grouped_with_transfers(
+            journal,
+            batch_id,
+            allowed_roots,
+            operation_key,
+            mode,
+            verify_root,
+            Some(history),
+            None,
+            progress,
+        )
+    }
+
+    /// Undo an earlier reviewed transfer using the same pinned root authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn undo_grouped_with_transfers(
+        journal: &mut dyn UndoJournal,
+        batch_id: BatchId,
+        allowed_roots: &[PathBuf],
+        operation_key: &str,
+        mode: UndoMode,
+        verify_root: &GroupedFileVerifier<'_>,
+        history: Option<&HistoryFileVersions>,
+        transfers: Option<&GroupedTransferReview<'_>>,
+        progress: &mut dyn FnMut(&ApplyProgress),
+    ) -> Result<UndoReport, PlanError> {
+        Self::undo_inner(
+            journal,
+            batch_id,
+            allowed_roots,
+            mode,
+            progress,
+            Some(operation_key),
+            Some(GroupedUndoReview {
+                root: verify_root,
+                history,
+                transfers,
+            }),
+        )
+    }
+
+    fn undo_inner(
+        journal: &mut dyn UndoJournal,
+        batch_id: BatchId,
+        allowed_roots: &[PathBuf],
+        mode: UndoMode,
+        progress: &mut dyn FnMut(&ApplyProgress),
+        operation_key: Option<&str>,
+        grouped_review: Option<GroupedUndoReview<'_>>,
+    ) -> Result<UndoReport, PlanError> {
         if crate::model::recovery_active() {
             return Err(JournalError::NotRollbackable(
                 "new user operations are refused during exact rollback".into(),
@@ -850,6 +1273,10 @@ impl Executor {
         }
         let _policy = crate::model::OperationPolicy::enter().ok_or_else(policy_changed)?;
         ensure_operation_policy()?;
+        if let Some(key) = operation_key {
+            journal.check_undo_key(key)?;
+            ensure_operation_policy()?;
+        }
         let mut report = UndoReport::default();
         let batch = journal
             .batch(batch_id)?
@@ -867,25 +1294,57 @@ impl Executor {
             }
         }
 
-        let mut roots = canonical_roots(allowed_roots)?;
-        for root in &batch.allowed_roots {
-            if !roots.contains(root) {
-                roots.push(root.clone());
+        let mut history = HistoryOutcomes::new(
+            grouped_review.as_ref().and_then(|review| review.history),
+            &batch.plan,
+            journal,
+        )?;
+        let grouped = grouped_review
+            .as_ref()
+            .map(|review| checked_grouped_roots(&batch.plan, allowed_roots, review.transfers))
+            .transpose()?;
+        let roots = if let Some(grouped) = &grouped {
+            grouped.canonical()
+        } else {
+            let mut roots = canonical_roots(allowed_roots)?;
+            for root in &batch.allowed_roots {
+                if !roots.contains(root) {
+                    roots.push(root.clone());
+                }
             }
-        }
+            roots
+        };
         let _move_context =
             MoveContextScope::enter(batch.id, &batch.plan, &batch.copy_stamps, &roots)?;
         let move_stages = journal.move_stages(batch_id)?;
         ensure_operation_policy()?;
-        let _paths = pinned_paths::Scope::enter(
-            &roots,
-            operation_paths(&batch.plan, &batch.copy_stamps).chain(
-                move_stages
-                    .iter()
-                    .flat_map(|stage| [stage.from.clone(), stage.to.clone(), stage.path.clone()]),
-            ),
-        )
+        let transfers = grouped_review.as_ref().and_then(|review| review.transfers);
+        let paths = operation_paths(&batch.plan, &batch.copy_stamps).chain(
+            move_stages
+                .iter()
+                .flat_map(|stage| [stage.from.clone(), stage.to.clone(), stage.path.clone()]),
+        );
+        let _paths = if let (Some(grouped), Some(review)) = (grouped, grouped_review) {
+            check_grouped_history(&batch, &move_stages, &grouped, &roots, review.transfers)?;
+            pinned_paths::Scope::enter_grouped(&roots, paths, grouped, review.root, None)
+        } else {
+            pinned_paths::Scope::enter(&roots, paths)
+        }
         .map_err(PlanError::Io)?;
+        if let Some(transfers) = transfers {
+            transfers.verify_destinations()?;
+        }
+        // Check every reviewed file before Undo can write the first source.
+        // Each write then checks the same version on its own bound file.
+        if let Some(expected) = history.expected {
+            for path in expected.keys() {
+                let held = open_bound_file(path, false, false).map_err(PlanError::Io)?;
+                history.verify(path, &held).map_err(|error| match error {
+                    PlanError::Stale(path) => PlanError::UndoPreflightConflict(path),
+                    other => other,
+                })?;
+            }
+        }
         if batch.native_tags {
             if !batch.copy_stamps.is_empty() || !move_stages.is_empty() {
                 return Err(JournalError::NotRollbackable(
@@ -899,7 +1358,15 @@ impl Executor {
                     JournalError::NotRollbackable("native journal capability unavailable".into())
                 })?;
                 ensure_operation_policy()?;
-                return native_flac::undo(&batch, driver, mode, progress, false);
+                return native_flac::undo(
+                    &batch,
+                    driver,
+                    mode,
+                    progress,
+                    false,
+                    operation_key,
+                    Some(&mut history),
+                );
             }
             #[cfg(not(target_os = "linux"))]
             return Err(JournalError::NotRollbackable(
@@ -972,7 +1439,13 @@ impl Executor {
         match mode {
             UndoMode::Strict => {
                 if let Some((_, first)) = changed.first() {
-                    return Err(PlanError::ChangedSinceApplied(first.path.clone()));
+                    return Err(
+                        if operation_key.is_some() && move_stages.is_empty() && !batch.interrupted {
+                            PlanError::UndoPreflightConflict(first.path.clone())
+                        } else {
+                            PlanError::ChangedSinceApplied(first.path.clone())
+                        },
+                    );
                 }
             }
             UndoMode::KeepChanged => {
@@ -1056,12 +1529,16 @@ impl Executor {
             // stripped is the one the app reads from: put it back first and the
             // restoring writes land on the same block they were taken from.
             with_bound_path(&change.path, true, |path| {
+                let history_file = history.held_reviewed_file(path)?;
                 if let Some(target) = effective_rename(change) {
                     ensure_move_identity(target, path, &copy_stamps)?;
                 }
                 if let Some(fingerprint) = block_expected.get(change.path.as_path()) {
                     let current = file_fingerprint(path)?;
                     if current == fingerprint.before {
+                        if let Some(held) = &history_file {
+                            history.record(path, held)?;
+                        }
                         return Ok(());
                     }
                     if fingerprint.after.as_ref() != Some(&current) {
@@ -1107,6 +1584,9 @@ impl Executor {
                 if let Some(&recorded) = revisions.get(change.path.as_path()) {
                     restore_revision_value(path, recorded)?;
                 }
+                if let Some(held) = &history_file {
+                    history.record(path, held)?;
+                }
                 Ok(())
             })?;
             steps.done();
@@ -1133,7 +1613,7 @@ impl Executor {
         ensure_operation_policy()?;
         // Successful terminal removal is the commit boundary. An arbitrary
         // adapter's post-delete callback cannot be uncommitted by this API.
-        journal.rollback(batch_id)?;
+        journal.complete_undo_with_history(batch_id, operation_key, history.complete()?)?;
         Ok(report)
     }
 }
@@ -1636,6 +2116,86 @@ fn canonical_roots(allowed_roots: &[PathBuf]) -> Result<Vec<PathBuf>, PlanError>
         Some(error) if roots.is_empty() => Err(PlanError::Io(error)),
         _ => Ok(roots),
     }
+}
+
+fn checked_grouped_roots(
+    plan: &ChangePlan,
+    allowed_roots: &[PathBuf],
+    transfers: Option<&GroupedTransferReview<'_>>,
+) -> Result<pinned_paths::GroupedRoots, PlanError> {
+    let grouped = pinned_paths::GroupedRoots::new(allowed_roots).map_err(PlanError::Io)?;
+    for change in &plan.changes {
+        grouped.owner(&change.path).map_err(PlanError::Io)?;
+        if let Some(target) = &change.rename_to {
+            check_grouped_transfer(&grouped, &change.path, target, transfers)?;
+        }
+        for (from, to) in &change.sidecar_renames {
+            grouped
+                .require_same_root(&change.path, [from.as_path()])
+                .map_err(PlanError::Io)?;
+            check_grouped_transfer(&grouped, from, to, transfers)?;
+            if let Some(target) = &change.rename_to {
+                grouped
+                    .require_same_root(target, [to.as_path()])
+                    .map_err(PlanError::Io)?;
+            }
+        }
+    }
+    Ok(grouped)
+}
+
+fn check_grouped_transfer(
+    grouped: &pinned_paths::GroupedRoots,
+    from: &Path,
+    to: &Path,
+    transfers: Option<&GroupedTransferReview<'_>>,
+) -> Result<(), PlanError> {
+    let source = grouped.owner(from).map_err(PlanError::Io)?;
+    let target = grouped.owner(to).map_err(PlanError::Io)?;
+    if source != target && !transfers.is_some_and(|review| (review.authorize)(from, to)) {
+        return Err(PlanError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "A grouped transfer requires an explicitly reviewed destination",
+        )));
+    }
+    Ok(())
+}
+
+fn check_grouped_history(
+    batch: &AppliedBatch,
+    stages: &[MoveStage],
+    grouped: &pinned_paths::GroupedRoots,
+    roots: &[PathBuf],
+    transfers: Option<&GroupedTransferReview<'_>>,
+) -> Result<(), PlanError> {
+    if batch.allowed_roots.len() != roots.len()
+        || roots.iter().any(|root| !batch.allowed_roots.contains(root))
+    {
+        return Err(JournalError::NotRollbackable(
+            "Grouped history's approved roots changed".into(),
+        )
+        .into());
+    }
+    for stamp in &batch.copy_stamps {
+        grouped.owner(&stamp.path).map_err(PlanError::Io)?;
+        if let Some(original) = &stamp.undo_path {
+            check_grouped_transfer(grouped, original, &stamp.path, transfers)?;
+        }
+    }
+    for stage in stages {
+        grouped.owner(&stage.target).map_err(PlanError::Io)?;
+        grouped
+            .require_same_root(&stage.from, [stage.path.as_path()])
+            .map_err(PlanError::Io)?;
+        check_grouped_transfer(grouped, &stage.from, &stage.to, transfers)?;
+    }
+    for directory in batch.created_dirs.iter().chain(&batch.removed_dirs) {
+        grouped.owner(directory).map_err(PlanError::Io)?;
+        if grouped.is_root(directory) {
+            return Err(PlanError::OutsideRoot(directory.clone()));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_unicode_plan(plan: &ChangePlan, roots: &[PathBuf]) -> Result<(), PlanError> {
@@ -3157,32 +3717,55 @@ fn remove_recorded_copy_with(
     Ok(())
 }
 
+fn move_sources(change: &FileChange) -> impl Iterator<Item = &Path> {
+    std::iter::once(change.path.as_path()).chain(
+        change
+            .sidecar_renames
+            .iter()
+            .map(|(from, _)| from.as_path()),
+    )
+}
+
 /// Existing source parents a move may empty, deepest first. Capture these in
 /// the initial journal record so even a crash during pruning leaves Undo the
 /// authorized parents it needs. Roots and directories created by this batch
 /// are excluded; containment is verified while the parents still exist.
-fn pruning_candidates(plan: &ChangePlan, roots: &[PathBuf], created: &[PathBuf]) -> Vec<PathBuf> {
+fn pruning_candidates(
+    plan: &ChangePlan,
+    roots: &[PathBuf],
+    created: &[PathBuf],
+    selected: Option<&BTreeSet<PathBuf>>,
+) -> Vec<PathBuf> {
+    // A disabled move can empty the same folder as an enabled one. Keep its
+    // parents even if the rest of the reviewed batch chose to prune.
+    let mut kept = HashSet::new();
+    if let Some(selected) = selected {
+        for change in plan.changes.iter().filter(|change| {
+            !change.copy && effective_rename(change).is_some() && !selected.contains(&change.path)
+        }) {
+            for source in move_sources(change) {
+                kept.extend(source.ancestors().skip(1).map(Path::to_owned));
+            }
+        }
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     for change in &plan.changes {
-        if change.copy || effective_rename(change).is_none() {
+        if change.copy
+            || effective_rename(change).is_none()
+            || selected.is_some_and(|sources| !sources.contains(&change.path))
+        {
             continue;
         }
         // The file's own folder, and every folder a file travelling with it came
         // out of (#161): carrying a `Scans/` subfolder away empties it, and an
         // empty subfolder left behind would keep its parent from being pruned.
-        let sources = std::iter::once(change.path.as_path()).chain(
-            change
-                .sidecar_renames
-                .iter()
-                .map(|(from, _)| from.as_path()),
-        );
-        for source in sources {
+        for source in move_sources(change) {
             let mut dir = source.parent();
             while let Some(current) = dir {
                 let owned = current.to_path_buf();
                 // A root reached through a parent symlink is still a boundary.
-                if !is_prunable_parent(current, roots) {
+                if kept.contains(current) || !is_prunable_parent(current, roots) {
                     break;
                 }
                 if seen.insert(owned.clone()) {
@@ -3656,12 +4239,17 @@ pub enum PlanError {
     Stale(PathBuf),
     #[error("file recovery required at {}: {reason}", .path.display())]
     RecoveryRequired { path: PathBuf, reason: String },
+    #[error(transparent)]
+    PathLength(#[from] crate::path_lengths::PathLengthError),
     #[error("rename target already exists: {0}")]
     RenameCollision(PathBuf),
     /// Undo found a field that has changed since the batch was applied (#658),
     /// and would have written the old value over that later edit.
     #[error("file changed since the batch was applied: {0}")]
     ChangedSinceApplied(PathBuf),
+    /// A keyed Undo verified the conflict before starting the mutation.
+    #[error("file changed after the batch was applied: {}", .0.display())]
+    UndoPreflightConflict(PathBuf),
     #[error("path resolves outside the allowed root: {0}")]
     OutsideRoot(PathBuf),
     #[error("journal error: {0}")]
@@ -3703,6 +4291,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tagrex-plan-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlong_sidecar_destination_is_rejected_before_other_writes() {
+        let dir = temp_dir("long-path-preflight");
+        let audio = dir.join("track.flac");
+        let sidecar = dir.join("track.txt");
+        std::fs::write(&audio, b"unchanged audio").unwrap();
+        std::fs::write(&sidecar, b"unchanged sidecar").unwrap();
+        let target = dir.join("new").join(format!("{}.txt", "é".repeat(150)));
+        let mut change = change_for(&audio, "New");
+        change
+            .sidecar_renames
+            .push((sidecar.clone(), target.clone()));
+        let plan = ChangePlan {
+            changes: vec![change],
+            ..ChangePlan::default()
+        };
+        let mut journal = crate::journal::VecJournal::new();
+        let result = Executor::apply(&plan, &mut journal, std::slice::from_ref(&dir));
+        assert!(matches!(result, Err(PlanError::PathLength(error)) if error.path == target));
+        assert_eq!(std::fs::read(audio).unwrap(), b"unchanged audio");
+        assert_eq!(std::fs::read(sidecar).unwrap(), b"unchanged sidecar");
+        assert!(!dir.join("new").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A file the plan reached but that is no longer there cannot be put back:

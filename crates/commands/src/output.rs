@@ -305,6 +305,7 @@ type PublicationHook = Box<dyn FnMut(&Path)>;
 thread_local! { static PUBLICATION_HOOK: std::cell::RefCell<Option<PublicationHook>> = const { std::cell::RefCell::new(None) }; }
 
 mod ownership;
+pub use ownership::audio_replace::AudioAuthorityCheck;
 pub(crate) use ownership::audio_replace::{AudioReplacement, CompletedReplacement};
 pub use ownership::audio_set::{write_new_cue, AudioDestination, AudioPublishedFolder, AudioSet};
 #[cfg(windows)]

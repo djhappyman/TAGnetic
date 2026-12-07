@@ -8,6 +8,11 @@ const errors = new WeakMap();
 test.beforeEach(async ({ page }) => {
   const issues = []; errors.set(page, issues);
   page.on('pageerror', error => issues.push(error.message));
+  await page.addInitScript(() => {
+    localStorage.setItem('tagrex.sshProfiles', JSON.stringify([{
+      id: 'fixture', name: 'Fixture SSH', primary: '#347d76', target: { host: 'fixture' },
+    }]));
+  });
   await page.route('http://tagrex.test/**', async route => {
     const path = resolve(root, '.' + new URL(route.request().url()).pathname);
     if (!path.startsWith(root + sep)) return route.abort();
@@ -27,6 +32,68 @@ async function staged(page, title) {
   await page.locator('#editor-field-title').fill(title);
   await expect.poll(() => page.evaluate(() => window.mcpFixture.state.manual?.changes[0]?.tag_changes.find(field => field.field === 'title')?.new)).toBe(title);
 }
+
+async function selectSource(page, name, menuOpen = false) {
+  if (!menuOpen) await page.getByRole('button', { name: 'TAGnetic music sources' }).click();
+  await page.getByRole('button', { name, exact: true }).click();
+}
+
+test('switching is blocked until an in-flight Local Apply or Undo settles', async ({ page }) => {
+  await staged(page, 'Pending Local write');
+  const serverAddress = page.locator('#remote-source-address');
+  const grid = page.getByRole('grid', { name: 'Audio files' });
+  for (const [command, button] of [['apply_plan', '#diff-apply'], ['undo', '#undo']]) {
+    await page.evaluate(command => {
+      window.mcpFixture.state.heldCommand = command;
+      window.mcpFixture.state.releaseCommand = null;
+    }, command);
+    await page.locator(button).click();
+    await expect.poll(() => page.evaluate(() => typeof window.mcpFixture.state.releaseCommand)).toBe('function');
+    await selectSource(page, 'Fixture SSH');
+    await expect(page.getByText('Finish the open task before switching music sources.')).toBeVisible();
+    await expect(serverAddress).toBeHidden();
+    await expect(grid.locator('tr[data-path]')).toHaveCount(3);
+    await page.evaluate(() => window.mcpFixture.state.releaseCommand());
+    await expect(page.locator('#mode-col')).not.toHaveAttribute('inert', '');
+    await selectSource(page, 'Fixture SSH', true);
+    await expect(serverAddress).toBeVisible();
+    await expect(serverAddress).toHaveText('Fixture SSH');
+    await expect(grid).toBeVisible();
+    await selectSource(page, 'Local');
+    await expect(serverAddress).toBeHidden();
+    await expect(grid.locator('tr[data-path]')).toHaveCount(3);
+  }
+});
+
+test('Local agent requests cannot present or adopt a draft in the SSH workspace', async ({ page }) => {
+  const payload = { draftId: 'fixture-draft', principalId: 'fixture-agent' };
+  await page.evaluate(detail => {
+    const { state } = window.mcpFixture;
+    state.adoptPlan = { changes: [{ path: window.tagrex.tracks[0].path, tag_changes: [] }] };
+    state.heldCommand = 'mcp_adopt_draft';
+    document.dispatchEvent(new CustomEvent('tagrex:adopt-agent-draft', { detail }));
+  }, payload);
+  await expect.poll(() => page.evaluate(() => typeof window.mcpFixture.state.releaseCommand)).toBe('function');
+  await selectSource(page, 'Fixture SSH');
+  const serverAddress = page.locator('#remote-source-address');
+  await expect(serverAddress).toBeVisible();
+  await expect(serverAddress).toHaveText('Fixture SSH');
+  await expect(page.getByRole('grid', { name: 'Audio files' }).locator('tr[data-path]')).toHaveCount(0);
+  await page.evaluate(detail => {
+    const { state, emit } = window.mcpFixture;
+    state.presentationRequests = 0;
+    document.addEventListener('tagrex:review-agent-draft', () => state.presentationRequests++);
+    emit('ui_present', { module: 'renamer', draft: detail.draftId, principal_id: detail.principalId });
+    document.dispatchEvent(new CustomEvent('tagrex:adopt-agent-draft', { detail }));
+    state.releaseCommand();
+  }, payload);
+  await expect(page.getByText('Switch to Local to adopt this agent draft.', { exact: true }).first()).toBeVisible();
+  expect(await page.evaluate(() => ({
+    requests: window.mcpFixture.state.presentationRequests,
+    adoptions: window.mcpFixture.state.calls.filter(command => command === 'mcp_adopt_draft').length,
+    remoteStage: window.tagrex.previewPlan?.changes.length || 0,
+  }))).toEqual({ requests: 0, adoptions: 1, remoteStage: 0 });
+});
 
 async function shared(page) {
   await page.evaluate(() => {

@@ -516,11 +516,19 @@ fn apply_file(
     ordinal: usize,
     captured: &Captured,
     cancel: &AtomicBool,
+    history: &mut HistoryOutcomes<'_>,
 ) -> Result<(), PlanError> {
     let change = &batch.plan.changes[ordinal];
     let _phase = IoPhase::enter(cancel)?;
     io_stage(admission::Stage::Work("Apply source binding"));
     let original = bound(change, &captured.intent.identity)?;
+    let history_file = if history.contains(&change.path) {
+        let held = original.held_file().map_err(PlanError::Io)?;
+        history.verify(&change.path, &held)?;
+        Some(held)
+    } else {
+        None
+    };
     let mut driver = Driver {
         journal,
         batch,
@@ -605,6 +613,9 @@ fn apply_file(
     // Check their actual persisted representation before full-image retirement.
     let record = published.record().clone();
     verify_finish(&mut driver, &record).map_err(|e| recovery(&change.path, e))?;
+    if let Some(held) = history_file {
+        history.record(&change.path, &held)?;
+    }
     io_stage(admission::Stage::Work("Apply retirement"));
     published
         .retire(|_| Ok(()), &mut driver, &mut observed)
@@ -616,6 +627,7 @@ pub(super) fn apply(
     journal: &mut dyn NativeJournal,
     progress: &mut dyn FnMut(&ApplyProgress),
     cancel: &AtomicBool,
+    history: &mut HistoryOutcomes<'_>,
 ) -> Result<AppliedBatch, PlanError> {
     let rollback_policy = crate::model::RecoveryPolicy::capture()
         .ok_or_else(|| error("native operation policy changed before admission"))?;
@@ -654,6 +666,7 @@ pub(super) fn apply(
                     ordinal,
                     &Captured { patches, intent },
                     cancel,
+                    history,
                 )?;
                 batch
                     .applied_values
@@ -663,7 +676,7 @@ pub(super) fn apply(
             }
             ensure_operation_policy()?;
             batch.interrupted = false;
-            journal.finish_native(&batch)?;
+            journal.finish_native_with_history(&batch, history.complete()?)?;
             ensure_operation_policy()?;
             Ok(())
         }));
@@ -673,7 +686,15 @@ pub(super) fn apply(
             let _rollback_policy = rollback_policy.enter();
             batch.interrupted = true;
             let _ = journal.retain_native(&batch);
-            return match undo(&batch, journal, UndoMode::KeepChanged, &mut |_| {}, true) {
+            return match undo(
+                &batch,
+                journal,
+                UndoMode::KeepChanged,
+                &mut |_| {},
+                true,
+                None,
+                None,
+            ) {
                 Ok(_) => Err(cause),
                 Err(PlanError::RollbackIncomplete { count, first, .. }) => {
                     Err(PlanError::RollbackIncomplete {
@@ -689,7 +710,15 @@ pub(super) fn apply(
             let _rollback_policy = rollback_policy.enter();
             batch.interrupted = true;
             let _ = journal.retain_native(&batch);
-            let _ = undo(&batch, journal, UndoMode::KeepChanged, &mut |_| {}, true);
+            let _ = undo(
+                &batch,
+                journal,
+                UndoMode::KeepChanged,
+                &mut |_| {},
+                true,
+                None,
+                None,
+            );
             std::panic::resume_unwind(payload)
         }
     }
@@ -976,7 +1005,7 @@ fn undo_file(
     operation: u8,
 ) -> Result<(), PlanError> {
     let phase = IoPhase::enter(&NEVER)?;
-    undo_file_admitted(store, journal, batch, valid, operation, &phase)
+    undo_file_admitted(store, journal, batch, valid, operation, &phase, None)
 }
 fn undo_file_admitted(
     store: &Store,
@@ -985,8 +1014,17 @@ fn undo_file_admitted(
     valid: Validated,
     operation: u8,
     _phase: &IoPhase,
+    mut history: Option<&mut HistoryOutcomes<'_>>,
 ) -> Result<(), PlanError> {
     let change = &batch.plan.changes[valid.entry.ordinal];
+    let history_file =
+        if let Some(history) = history.as_deref().filter(|h| h.contains(&change.path)) {
+            let held = valid.original.held_file().map_err(PlanError::Io)?;
+            history.verify(&change.path, &held)?;
+            Some(held)
+        } else {
+            None
+        };
     let mut driver = Driver {
         journal,
         batch,
@@ -1071,6 +1109,9 @@ fn undo_file_admitted(
         .map_err(|e| recovery(&change.path, e))?;
     let record = published.record().clone();
     verify_finish(&mut driver, &record).map_err(error)?;
+    if let (Some(history), Some(held)) = (history.as_mut(), history_file) {
+        history.record(&change.path, &held)?;
+    }
     io_stage(admission::Stage::Work("Undo retirement"));
     published
         .retire(|_| Ok(()), &mut driver, &mut Trace)
@@ -1200,12 +1241,28 @@ pub(super) fn undo(
     mode: UndoMode,
     progress: &mut dyn FnMut(&ApplyProgress),
     rollback: bool,
+    operation_key: Option<&str>,
+    mut history: Option<&mut HistoryOutcomes<'_>>,
 ) -> Result<UndoReport, PlanError> {
+    if operation_key.is_some() && !journal.supports_undo_keys() {
+        return Err(JournalError::NotRollbackable(
+            "native journal does not support keyed Undo".into(),
+        )
+        .into());
+    }
     let rollback_policy = crate::model::RecoveryPolicy::capture()
         .ok_or_else(|| error("native Undo policy changed before admission"))?;
     let entries = journal.entries(batch)?;
     ensure_operation_policy()?;
-    let (mut validated, unreached, report) = validated(batch, entries, mode, rollback)?;
+    let (mut validated, unreached, report) =
+        validated(batch, entries, mode, rollback).map_err(|cause| match cause {
+            PlanError::ChangedSinceApplied(path)
+                if operation_key.is_some() && !batch.interrupted =>
+            {
+                PlanError::UndoPreflightConflict(path)
+            }
+            cause => cause,
+        })?;
     let store = journal.store()?;
     ensure_operation_policy()?;
     attach_records(batch, &mut validated, &unreached, &store)?;
@@ -1234,7 +1291,21 @@ pub(super) fn undo(
                     // Once admitted, include the attempt even if publication
                     // succeeds before an acknowledgement/retirement fails.
                     completed.push(ordinal);
-                    undo_file_admitted(&store, journal, batch, valid, 1, &phase)?;
+                    undo_file_admitted(
+                        &store,
+                        journal,
+                        batch,
+                        valid,
+                        1,
+                        &phase,
+                        history.as_deref_mut(),
+                    )?;
+                } else if let Some(history) =
+                    history.as_deref_mut().filter(|h| h.contains(&change.path))
+                {
+                    let held = valid.original.held_file().map_err(PlanError::Io)?;
+                    history.verify(&change.path, &held)?;
+                    history.record(&change.path, &held)?;
                 }
                 ensure_operation_policy()?;
                 steps.done();
@@ -1274,10 +1345,20 @@ pub(super) fn undo(
             first,
         });
     }
-    if let Err(cause) = journal.remove_native(batch.id) {
+    let completed_receipt = (|| -> Result<(), PlanError> {
+        let empty = HistoryFileVersions::new();
+        let outcomes = history
+            .as_deref()
+            .map(HistoryOutcomes::complete)
+            .transpose()?
+            .unwrap_or(&empty);
+        journal.complete_native_undo_with_history(batch.id, operation_key, outcomes)?;
+        Ok(())
+    })();
+    if let Err(cause) = completed_receipt {
         let _rollback_policy = rollback_policy.enter();
         return match rollback_undo(batch, journal, &store, &completed) {
-            Ok(()) => Err(cause.into()),
+            Ok(()) => Err(cause),
             Err(other) => Err(recovery(
                 &batch.plan.changes[0].path,
                 format!("{cause}; Undo rollback also failed: {other}"),

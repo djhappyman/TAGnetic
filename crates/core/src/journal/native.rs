@@ -81,8 +81,46 @@ pub trait NativeJournal {
         receipts: &[u8],
     ) -> Result<(), JournalError>;
     fn finish_native(&mut self, batch: &AppliedBatch) -> Result<(), JournalError>;
+    fn finish_native_with_history(
+        &mut self,
+        batch: &AppliedBatch,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        if !outcomes.is_empty() {
+            return Err(invalid("native journal cannot record history outcomes"));
+        }
+        self.finish_native(batch)
+    }
     fn retain_native(&mut self, batch: &AppliedBatch) -> Result<(), JournalError>;
     fn remove_native(&mut self, id: BatchId) -> Result<(), JournalError>;
+
+    fn supports_undo_keys(&self) -> bool {
+        false
+    }
+
+    fn complete_native_undo(
+        &mut self,
+        id: BatchId,
+        operation_key: Option<&str>,
+    ) -> Result<(), JournalError> {
+        if operation_key.is_some() {
+            return Err(invalid("native journal does not support keyed Undo"));
+        }
+        self.remove_native(id)
+    }
+    fn complete_native_undo_with_history(
+        &mut self,
+        id: BatchId,
+        key: Option<&str>,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        if !outcomes.is_empty() {
+            return Err(invalid(
+                "native journal cannot record Undo history outcomes",
+            ));
+        }
+        self.complete_native_undo(id, key)
+    }
 }
 pub(crate) struct Profile {
     parent: File,
@@ -775,7 +813,15 @@ impl NativeJournal for SqliteJournal {
         Ok(())
     }
     fn finish_native(&mut self, batch: &AppliedBatch) -> Result<(), JournalError> {
-        self.finish_with_validation(batch.id, batch, |journal| {
+        self.finish_native_with_history(batch, &HistoryFileVersions::new())
+    }
+
+    fn finish_native_with_history(
+        &mut self,
+        batch: &AppliedBatch,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        self.finish_with_validation_and_history(batch.id, batch, outcomes, |journal| {
             let persisted = UndoJournal::batch(journal, batch.id)?
                 .ok_or(JournalError::UnknownBatch(batch.id))?;
             prove(&persisted, load_entries(&journal.conn, &persisted)?, true)?;
@@ -787,6 +833,26 @@ impl NativeJournal for SqliteJournal {
     }
     fn remove_native(&mut self, id: BatchId) -> Result<(), JournalError> {
         UndoJournal::rollback(self, id)
+    }
+
+    fn supports_undo_keys(&self) -> bool {
+        true
+    }
+
+    fn complete_native_undo(
+        &mut self,
+        id: BatchId,
+        operation_key: Option<&str>,
+    ) -> Result<(), JournalError> {
+        UndoJournal::complete_undo(self, id, operation_key)
+    }
+    fn complete_native_undo_with_history(
+        &mut self,
+        id: BatchId,
+        key: Option<&str>,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        UndoJournal::complete_undo_with_history(self, id, key, outcomes)
     }
 }
 

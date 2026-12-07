@@ -12,6 +12,7 @@
 // Command on macOS and Ctrl elsewhere; "Ctrl" only exists on macOS, where it is
 // a key of its own.
 import { el } from "./dom.js";
+import { isRemoteWorkspaceActive, isWorkspaceSourceSwitching } from "./workspace-source.js";
 import { t } from "./i18n.js";
 
 const STORAGE_KEY = "tagrex.shortcuts";
@@ -61,9 +62,20 @@ const ACTIONS = [
     id: "clearTags",
     combo: "Mod+Shift+KeyX",
     buttons: ["clear-tags", "fields-clear"],
-    run: () => press("clear-tags", "fields-clear"),
+    run: () => {
+      const button = el("clear-tags");
+      if (button && !button.hidden) button.click();
+      else press("fields-clear");
+    },
   },
-  { id: "detectBpm", combo: "Mod+Shift+KeyB", buttons: ["detect-bpm"], run: () => press("detect-bpm") },
+  {
+    id: "detectBpm", combo: "Mod+Shift+KeyB", buttons: ["detect-bpm"],
+    run: () => {
+      const button = el("detect-bpm");
+      // The context menu and shortcut share this mounted command target.
+      if (button && !button.hidden) button.click();
+    },
+  },
   // Move the selection to the Trash (#600), the file managers' own key on Windows
   // and Linux. Not ⌘⌫: that discards a staged plan. The handler is app.js's.
   { id: "trash", combo: "Delete" },
@@ -270,6 +282,12 @@ function findAction(combo) {
   return ACTIONS.find((a) => comboOf(a.id) === combo) || null;
 }
 
+const remoteShortcuts = new Set([
+  "apply", "discard", "redo", "undo", "clearTags", "detectBpm", "trash", "playPause", "prev", "next",
+  "open", "reread", "filter", "selectAll", "modeTagger", "modeRenamer",
+  "modeGenerator", "modeDeduplicator", "modeExporter", "panel", "settings",
+]);
+
 function onKeyDown(e) {
   if (capturing || e.defaultPrevented || e.isComposing || e.target.closest?.("[data-audio-studio]")) return;
   const combo = comboFromEvent(e);
@@ -282,7 +300,7 @@ function onKeyDown(e) {
   // Taken even when nothing runs: Ctrl+R and Ctrl+F belong to the webview
   // otherwise, and would reload the page or open its find bar.
   e.preventDefault();
-  if (modalOpen()) return;
+  if (isWorkspaceSourceSwitching() || modalOpen() || (isRemoteWorkspaceActive() && !remoteShortcuts.has(action.id))) return;
   const run = handlers.get(action.id) || action.run;
   if (run) run(e);
 }

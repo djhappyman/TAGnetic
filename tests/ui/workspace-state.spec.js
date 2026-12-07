@@ -143,7 +143,7 @@ test('numbering and formatting keep their draft inputs through keyboard tab chan
     await window.tagrex.openLibrary();
   });
   await expectBookmark(page.locator('.file-view-tabs [aria-selected="true"]'), page.locator('#root-field'));
-  await expect(page.locator('.file-view-tabs [aria-selected="false"]')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(page.locator('.file-view-tabs > #staged-tab')).toHaveAttribute('aria-selected', 'false');
   await page.locator('#ribbon-autonumber').click();
   const numbering = page.getByRole('dialog', { name: /Numbering/ });
   const tracks = numbering.getByRole('tab', { name: 'Autonumber' });

@@ -104,11 +104,41 @@ impl OwnedFile {
     }
 }
 
-pub struct AudioDestination(Arc<Directory>);
+pub struct AudioDestination(pub(super) Arc<Directory>);
 
 impl AudioDestination {
     pub fn open(path: &Path) -> io::Result<Self> {
         let directory = Directory::open(path, path)?;
+        directory.ensure_exclusive_rename()?;
+        Ok(Self(Arc::new(directory)))
+    }
+
+    /// Use a directory already pinned by the caller's filesystem authority.
+    pub fn from_approved_file(path: PathBuf, file: File) -> io::Result<Self> {
+        if !file.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an output directory",
+            ));
+        }
+        #[cfg(unix)]
+        let directory = Directory {
+            fd: file.into(),
+            path,
+        };
+        #[cfg(windows)]
+        let directory = {
+            let directory = Directory::open(&path, &path)?;
+            let chosen = same_file::Handle::from_file(file)?;
+            let actual = same_file::Handle::from_file(directory.directory_file()?)?;
+            if !same_handles(&chosen, &actual)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "The approved output folder changed",
+                ));
+            }
+            directory
+        };
         directory.ensure_exclusive_rename()?;
         Ok(Self(Arc::new(directory)))
     }

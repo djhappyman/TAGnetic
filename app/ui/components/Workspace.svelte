@@ -1,11 +1,15 @@
 <script lang="ts">
   import PatternInput from './PatternInput.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { t } from '../js/i18n.js';
   import { FolderOpen, FolderPlus, Undo2, Redo2, ListChecks, ListX, ArrowDown, ArrowUp, Group, ChevronDown, PanelRightOpen, PanelRightClose } from '@lucide/svelte';
   import FileCommandToolbar from './FileCommandToolbar.svelte';
   import RibbonTools from './RibbonTools.svelte';
-  import BrandWordmark from './BrandWordmark.svelte';
+  import RemoteConnectionMenu from './RemoteConnectionMenu.svelte';
+  import RemoteWorkbench from './RemoteWorkbench.svelte';
+  import { disconnectRemote, type RemoteSource } from '$lib/ssh-workbench';
+  import { previewSshAppearance } from '../js/prefs.js';
+  import { beginWorkspaceSourceSwitch, isSourceSwitchBlocked, setRemoteWorkspaceActive, showWorkspaceSource, pickWorkspaceFolder, publishWorkspaceRows, markWorkspaceDisconnected, prepareWorkspaceSourceSwitch, crossfadeWorkspaceSource } from '../js/workspace-source.js';
   import AgentActivity from './AgentActivity.svelte';
   import { subscribeWorkspaceState, setWorkspaceMode, setWorkspaceSubtab, type WorkspaceMode, type WorkspaceSubtab } from '$lib/workspace-state';
   import DockWorkspace from './DockWorkspace.svelte';
@@ -67,6 +71,71 @@
   }
   let moreOpen = $state(false);
   let applying = $state(false);
+  let remoteSource = $state.raw<RemoteSource | null>(null);
+  let connections = $state.raw<{ source: RemoteSource; online: boolean }[]>([]);
+  let adapters = $state<Record<number, ReturnType<typeof RemoteWorkbench>>>({});
+  const remoteOnline = $derived(connections.some(entry => entry.source.connectionId === remoteSource?.connectionId && entry.online));
+  let switchingSource = false;
+  const switchBlockedMessage = 'Finish the open task before switching music sources.';
+
+  async function switchSource(next: RemoteSource | null) {
+    if (switchingSource) throw new Error('A workspace switch is already in progress.');
+    if (isSourceSwitchBlocked()) {
+      throw new Error(switchBlockedMessage);
+    }
+    if (next?.connectionId === remoteSource?.connectionId) return;
+    const replaced = connections.find(entry => next && entry.source.profile.id === next.profile.id &&
+      entry.source.connectionId !== next.connectionId);
+    const releaseSource = beginWorkspaceSourceSwitch();
+    switchingSource = true;
+    try {
+      let blocked = false;
+      // The player belongs to the source being left. Keep the current source
+      // visible if the native transport cannot confirm it has stopped.
+      await prepareWorkspaceSourceSwitch();
+      const update = async () => {
+        if (isSourceSwitchBlocked()) {
+          blocked = true;
+          return;
+        }
+        setRemoteWorkspaceActive(Boolean(next));
+        if (next && !connections.some(entry => entry.source.connectionId === next.connectionId)) {
+          connections = [...connections, { source: next, online: true }];
+        } else if (next) {
+          connections = connections.map(entry => entry.source.connectionId === next.connectionId ? { ...entry, source:next } : entry);
+        }
+        remoteSource = next;
+        previewSshAppearance(next?.profile ?? null);
+        await tick();
+        showWorkspaceSource(next, next ? adapters[next.connectionId] : undefined);
+      };
+      await crossfadeWorkspaceSource(update);
+      if (blocked) throw new Error(switchBlockedMessage);
+    } finally {
+      switchingSource = false;
+      releaseSource();
+    }
+    if (replaced) {
+      const id = replaced.source.connectionId;
+      connections = connections.filter(entry => entry.source.connectionId !== id);
+      delete adapters[id];
+      void disconnectRemote(id).catch(() => {});
+    }
+  }
+
+  onMount(() => {
+    const disconnected = (event: Event) => {
+      const id = (event as CustomEvent<number>).detail;
+      connections = connections.map(entry => entry.source.connectionId === id ? { ...entry, online: false } : entry);
+    };
+    document.addEventListener('tagrex:remote-disconnected', disconnected);
+    return () => {
+      document.removeEventListener('tagrex:remote-disconnected', disconnected);
+      for (const { source } of connections) void disconnectRemote(source.connectionId).catch(() => {});
+      setRemoteWorkspaceActive(false);
+      previewSshAppearance(null);
+    };
+  });
   let generatorJob = $state<'transform' | 'number' | 'sides'>('transform');
   function attachPaneRouting(node: HTMLElement) {
     const onClick = (event: MouseEvent) => {
@@ -158,9 +227,7 @@
 
 <header class="topbar" data-tauri-drag-region>
   <div class="topbar-main" data-tauri-drag-region>
-    <div class="brand" role="img" aria-label="Tagnetic">
-      <BrandWordmark />
-    </div>
+    <RemoteConnectionMenu source={remoteSource} online={remoteOnline} {connections} onSelect={switchSource} />
 
     <NavigationTabs value={primaryTab} activation="manual" onValueChange={(value) => { if (value) changePrimaryTab(value); }} class="primary-navigation">
     <NavigationList class={cn(Tabs.tabsListVariants({}), "mode-tabs")} data-slot="tabs-list" data-variant="default" aria-label="Tools">
@@ -279,8 +346,11 @@
   </div>
   <section class="files-col">
     <div class="file-view-tabs" role="tablist" aria-label="File views" data-i18n-aria-label="staging.views">
-      <Button id="files-tab" variant="ghost" size="sm" role="tab" aria-selected="true" aria-controls="files-view" aria-labelledby="files-tab-label" aria-describedby="status-sel"><span id="files-tab-label" data-i18n="staging.files">Files</span><span class="files-tab-counts" aria-hidden="true"><span id="files-total-count">0</span></span><span id="status-sel" class="sr-only"></span></Button>
-      <Button id="staged-tab" variant="ghost" size="sm" role="tab" aria-selected="false" aria-controls="files-view" tabindex={-1}><span data-i18n="staging.tab">Staged</span><span id="staged-tab-count" class="staged-tab-count"></span></Button>
+      <div id="folder-tab-strip" class="folder-tab-strip" role="presentation">
+        <Button id="files-tab" variant="ghost" size="sm" class="folder-tab-button" role="tab" aria-selected="true" aria-controls="files-view" aria-labelledby="files-tab-label" aria-describedby="status-sel"><span id="files-tab-label" class="folder-tab-label">Files</span><span class="files-tab-counts" aria-hidden="true"><span id="files-total-count">0</span></span><span id="status-sel" class="sr-only"></span></Button>
+      </div>
+      <Button id="folder-tab-add" variant="ghost" size="icon-sm" type="button" data-i18n-aria-label="staging.openFolderTab" aria-label="Open a folder tab" data-i18n-title="staging.openFolderTab" title="Open a folder tab"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></Button>
+      <Button id="staged-tab" variant="ghost" size="sm" type="button" class="folder-tab-button staged-view-tab" role="tab" aria-selected="false" aria-controls="files-view" tabindex={-1}><span data-i18n="staging.tab">Staged</span><span id="staged-tab-count" class="staged-tab-count"></span></Button>
     </div>
     <div class="library-header">
       <div class="lib">
@@ -293,6 +363,7 @@
             </Button>
           </div>
           <Input id="root" type="text" data-i18n-placeholder="topbar.pathPlaceholder" placeholder="/path/to/music/library" spellcheck="false" hidden />
+          <span id="remote-source-address" hidden></span>
           <div class="field-tools">
             <Button variant="ghost" size="icon-sm" id="root-recent" class="icon" type="button" data-i18n-title="topbar.recent" title="Recently opened folders" data-i18n-aria-label="topbar.recent" aria-label="Recently opened folders" aria-expanded="false" hidden><svg class="ico"><use href="#i-caret-down"/></svg></Button>
 
@@ -340,6 +411,14 @@
 
 
   </section>
+  {#each connections as entry (entry.source.connectionId)}
+    {@const connectionId = entry.source.connectionId}
+    <RemoteWorkbench bind:this={adapters[connectionId]} source={entry.source} online={entry.online}
+      active={remoteSource?.connectionId === connectionId}
+      onFolderPicked={(path, append) => pickWorkspaceFolder(connectionId, path, append)}
+      onRows={(rows, state) => publishWorkspaceRows(connectionId, rows, state)}
+      onDisconnected={() => markWorkspaceDisconnected(connectionId)} />
+  {/each}
 
   </DockModule>
 

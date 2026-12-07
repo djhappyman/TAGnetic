@@ -5,6 +5,7 @@
 //! exposes account credentials, or treats an MCP roots list as authorization.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,8 +28,20 @@ pub mod private_storage;
 mod recovery;
 mod saved_rows;
 use saved_rows::SnapshotRows;
+mod ssh_group_scope;
+mod ssh_reorganize;
+pub use ssh_reorganize::SshMoveTarget;
+mod ssh_numbering;
+mod ssh_search;
+mod ssh_text_list;
 mod staging;
 pub use catalog::{tool_catalog, ToolDefinition};
+pub use plans::SshFolderCoverReview;
+pub use ssh_group_scope::{
+    merge_ssh_group_plans, SshGroupHistory, SshGroupQuick, SshGroupScope, SshHistoryRebase,
+    SshRedoReview,
+};
+pub use ssh_numbering::{preview_ssh_group_numbering, SshNumberingScope};
 pub use staging::{
     SharedStageSnapshot, StageArtworkCover, StageArtworkDelta, StageBlockDelta, StageDelta,
     StageFieldDelta, StageFieldRef, StageIntent, StageIntentOutcome, StageIntentRequest,
@@ -41,6 +54,8 @@ type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 const MAX_HANDLES: usize = 256;
 const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const SSH_RELEASE_IMAGE_PAGE_BYTES: usize = 512 * 1024;
+const SSH_RELEASE_IMAGE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const MAX_PAGE: usize = 500;
 const MAX_SELECTION_BYTES: usize = 64 * 1024 * 1024;
 
@@ -131,6 +146,9 @@ impl From<tagrex_commands::AppError> for ServiceError {
             tagrex_commands::AppError::Plan(tagrex_core::plan::PlanError::Cancelled) => {
                 "cancelled_and_restored"
             }
+            tagrex_commands::AppError::Plan(
+                tagrex_core::plan::PlanError::UndoPreflightConflict(_),
+            ) => "undo_conflict",
             tagrex_commands::AppError::Plan(
                 tagrex_core::plan::PlanError::Stale(_)
                 | tagrex_core::plan::PlanError::ChangedSinceApplied(_),
@@ -231,6 +249,16 @@ pub trait ProviderBackend: Send + Sync {
 /// There is intentionally no arbitrary invoke/eval/shell command endpoint.
 pub trait DesktopBackend: Send + Sync {
     fn call(&self, action: &str, args: Value) -> ServiceResult<Value>;
+    fn bpm_with_options(
+        &self,
+        paths: &[PathBuf],
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, usize),
+        _options: BpmAnalysisOptions,
+    ) -> ServiceResult<Value> {
+        self.bpm(paths, cancel, progress)
+    }
+
     fn bpm(
         &self,
         _paths: &[PathBuf],
@@ -242,6 +270,13 @@ pub trait DesktopBackend: Send + Sync {
             "This host does not provide native BPM analysis",
         ))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BpmAnalysisOptions {
+    pub floor: u32,
+    pub max_minutes: u16,
 }
 
 #[derive(Clone)]
@@ -301,6 +336,13 @@ struct Asset {
     width: u32,
     height: u32,
 }
+struct SshReleaseImage {
+    track: PathBuf,
+    mime: String,
+    data: Vec<u8>,
+    length: usize,
+    touched: std::time::Instant,
+}
 #[derive(Clone)]
 struct ReleaseReceipt {
     owner: String,
@@ -348,6 +390,7 @@ struct State {
     query_lanes: HashMap<(String, String), (String, Arc<AtomicBool>)>,
     plans: HashMap<String, plans::SealedPlan>,
     assets: HashMap<String, Asset>,
+    ssh_release_images: HashMap<String, SshReleaseImage>,
     releases: HashMap<String, ReleaseReceipt>,
     image_receipts: HashMap<String, ImageReceipt>,
     operations: HashMap<String, Arc<Operation>>,
@@ -357,6 +400,21 @@ struct State {
     recovery_required: bool,
     redo_revision: u64,
 }
+type HistoryClock = Box<dyn Fn() -> io::Result<u64> + Send + Sync>;
+
+/// Desktop authority supplied by an already authenticated, private transport.
+struct SshOwner {
+    grant: Grant,
+    agent_grant: Grant,
+    check_root: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
+    reviewed_files: Mutex<BTreeMap<String, plans::Identity>>,
+    checkpoint: Mutex<staging::SshCheckpointState>,
+    history_clock: Mutex<Option<HistoryClock>>,
+}
+
+const SSH_OWNER_ID: &str = "tagnetic-ssh-desktop";
+const SSH_AGENT_PREFIX: &str = "tagnetic-ssh-agent-";
+
 struct Inner {
     app: SharedApp,
     directory: PathBuf,
@@ -367,8 +425,10 @@ struct Inner {
     desktop: Mutex<Option<Arc<dyn DesktopBackend>>>,
     events: Mutex<Option<EventSink>>,
     mutation: Mutex<()>,
+    write_workers: std::sync::atomic::AtomicUsize,
     build_snapshot: Mutex<()>,
     _profile_lease: File,
+    ssh_owner: Option<SshOwner>,
     #[cfg(test)]
     fail_next_spawn: AtomicBool,
     #[cfg(test)]
@@ -380,6 +440,90 @@ impl Service {
     /// Attach to the existing session. `data_dir` is service-owned, private
     /// persistent state under the application profile, never a media directory.
     pub fn new(app: SharedApp, data_dir: PathBuf) -> ServiceResult<Self> {
+        Self::with_authority(app, data_dir, None)
+    }
+
+    /// Attach an authenticated SSH account to a server-owned library session.
+    /// The caller owns the transport, the pinned approved root and the storage
+    /// location. The authority is never issued through the agent pairing API.
+    pub fn new_ssh_workspace(
+        app: SharedApp,
+        data_dir: PathBuf,
+        root: PathBuf,
+        check_root: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) -> ServiceResult<(Self, Principal)> {
+        check_root()?;
+        let owner = SshOwner {
+            agent_grant: Grant {
+                roots: vec![root.clone()],
+                actions: ["read", "stage"].into_iter().map(str::to_owned).collect(),
+                ..Grant::default()
+            },
+            grant: Grant {
+                roots: vec![root],
+                actions: ["read", "stage", "write", "history", "outputs", "trash"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                ..Grant::default()
+            },
+            check_root: Box::new(check_root),
+            reviewed_files: Mutex::new(BTreeMap::new()),
+            checkpoint: Mutex::default(),
+            history_clock: Mutex::default(),
+        };
+        let service = Self::with_authority(app, data_dir, Some(owner))?;
+        service.restore_ssh_checkpoint()?;
+        service.recover_completed_ssh_apply()?;
+        service.recover_completed_ssh_undo()?;
+        Ok((
+            service,
+            Principal {
+                id: SSH_OWNER_ID.to_owned(),
+                epoch: 1,
+            },
+        ))
+    }
+
+    /// The authenticated SSH desktop binds the external actor after a local
+    /// grant check. Only that actor's stable identifier crosses the transport,
+    /// so draft and snapshot ownership remain independent between agents.
+    pub fn call_ssh_agent(&self, actor: &str, tool: &str, args: Value) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none()
+            || actor.is_empty()
+            || actor.len() > 128
+            || !actor
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            || !matches!(
+                tool,
+                "files.snapshot"
+                    | "files.page"
+                    | "files.query"
+                    | "files.read"
+                    | "handles.release"
+                    | "staging.get"
+                    | "draft.create"
+            )
+        {
+            return Err(denied());
+        }
+        let principal = Principal {
+            id: format!("{SSH_AGENT_PREFIX}{}", hash(actor.as_bytes())),
+            epoch: 1,
+        };
+        let result = self.call(&principal, tool, args)?;
+        if tool == "draft.create" {
+            self.checkpoint_ssh_stage()?;
+        }
+        Ok(result)
+    }
+
+    fn with_authority(
+        app: SharedApp,
+        data_dir: PathBuf,
+        ssh_owner: Option<SshOwner>,
+    ) -> ServiceResult<Self> {
         private_storage::ensure_private_dir(&data_dir)?;
         let profile_lease = private_storage::open_private_lock(&data_dir.join("profile.lock"))?;
         profile_lease.try_lock().map_err(|_| {
@@ -419,6 +563,7 @@ impl Service {
                 query_lanes: HashMap::new(),
                 plans: HashMap::new(),
                 assets: HashMap::new(),
+                ssh_release_images: HashMap::new(),
                 releases: HashMap::new(),
                 image_receipts: HashMap::new(),
                 operations,
@@ -433,8 +578,10 @@ impl Service {
             desktop: Mutex::new(None),
             events: Mutex::new(None),
             mutation: Mutex::new(()),
+            write_workers: std::sync::atomic::AtomicUsize::new(0),
             build_snapshot: Mutex::new(()),
             _profile_lease: profile_lease,
+            ssh_owner,
             #[cfg(test)]
             fail_next_spawn: AtomicBool::new(false),
             #[cfg(test)]
@@ -504,6 +651,8 @@ impl Service {
             "trash",
             "playback",
             "ui",
+            "ssh_read",
+            "ssh_stage",
         ];
         if grant.actions.iter().any(|a| !known.contains(&a.as_str())) {
             return Err(ServiceError::invalid("Unknown grant action"));
@@ -647,11 +796,26 @@ impl Service {
         self.grant_in_state(&state, principal, action).map(|_| ())
     }
     fn grant_in_state<'a>(
-        &self,
+        &'a self,
         state: &'a State,
         principal: &Principal,
         action: &str,
     ) -> ServiceResult<&'a Grant> {
+        if principal.epoch == 1
+            && (principal.id == SSH_OWNER_ID || principal.id.starts_with(SSH_AGENT_PREFIX))
+        {
+            let owner = self.0.ssh_owner.as_ref().ok_or_else(denied)?;
+            let grant = if principal.id == SSH_OWNER_ID {
+                &owner.grant
+            } else {
+                &owner.agent_grant
+            };
+            if !grant.actions.contains(action) {
+                return Err(denied());
+            }
+            (owner.check_root)()?;
+            return Ok(grant);
+        }
         let client = state
             .security
             .clients
@@ -687,6 +851,45 @@ impl Service {
             .collect::<ServiceResult<Vec<_>>>()?;
         Ok(json!({"operations":records}))
     }
+    pub fn has_ssh_file_review(&self) -> ServiceResult<bool> {
+        let state = lock(&self.0.state)?;
+        Ok(state.recovery_required
+            || state
+                .manual_plan
+                .as_ref()
+                .is_some_and(|plan| !plan.changes.is_empty()))
+    }
+
+    /// A workspace adapter calls this while holding the connection mutation
+    /// gate, so active workers and reviewed previews cannot change policy.
+    pub fn apply_ssh_file_preferences(
+        &self,
+        principal: &Principal,
+        settings: Option<&tagrex_commands::FileOperationPreferences>,
+        fields: &[String],
+    ) -> ServiceResult<()> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let _mutation = lock(&self.0.mutation)?;
+        let app = lock(&self.0.app)?;
+        let app = app.as_ref().ok_or_else(no_library)?;
+        if let Some(settings) = settings {
+            app.apply_file_preferences(settings);
+            let mut state = lock(&self.0.state)?;
+            // An unadmitted sealed preview belongs to the old interpretation.
+            state.plans.clear();
+            state.snapshot_cache = None;
+        }
+        app.set_locked_fields(fields);
+        Ok(())
+    }
+
+    /// Detached writers own this count through receipt persistence.
+    pub fn write_workers_idle(&self) -> bool {
+        self.0.write_workers.load(Ordering::Acquire) == 0
+    }
+
     pub fn agent_work_status(&self) -> ServiceResult<Value> {
         let (operations, recovery_required) = {
             let state = lock(&self.0.state)?;
@@ -765,6 +968,12 @@ impl Service {
             "files.snapshot" => self.snapshot(principal),
             "files.page" => self.page(principal, &args),
             "files.query" => self.query(principal, &args),
+            "files.suggest" => self.suggest_ssh_files(principal, args),
+            "files.search" => self.search_ssh_files(principal, args),
+            "files.invalidate_read_view" => self.invalidate_ssh_read_view(principal),
+            "files.save_release_images" => self.save_ssh_release_images(principal, &args),
+            "files.release_image_begin" => self.begin_ssh_release_image(principal, &args),
+            "files.release_image_append" => self.append_ssh_release_image(principal, &args),
             "queries.cancel" => self.cancel_query(principal, &args),
             "files.select" => self.select(principal, &args),
             "files.read" => self.read_tracks(principal, &args),
@@ -1373,6 +1582,22 @@ fn opaque(prefix: &str) -> ServiceResult<String> {
 fn permitted(grant: &Grant, path: &Path, mutation: bool) -> ServiceResult<PathBuf> {
     let canonical = fs::canonicalize(path)
         .map_err(|_| ServiceError::new("invalid_path", "File is missing or inaccessible"))?;
+    // OpenSSH uses ordinary drive and UNC paths on Windows. Existing local
+    // grants retain their already canonicalized, possibly verbatim paths.
+    #[cfg(windows)]
+    let canonical = if grant.roots.iter().any(|root| canonical.starts_with(root)) {
+        canonical
+    } else {
+        grant
+            .roots
+            .iter()
+            .find_map(|root| {
+                let resolved_root = fs::canonicalize(root).ok()?;
+                let relative = canonical.strip_prefix(&resolved_root).ok()?;
+                Some(root.join(relative))
+            })
+            .unwrap_or(canonical)
+    };
     if !grant.roots.iter().any(|root| canonical.starts_with(root)) {
         return Err(denied());
     }

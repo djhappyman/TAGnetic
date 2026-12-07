@@ -758,6 +758,31 @@ pub(super) fn prepare_input_file(
     raw::Input::prepare_file(file, cancelled)
 }
 
+// Listing and artwork use the compatibility parser. Retain admission, held
+// file authority and change detection without requiring an exact text layout.
+pub(super) fn read_held_file<T>(
+    file: std::fs::File,
+    logical_path: &std::path::Path,
+    read: impl FnOnce() -> Result<T, super::TagIoError>,
+) -> Result<T, ExactReadError> {
+    if logical_path.as_os_str().len() > 4096 {
+        return Err(ExactReadError::Limit);
+    }
+    let _working = crate::resources::Budget::process().try_acquire(crate::resources::Charge {
+        transient: 64 * 1024 * 1024,
+        jobs: 1,
+        ..Default::default()
+    })?;
+    let file = std::sync::Arc::new(file);
+    let before = raw::Stamp::from_file(&file)?;
+    let _source = source::Scope::enter(logical_path, file.clone());
+    let value = read()?;
+    if raw::Stamp::from_file(&file)? != before {
+        return Err(ExactReadError::Changed);
+    }
+    Ok(value)
+}
+
 pub(super) fn suspend_source() -> source::Scope {
     source::Scope::suspend()
 }

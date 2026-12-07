@@ -16,12 +16,13 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(test)]
 use std::path::Path;
 
 /// A file opened for decoding: read as it is, or with an AIFF's sample-data
 /// padding left out (see the module docs).
-pub struct AudioFile {
-    file: File,
+pub struct AudioFile<R = File> {
+    file: R,
     /// The view's length — the file's, less any padding left out.
     len: u64,
     padding: Option<Padding>,
@@ -44,10 +45,17 @@ struct Padding {
     patches: Vec<(u64, [u8; 4])>,
 }
 
-impl AudioFile {
+#[cfg(test)]
+impl AudioFile<File> {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let len = file.metadata()?.len();
+        Self::from_reader(file, len)
+    }
+}
+
+impl<R: Read + Seek> AudioFile<R> {
+    pub fn from_reader(mut file: R, len: u64) -> io::Result<Self> {
         let padding = ssnd_padding(&mut file, len).unwrap_or(None);
         file.seek(SeekFrom::Start(0))?;
         Ok(Self {
@@ -67,7 +75,7 @@ impl AudioFile {
 /// The padding of an AIFF/AIFC's `SSND` chunk, when it has any to leave out.
 /// `None` for anything that isn't an AIFF, has no padding, or doesn't parse —
 /// those are read as they are, and the decoder says what it thinks of them.
-fn ssnd_padding(file: &mut File, len: u64) -> io::Result<Option<Padding>> {
+fn ssnd_padding(file: &mut (impl Read + Seek), len: u64) -> io::Result<Option<Padding>> {
     let mut head = [0u8; 12];
     if file.read_exact(&mut head).is_err()
         || &head[0..4] != b"FORM"
@@ -106,7 +114,7 @@ fn ssnd_padding(file: &mut File, len: u64) -> io::Result<Option<Padding>> {
     Ok(None)
 }
 
-impl Read for AudioFile {
+impl<R: Read + Seek> Read for AudioFile<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let Some(padding) = &self.padding else {
             return self.file.read(buf);
@@ -139,7 +147,7 @@ impl Read for AudioFile {
     }
 }
 
-impl Seek for AudioFile {
+impl<R: Read + Seek> Seek for AudioFile<R> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         if self.padding.is_none() {
             return self.file.seek(to);

@@ -7,6 +7,7 @@
 // library data, and they apply themselves by toggling classes and CSS
 // variables on <body>.
 import { DEFAULT_ACCENT, PALETTE_DEFAULT, normalizePalette, paletteAccent } from "./palettes.js";
+import { isSshPalette, sshAccent, sshSurfaceRoles } from "./ssh-appearance.js";
 
 let viewNotificationQueued = false;
 function notifyViewPreferences() {
@@ -332,7 +333,11 @@ function deriveAccent(hex, surface, dark) {
   }
   return { accent: fill, text: "#ffffff", ink };
 }
+let sshAppearance = null;
+let sshSurfaceKeys = [];
+
 function accentColor() {
+  if (sshAppearance) return sshAccent(sshAppearance, document.documentElement.dataset.theme === "dark");
   if (presetAccent) return paletteAccent(paletteMode(), document.documentElement.dataset.theme);
   try {
     return normalizeHex(localStorage.getItem(ACCENT_STORAGE_KEY)) || freshAccent;
@@ -343,10 +348,26 @@ function accentColor() {
 // Re-derive and stamp the accent for the current theme; the brand green (no
 // stored colour) just clears the override so the stylesheet's own palette shows.
 function applyAccent() {
+  const root = document.documentElement;
+  if (sshAppearance) {
+    const roles = sshSurfaceRoles(sshAppearance, root.dataset.theme === "dark");
+    sshSurfaceKeys = Object.keys(roles);
+    for (const [role, value] of Object.entries(roles)) root.style.setProperty(role, value);
+  } else {
+    for (const role of sshSurfaceKeys) root.style.removeProperty(role);
+    sshSurfaceKeys = [];
+  }
   stampAccent();
   // Notify theme-aware integrations after updating the CSS colour tokens.
   // A theme change also re-derives the accent.
   document.dispatchEvent(new CustomEvent("tagrex:appearance"));
+}
+
+function previewSshAppearance(appearance) {
+  sshAppearance = isSshPalette(appearance?.palette)
+    ? { palette: appearance.palette, customAccent: normalizeHex(appearance.customAccent) ?? undefined }
+    : null;
+  applyAccent();
 }
 function stampAccent() {
   const root = document.documentElement;
@@ -531,6 +552,7 @@ export {
   ACCENT_PRESETS,
   ACCENT_BRAND_SWATCH,
   accentColor,
+  previewSshAppearance,
   saveAccent,
   normalizeHex,
   groupByPref,

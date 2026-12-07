@@ -13,6 +13,8 @@ pub enum Format<'a> {
     Html(&'a [TrackFile]),
     Xml(&'a [TrackFile]),
     Report(&'a [TrackFile], &'a Mask),
+    /// Render held metadata without reopening the track's logical path.
+    ReportWithContext(&'a [(&'a TrackFile, FileContext<'a>)], &'a Mask),
 }
 /// The sink refused an output because its byte budget or allocation failed.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +63,9 @@ impl Format<'_> {
             Self::Html(tracks) => write_html(out, tracks),
             Self::Xml(tracks) => write_xml(out, tracks),
             Self::Report(tracks, mask) => write_report(out, tracks, mask),
+            Self::ReportWithContext(tracks, mask) => {
+                write_report_rows(out, tracks.iter().copied(), mask)
+            }
         }
     }
 }
@@ -309,8 +314,21 @@ pub(super) fn write_xml(out: &mut dyn Write, tracks: &[TrackFile]) -> fmt::Resul
     out.write_str("</library>\n")
 }
 pub(super) fn write_report(out: &mut dyn Write, tracks: &[TrackFile], mask: &Mask) -> fmt::Result {
-    for track in tracks {
-        let file = FileContext::read(mask, track);
+    write_report_rows(
+        out,
+        tracks
+            .iter()
+            .map(|track| (track, FileContext::read(mask, track))),
+        mask,
+    )
+}
+
+fn write_report_rows<'a>(
+    out: &mut dyn Write,
+    tracks: impl Iterator<Item = (&'a TrackFile, FileContext<'a>)>,
+    mask: &Mask,
+) -> fmt::Result {
+    for (track, file) in tracks {
         let Ok(tags) = lenient_mask_tags(&track.tags, mask) else {
             continue;
         };

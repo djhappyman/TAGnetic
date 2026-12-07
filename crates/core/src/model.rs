@@ -2759,6 +2759,18 @@ impl TagEngine {
         Self::read_selected(path).map(|(read, _, _)| read)
     }
 
+    /// Read the same metadata as the Local file listing from a held file.
+    /// The logical path supplies the format hint and is never reopened.
+    /// The result is for display and provides no exact metadata revision.
+    pub fn read_with_props_file(
+        file: std::fs::File,
+        logical_path: &Path,
+    ) -> Result<TrackRead, exact::ExactReadError> {
+        exact::read_held_file(file, logical_path, || {
+            Self::read_selected(logical_path).map(|(read, _, _)| read)
+        })
+    }
+
     /// Read native ordered text before legacy scalar projection. This bounded
     /// API never writes and cannot authorize a scalar or exact mutation.
     pub fn read_exact(path: &Path) -> Result<exact::ExactTrackRead, exact::ExactReadError> {
@@ -3577,6 +3589,13 @@ impl TagEngine {
 
     fn with_pictures<T>(path: &Path, read: impl FnOnce(&[Picture]) -> T) -> Result<T, TagIoError> {
         let _request = exact::suspend_source();
+        Self::with_source_pictures(path, read)
+    }
+
+    fn with_source_pictures<T>(
+        path: &Path,
+        read: impl FnOnce(&[Picture]) -> T,
+    ) -> Result<T, TagIoError> {
         guarded(path, || {
             let tagged = probe_file(path)?;
             let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
@@ -3610,6 +3629,35 @@ impl TagEngine {
                 .find(|cover| cover.kind == CoverKind::Front)
                 .or_else(|| covers.first())
                 .cloned())
+        })
+    }
+
+    /// Read the full artwork set using a held file and a logical format hint.
+    pub fn read_covers_file(
+        file: std::fs::File,
+        logical_path: &Path,
+    ) -> Result<Vec<CoverArt>, exact::ExactReadError> {
+        exact::read_held_file(file, logical_path, || {
+            Self::with_source_pictures(logical_path, |pictures| {
+                pictures.iter().map(cover_from_picture).collect()
+            })
+        })
+    }
+
+    /// Read the front cover from a held regular file. The logical path supplies
+    /// the format hint and is never opened by this request.
+    pub fn read_cover_file(
+        file: std::fs::File,
+        logical_path: &Path,
+    ) -> Result<Option<CoverArt>, exact::ExactReadError> {
+        exact::read_held_file(file, logical_path, || {
+            Self::with_source_pictures(logical_path, |pictures| {
+                pictures
+                    .iter()
+                    .find(|picture| picture.pic_type() == PictureType::CoverFront)
+                    .or_else(|| pictures.first())
+                    .map(cover_from_picture)
+            })
         })
     }
 

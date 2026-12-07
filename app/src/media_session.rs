@@ -160,9 +160,14 @@ fn reports() -> std::sync::MutexGuard<'static, Reports> {
 pub async fn update(app: AppHandle, now: NowPlaying) {
     let (start_worker, retired) = {
         let mut reports = reports();
-        let playing = app.state::<Player>().status().path;
-        let (changed_track, start_worker) =
-            reports.record(&now, playing.as_deref(), Instant::now());
+        let player = app.state::<Player>().status();
+        // Remote paths can coincide with unrelated local files.
+        let local_track = if player.remote {
+            None
+        } else {
+            player.path.as_deref()
+        };
+        let (changed_track, start_worker) = reports.record(&now, local_track, Instant::now());
         // Keep platform publication in report order. Start the track without
         // waiting on its cover, and clear artwork from the previous track.
         let retired = publish(&app, now, changed_track.then_some(None));

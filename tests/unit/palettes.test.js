@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { DEFAULT_ACCENT, PALETTES, paletteAccent } from '../../app/ui/js/palettes.js';
+import { SSH_PALETTES, sshSurfaceRoles } from '../../app/ui/js/ssh-appearance.js';
 
 const css = await readFile(new URL('../../app/ui/palettes.css', import.meta.url), 'utf8');
 const surfaces = new Map([...css.matchAll(/^:root\[data-palette="(\w+)"\](\[data-theme="dark"\])? \{([^}]+)\}/gm)]
@@ -51,6 +52,41 @@ test('placeholder colours stay quieter than values and readable in every palette
     assert.ok(contrast(tokens['field-ghost'],tokens.bg)<contrast(tokens.muted,tokens.bg),`${name}: placeholder recedes below helper text`);
   }
 
+});
+
+test('remote palette preview keeps text readable and restores the selected local theme', async () => {
+  const app = await appearance({ 'tagrex.palette': 'forest', 'tagrex.theme': 'dark' });
+  try {
+    for (const mode of ['light', 'dark']) {
+      app.prefs.applyTheme(mode);
+      for (const [palette, preset] of Object.entries(SSH_PALETTES)) {
+        const [panel, bg, primary] = preset[mode];
+        app.prefs.previewSshAppearance({ palette });
+        assert.equal(app.styles.get('--panel'), panel);
+        assert.equal(app.styles.get('--bg'), bg);
+        assert.equal(app.prefs.accentColor(), primary);
+        for (const customAccent of ['#000000', '#ffffff']) {
+          app.prefs.previewSshAppearance({ palette, customAccent });
+          assert.equal(app.styles.get('--panel'), panel);
+          assert.equal(app.styles.get('--bg'), bg);
+          assert.equal(app.prefs.accentColor(), customAccent);
+        }
+        for (const surface of ['--bg', '--panel', '--row-hover', '--row-stripe']) {
+          assert.equal(app.styles.get(surface), sshSurfaceRoles({ palette }, mode === 'dark')[surface]);
+          for (const ink of ['--text', '--muted', '--field-ghost']) {
+            assert(contrast(app.styles.get(surface), app.styles.get(ink)) >= 4.5);
+          }
+        }
+      }
+    }
+    app.prefs.previewSshAppearance(null);
+    assert.equal(app.root.dataset.palette, 'forest');
+    assert.equal(app.values.get('tagrex.palette'), 'forest');
+    assert.equal(app.styles.has('--panel'), false);
+    assert.equal(app.prefs.accentColor(), paletteAccent('forest', 'dark'));
+  } finally {
+    app.restore();
+  }
 });
 
 test('dark palettes retain the approved lifted surfaces and sampled Navy colours', () => {

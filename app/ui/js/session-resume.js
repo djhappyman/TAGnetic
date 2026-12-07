@@ -27,6 +27,7 @@ export function normalizeSession(value) {
     filter: text(value.filter, 2048),
     sortKey: text(value.sortKey, 128) || null, sortDir: value.sortDir === -1 ? -1 : 1,
     groupBy: text(value.groupBy, 128),
+    groupSortDir: value.groupSortDir === -1 ? -1 : 1,
     collapsed: paths(value.collapsed),
     // Never silently restore only part of a large selection.
     selection: Array.isArray(value.selection) && value.selection.length <= MAX_PATHS ? paths(value.selection) : [],

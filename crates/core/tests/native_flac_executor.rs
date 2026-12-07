@@ -171,6 +171,36 @@ fn repeated_target_values_restore_exactly_after_restart_and_reapply() {
     Executor::undo(&mut journal, next.id, std::slice::from_ref(&f.0)).unwrap();
     assert_eq!(inspect(&std::fs::read(&path).unwrap()), before);
 }
+
+#[test]
+fn keyed_native_undo_commits_completion_with_batch_removal() {
+    let (f, path, db, original) = fixture();
+    let roots = std::slice::from_ref(&f.0);
+    let update = plan(&path, vec![change(&path, TagField::Title, Some("New"))]);
+    let mut journal = SqliteJournal::open(&db).unwrap();
+    let applied = Executor::apply(&update, &mut journal, roots).unwrap();
+    let after_apply = inspect(&std::fs::read(&path).unwrap());
+    assert!(applied.native_tags);
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER reject_receipt BEFORE INSERT ON undo_completions
+         BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END;",
+    )
+    .unwrap();
+    assert!(Executor::undo_with_key(&mut journal, applied.id, roots, "undo", &mut |_| {}).is_err());
+    assert!(journal.batch(applied.id).unwrap().is_some());
+    assert!(!journal.undo_completed(applied.id, "undo").unwrap());
+    assert_eq!(inspect(&std::fs::read(&path).unwrap()), after_apply);
+    sql.execute_batch("DROP TRIGGER reject_receipt;").unwrap();
+
+    Executor::undo_with_key(&mut journal, applied.id, roots, "undo", &mut |_| {}).unwrap();
+    drop(journal);
+    let journal = SqliteJournal::open(&db).unwrap();
+    assert!(journal.batch(applied.id).unwrap().is_none());
+    assert!(journal.undo_completed(applied.id, "undo").unwrap());
+    assert_eq!(inspect(&std::fs::read(&path).unwrap()), inspect(&original));
+}
+
 #[test]
 fn composed_fields_absence_and_empty_native_members_survive_restart_undo() {
     let (f, path, db, original) = fixture();
@@ -1174,4 +1204,104 @@ fn parallel_native_sessions_complete_without_raising_shared_resource_quotas() {
     for worker in workers {
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn grouped_native_history_commits_versions_with_the_exact_receipt() {
+    use std::{fs::File, sync::atomic::AtomicBool};
+    use tagrex_core::journal::{HistoryFileVersion, HistoryFileVersions};
+
+    let (fixture, path, db, original) = fixture();
+    let roots = std::slice::from_ref(&fixture.0);
+    let update = plan(
+        &path,
+        vec![change(&path, TagField::Title, Some("Reviewed title"))],
+    );
+    let mut journal = SqliteJournal::open(&db).unwrap();
+    let version = || HistoryFileVersion::capture(&File::open(&path).unwrap()).unwrap();
+    let verify = |_: &std::path::Path, _: &File| Ok(());
+    let apply = |journal: &mut SqliteJournal| {
+        let before = HistoryFileVersions::from([(path.clone(), version())]);
+        Executor::apply_grouped_history(
+            &update,
+            journal,
+            roots,
+            &verify,
+            &verify,
+            Some(&before),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+    };
+
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER reject_redo_witness BEFORE INSERT ON history_apply_outcomes
+        BEGIN SELECT RAISE(ABORT, 'test witness failure'); END;",
+    )
+    .unwrap();
+    assert!(apply(&mut journal).is_err());
+    assert!(journal.headers(roots).unwrap().is_empty());
+    assert_eq!(inspect(&std::fs::read(&path).unwrap()), inspect(&original));
+
+    sql.execute_batch("DROP TRIGGER reject_redo_witness")
+        .unwrap();
+    let applied = apply(&mut journal).unwrap();
+    assert!(applied.native_tags);
+    let applied_bytes = std::fs::read(&path).unwrap();
+    drop(journal);
+    let mut journal = SqliteJournal::open(&db).unwrap();
+    assert_eq!(
+        journal.history_apply_outcomes(applied.id).unwrap()[&path],
+        version()
+    );
+
+    let undo = |journal: &mut SqliteJournal| {
+        let before = HistoryFileVersions::from([(path.clone(), version())]);
+        Executor::undo_grouped_history(
+            journal,
+            applied.id,
+            roots,
+            "protected-undo",
+            UndoMode::Strict,
+            &verify,
+            &before,
+            &mut |_| {},
+        )
+    };
+    sql.execute_batch(
+        "CREATE TRIGGER reject_undo_witness BEFORE INSERT ON history_undo_outcomes
+        BEGIN SELECT RAISE(ABORT, 'test witness failure'); END;",
+    )
+    .unwrap();
+    assert!(undo(&mut journal).is_err());
+    assert!(journal.batch(applied.id).unwrap().is_some());
+    assert!(!journal
+        .undo_completed(applied.id, "protected-undo")
+        .unwrap());
+    assert!(journal
+        .history_undo_outcomes(applied.id, "protected-undo")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        inspect(&std::fs::read(&path).unwrap()),
+        inspect(&applied_bytes)
+    );
+
+    sql.execute_batch("DROP TRIGGER reject_undo_witness")
+        .unwrap();
+    undo(&mut journal).unwrap();
+    drop(journal);
+    let journal = SqliteJournal::open(&db).unwrap();
+    assert!(journal.batch(applied.id).unwrap().is_none());
+    assert!(journal
+        .undo_completed(applied.id, "protected-undo")
+        .unwrap());
+    assert_eq!(
+        journal
+            .history_undo_outcomes(applied.id, "protected-undo")
+            .unwrap()[&path],
+        version()
+    );
+    assert_eq!(inspect(&std::fs::read(path).unwrap()), inspect(&original));
 }

@@ -240,6 +240,9 @@ pub(super) struct RecordedInput {
 pub(super) struct StageState {
     claims: BTreeMap<StageKey, Claim>,
     human_protected: BTreeMap<StageKey, u64>,
+    online_import_owners: BTreeMap<StageKey, OnlineImportOwnership>,
+    online_import_undo: VecDeque<OnlineImportUndo>,
+    online_import_undo_bytes: usize,
     human_plan: Option<PlanDto>,
     human_updated_at: u64,
     /// Opaque per-process stage identity. A delta from another session resyncs.
@@ -273,6 +276,9 @@ impl StageState {
     fn clear_values(&mut self) {
         self.claims.clear();
         self.human_protected.clear();
+        self.online_import_owners.clear();
+        self.online_import_undo.clear();
+        self.online_import_undo_bytes = 0;
         self.human_plan = None;
         self.raw_inputs.clear();
         self.derived_inputs.clear();
@@ -413,6 +419,390 @@ const MAX_INTENTS: usize = 512;
 const MAX_INTENT_CHARS: usize = 1024 * 1024;
 const MAX_INTENT_FIELD_BYTES: usize = 64;
 const MAX_INTENT_PATH_BYTES: usize = 8 * 1024;
+
+const MAX_ONLINE_IMPORT_UNDOS: usize = 20;
+const MAX_ONLINE_IMPORT_UNDO_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum OnlineImportOwnership {
+    Import(u64),
+    ManualOverride,
+}
+
+struct OnlineImportUndo {
+    token: String,
+    request_digest: String,
+    revision: u64,
+    before: Option<PlanDto>,
+    before_owners: BTreeMap<StageKey, u64>,
+    after: BTreeMap<StageKey, Option<String>>,
+    identities: BTreeMap<String, super::plans::Identity>,
+    bytes: usize,
+}
+
+impl StageState {
+    fn import_owner(&self, key: &StageKey) -> Option<u64> {
+        let OnlineImportOwnership::Import(revision) = *self.online_import_owners.get(key)? else {
+            return None;
+        };
+        (self.human_protected.get(key) == Some(&revision)).then_some(revision)
+    }
+
+    fn import_was_explicitly_reset(&self, key: &StageKey) -> bool {
+        self.online_import_owners.contains_key(key)
+            && self.import_owner(key).is_none()
+            && self.human_protected.contains_key(key)
+            && !self.claims.contains_key(key)
+    }
+
+    fn push_import_undo(&mut self, undo: OnlineImportUndo) {
+        self.online_import_undo_bytes += undo.bytes;
+        self.online_import_undo.push_back(undo);
+        while self.online_import_undo.len() > MAX_ONLINE_IMPORT_UNDOS
+            || self.online_import_undo_bytes > MAX_ONLINE_IMPORT_UNDO_BYTES
+        {
+            if let Some(expired) = self.online_import_undo.pop_front() {
+                self.online_import_undo_bytes -= expired.bytes;
+            }
+        }
+    }
+}
+
+fn publish_online_import_locked(
+    state: &mut State,
+    plan: Option<&PlanDto>,
+    claims: &BTreeMap<StageKey, Option<String>>,
+    owners: &BTreeMap<StageKey, u64>,
+) -> ServiceResult<Value> {
+    let scope = claims.keys().cloned().collect::<BTreeSet<_>>();
+    let combined = combine(state.manual_plan.as_ref(), plan, &scope)?;
+    let human = combine(state.stage.human_plan.as_ref(), plan, &scope)?;
+    state.stage.bytes = stage_budget(combined.as_ref())?;
+    for (key, fingerprint) in claims {
+        if let Some(revision) = owners.get(key) {
+            state.stage.human_protected.insert(key.clone(), *revision);
+            state
+                .stage
+                .online_import_owners
+                .insert(key.clone(), OnlineImportOwnership::Import(*revision));
+        } else {
+            state.stage.human_protected.remove(key);
+            state.stage.online_import_owners.remove(key);
+        }
+        if let Some(fingerprint) = fingerprint {
+            state.stage.claims.insert(
+                key.clone(),
+                Claim {
+                    fingerprint: fingerprint.clone(),
+                    owners: [HUMAN.into()].into(),
+                    derived: false,
+                },
+            );
+        } else {
+            state.stage.claims.remove(key);
+        }
+        state.stage.forget_input(key);
+    }
+    state.manual_plan = combined;
+    state.stage.human_plan = human;
+    state.manual_revision = state.manual_revision.wrapping_add(1);
+    state.stage.human_updated_at = state.manual_revision;
+    state.stage.invalidate_indexes();
+    record_change(state, scope.clone(), false);
+    Ok(event(state, &scope))
+}
+
+impl Service {
+    pub fn stage_ssh_online_import(
+        &self,
+        principal: &Principal,
+        args: &Value,
+        open_track: impl Fn(&Path) -> io::Result<fs::File>,
+    ) -> ServiceResult<Value> {
+        let owner = self
+            .0
+            .ssh_owner
+            .as_ref()
+            .filter(|_| principal.id == SSH_OWNER_ID)
+            .ok_or_else(denied)?;
+        let _mutation = lock(&self.0.mutation)?;
+        let grant = self.grant(principal, "stage")?;
+        let request_digest = super::json_accounting::digest(args)?;
+        let token = if let Some(key) = args.get("import_id") {
+            let key = key
+                .as_str()
+                .filter(|key| key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .ok_or_else(|| ServiceError::invalid("The import request identity is invalid"))?;
+            let state = lock(&self.0.state)?;
+            if let Some(existing) = state
+                .stage
+                .online_import_undo
+                .iter()
+                .find(|entry| entry.token == key)
+            {
+                if existing.request_digest != request_digest {
+                    return Err(ServiceError::conflict(
+                        "Import request identity was already used for another release",
+                    ));
+                }
+                return Ok(json!({"undo":key}));
+            }
+            key.to_owned()
+        } else {
+            opaque("online_import")?
+        };
+        let selected_paths = self.paths(
+            principal,
+            &json!({"paths":args["selection_paths"]}),
+            "stage",
+        )?;
+        let mapped = if args["paths"].as_array().is_some_and(Vec::is_empty) {
+            Vec::new()
+        } else {
+            self.paths(principal, args, "stage")?
+        };
+        let selected: BTreeSet<_> = selected_paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect();
+        if selected.len() != selected_paths.len()
+            || selected.is_empty()
+            || mapped
+                .iter()
+                .any(|path| !selected.contains(&path.to_string_lossy()))
+            || args.get("draft").is_some()
+            || args.get("release").is_some()
+            || args.get("selection").is_some()
+        {
+            return Err(ServiceError::invalid(
+                "Provide the original selected SSH files for this release",
+            ));
+        }
+        let mut identities = BTreeMap::new();
+        for path in &selected_paths {
+            if permitted(&grant, path, false)? != path.as_path() {
+                return Err(denied());
+            }
+            identities.insert(
+                path.to_string_lossy().into_owned(),
+                super::plans::Identity::from_file(path.clone(), &open_track(path)?)?,
+            );
+        }
+        let plan = if mapped.is_empty() {
+            let release: tagrex_commands::ImportSelectionDto =
+                serde_json::from_value(args["import"].clone())?;
+            if release.tracks.is_empty()
+                || !args["import_indices"].as_array().is_some_and(Vec::is_empty)
+            {
+                return Err(ServiceError::invalid(
+                    "The surplus files have an invalid release mapping",
+                ));
+            }
+            None
+        } else {
+            Some(self.prepare_ssh_online_import(principal, args)?)
+        };
+        let incoming = plan.as_ref().map(atoms).transpose()?.unwrap_or_default();
+        let mut reviewed = lock(&owner.reviewed_files)?;
+        let mut state = lock(&self.0.state)?;
+        let previous_owned: BTreeMap<_, _> = state
+            .stage
+            .online_import_owners
+            .keys()
+            .filter_map(|key| {
+                let ownership = if let Some(revision) = state.stage.import_owner(key) {
+                    OnlineImportOwnership::Import(revision)
+                } else if state.stage.human_protected.contains_key(key) {
+                    OnlineImportOwnership::ManualOverride
+                } else {
+                    return None;
+                };
+                Some((key.clone(), ownership))
+            })
+            .collect();
+        state.stage.online_import_owners = previous_owned;
+        let mut after = BTreeMap::new();
+        for (key, desired) in &incoming {
+            let owned = state.stage.import_owner(key).is_some();
+            let vacant = !state.stage.claims.contains_key(key)
+                && !state.stage.human_protected.contains_key(key);
+            if (owned || vacant)
+                && state
+                    .stage
+                    .claims
+                    .get(key)
+                    .is_none_or(|claim| &claim.fingerprint != desired)
+            {
+                after.insert(key.clone(), Some(desired.clone()));
+            }
+        }
+        for key in state.stage.online_import_owners.keys() {
+            if selected.contains(key.path.as_ref())
+                && state.stage.import_owner(key).is_some()
+                && state.stage.claims.contains_key(key)
+                && !incoming.contains_key(key)
+            {
+                after.insert(key.clone(), None);
+            }
+        }
+        if after.is_empty() {
+            return Ok(json!({"undo":null}));
+        }
+        // Keep the identity accepted by other staged edits. Only the approved
+        // held source can establish a new baseline for this import.
+        let affected: BTreeSet<_> = after.keys().map(|key| key.path.as_ref()).collect();
+        identities.retain(|path, _| affected.contains(path.as_str()));
+        for (path, identity) in &identities {
+            if reviewed
+                .get(path)
+                .is_some_and(|expected| expected != identity)
+                || !identity.matches_open_file(&open_track(Path::new(path))?)?
+            {
+                return Err(ServiceError::new(
+                    "stale_file",
+                    "A selected track changed during the release import",
+                ));
+            }
+        }
+        let before = state
+            .manual_plan
+            .as_ref()
+            .map(|plan| filtered(plan, |key| after.contains_key(key)));
+        let before_owners = after
+            .keys()
+            .filter_map(|key| {
+                state
+                    .stage
+                    .import_owner(key)
+                    .map(|revision| (key.clone(), revision))
+            })
+            .collect();
+        let bytes = stage_budget(before.as_ref())?
+            + after
+                .keys()
+                .map(|key| key.path.len() + key.field.len() + 256)
+                .sum::<usize>()
+            + identities
+                .keys()
+                .map(|path| path.len() * 2 + 256)
+                .sum::<usize>();
+        if bytes > MAX_ONLINE_IMPORT_UNDO_BYTES {
+            return Err(ServiceError::new(
+                "quota",
+                "Review fewer tracks at once to retain release import Undo",
+            ));
+        }
+        let revision = state.manual_revision.wrapping_add(1);
+        let owners = after.keys().map(|key| (key.clone(), revision)).collect();
+        let notice = publish_online_import_locked(&mut state, plan.as_ref(), &after, &owners)?;
+        reviewed.extend(identities.clone());
+        state.stage.push_import_undo(OnlineImportUndo {
+            token: token.clone(),
+            request_digest,
+            revision,
+            before,
+            before_owners,
+            after,
+            identities,
+            bytes,
+        });
+        drop(state);
+        drop(reviewed);
+        self.checkpoint_ssh_stage()?;
+        self.emit("shared_stage_changed", notice);
+        Ok(json!({"undo":token}))
+    }
+
+    pub fn undo_ssh_online_import(
+        &self,
+        principal: &Principal,
+        args: &Value,
+        open_track: impl Fn(&Path) -> io::Result<fs::File>,
+    ) -> ServiceResult<Value> {
+        let owner = self
+            .0
+            .ssh_owner
+            .as_ref()
+            .filter(|_| principal.id == SSH_OWNER_ID)
+            .ok_or_else(denied)?;
+        let _mutation = lock(&self.0.mutation)?;
+        self.grant(principal, "stage")?;
+        let token = required(args, "undo")?;
+        let mut reviewed = lock(&owner.reviewed_files)?;
+        let mut state = lock(&self.0.state)?;
+        let Some(position) = state
+            .stage
+            .online_import_undo
+            .iter()
+            .position(|entry| entry.token == token)
+        else {
+            return Ok(json!({"reverted":0,"expired":true}));
+        };
+        let undo = &state.stage.online_import_undo[position];
+        let valid_files: BTreeSet<_> = undo
+            .identities
+            .iter()
+            .filter_map(|(path, identity)| {
+                if reviewed.get(path).is_some_and(|review| identity != review) {
+                    return None;
+                }
+                let open = open_track(Path::new(path)).ok()?;
+                identity
+                    .matches_open_file(&open)
+                    .ok()?
+                    .then_some(path.as_str())
+            })
+            .collect();
+        let fingerprints = undo
+            .before
+            .as_ref()
+            .map(atoms)
+            .transpose()?
+            .unwrap_or_default();
+        let mut restore = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        for (key, after) in &undo.after {
+            let current = state.stage.claims.get(key).map(|claim| &claim.fingerprint);
+            if state.stage.import_owner(key) == Some(undo.revision)
+                && current == after.as_ref()
+                && valid_files.contains(key.path.as_ref())
+            {
+                restore.insert(key.clone(), fingerprints.get(key).cloned());
+                if let Some(revision) = undo.before_owners.get(key) {
+                    owners.insert(key.clone(), *revision);
+                }
+            }
+        }
+        let reverted = restore.len();
+        let skipped = undo.after.len() - reverted;
+        let before = undo.before.clone();
+        let affected: BTreeSet<_> = restore.keys().map(|key| key.path.as_ref()).collect();
+        let evidence: Vec<_> = undo
+            .identities
+            .iter()
+            .filter(|(path, _)| affected.contains(path.as_str()))
+            .map(|(path, identity)| (path.clone(), identity.clone()))
+            .collect();
+        let notice = if restore.is_empty() {
+            None
+        } else {
+            let notice =
+                publish_online_import_locked(&mut state, before.as_ref(), &restore, &owners)?;
+            reviewed.extend(evidence);
+            Some(notice)
+        };
+        if let Some(undo) = state.stage.online_import_undo.remove(position) {
+            state.stage.online_import_undo_bytes -= undo.bytes;
+        }
+        drop(state);
+        drop(reviewed);
+        if let Some(notice) = notice {
+            self.checkpoint_ssh_stage()?;
+            self.emit("shared_stage_changed", notice);
+        }
+        Ok(json!({"reverted":reverted,"skipped":skipped}))
+    }
+}
 
 fn owner(id: &str) -> String {
     format!("draft:{id}")
@@ -1557,6 +1947,210 @@ struct HumanPatch {
     recompute: bool,
 }
 
+#[derive(Default)]
+pub(super) struct SshCheckpointState {
+    pub(super) settled_group: Option<String>,
+    pub(super) pending_group: Option<String>,
+    pub(super) revision: Option<u64>,
+    pub(super) move_targets: BTreeMap<String, super::ssh_reorganize::SshReviewedMove>,
+}
+
+#[derive(Deserialize)]
+struct SshCheckpoint {
+    revision: u64,
+    plan: Option<PlanDto>,
+    files: BTreeMap<String, super::plans::Identity>,
+    #[serde(default)]
+    settled_group: Option<String>,
+    #[serde(default)]
+    move_targets: BTreeMap<String, super::ssh_reorganize::SshReviewedMove>,
+    #[serde(default)]
+    online_import: Vec<StageFieldRef>,
+    #[serde(default)]
+    online_import_resets: Vec<StageFieldRef>,
+}
+
+#[derive(Serialize)]
+struct SshCheckpointView<'a> {
+    revision: u64,
+    plan: Option<&'a PlanDto>,
+    files: &'a BTreeMap<String, super::plans::Identity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settled_group: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    move_targets: &'a BTreeMap<String, super::ssh_reorganize::SshReviewedMove>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    online_import: Vec<StageFieldRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    online_import_resets: Vec<StageFieldRef>,
+}
+
+impl Service {
+    pub(super) fn restore_ssh_checkpoint(&self) -> ServiceResult<()> {
+        let Some(owner) = &self.0.ssh_owner else {
+            return Ok(());
+        };
+        let file = self.0.directory.join("staged.json");
+        let bytes = match private_storage::read_bounded(&file, STAGE_BUDGET + 32 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let saved: SshCheckpoint = serde_json::from_slice(&bytes).map_err(|_| {
+            ServiceError::new("storage_error", "The server stage checkpoint is malformed")
+        })?;
+        let fingerprints = saved
+            .plan
+            .as_ref()
+            .map(atoms)
+            .transpose()?
+            .unwrap_or_default();
+        let mut reviewed = lock(&owner.reviewed_files)?;
+        let mut state = lock(&self.0.state)?;
+        state.stage.bytes = stage_budget(saved.plan.as_ref())?;
+        state.manual_revision = saved.revision;
+        state.stage.human_updated_at = saved.revision;
+        // A checkpoint contains reviewed values without the live draft
+        // registry. Keep recovered values protected for desktop review.
+        state.stage.human_protected = fingerprints
+            .keys()
+            .map(|key| (key.clone(), saved.revision))
+            .collect();
+        state.stage.online_import_owners = saved
+            .online_import
+            .iter()
+            .map(StageKey::from_public)
+            .filter(|key| fingerprints.contains_key(key))
+            .map(|key| (key, OnlineImportOwnership::Import(saved.revision)))
+            .collect();
+        for key in saved.online_import_resets.iter().map(StageKey::from_public) {
+            if !fingerprints.contains_key(&key) {
+                state
+                    .stage
+                    .human_protected
+                    .insert(key.clone(), saved.revision);
+                state
+                    .stage
+                    .online_import_owners
+                    .insert(key, OnlineImportOwnership::ManualOverride);
+            }
+        }
+        state.stage.claims = fingerprints
+            .into_iter()
+            .map(|(key, fingerprint)| {
+                (
+                    key,
+                    Claim {
+                        fingerprint,
+                        owners: [HUMAN.into()].into(),
+                        derived: false,
+                    },
+                )
+            })
+            .collect();
+        state.stage.human_plan = saved.plan.clone();
+        state.manual_plan = saved.plan;
+        *reviewed = saved.files;
+        drop(state);
+        drop(reviewed);
+        *lock(&owner.checkpoint)? = SshCheckpointState {
+            revision: Some(saved.revision),
+            settled_group: saved.settled_group,
+            pending_group: None,
+            move_targets: saved.move_targets,
+        };
+        Ok(())
+    }
+
+    pub fn checkpoint_ssh_stage(&self) -> ServiceResult<()> {
+        self.checkpoint_ssh_stage_for_group(None)
+    }
+
+    pub(super) fn checkpoint_ssh_stage_for_group(&self, group: Option<&str>) -> ServiceResult<()> {
+        let Some(owner) = &self.0.ssh_owner else {
+            return Ok(());
+        };
+        let mut persisted = lock(&owner.checkpoint)?;
+        if let Some(group) = group {
+            persisted.pending_group = Some(group.to_owned());
+        }
+        let mut reviewed = lock(&owner.reviewed_files)?;
+        let state = lock(&self.0.state)?;
+        let revision = state.manual_revision;
+        if persisted.pending_group.is_none() && persisted.revision == Some(revision) {
+            return Ok(());
+        }
+        let plan = state.manual_plan.as_ref();
+        if !persisted.move_targets.is_empty() {
+            let retained = plan
+                .into_iter()
+                .flat_map(|plan| &plan.changes)
+                .map(|change| (change.path.as_str(), change))
+                .collect::<BTreeMap<_, _>>();
+            persisted.move_targets.retain(|source, review| {
+                retained
+                    .get(source.as_str())
+                    .is_some_and(|change| review.matches(change))
+            });
+        }
+        let live = plan
+            .into_iter()
+            .flat_map(super::ssh_group_scope::source_paths)
+            .collect::<BTreeSet<_>>();
+        reviewed.retain(|path, _| live.contains(path.as_str()));
+        for path in live {
+            if !reviewed.contains_key(path) {
+                let path = Path::new(path);
+                if permitted(&owner.grant, path, false)? != path {
+                    return Err(denied());
+                }
+                reviewed.insert(
+                    path.to_string_lossy().into_owned(),
+                    super::plans::Identity::read(path)?,
+                );
+            }
+        }
+        let view = SshCheckpointView {
+            revision,
+            plan,
+            files: &reviewed,
+            move_targets: &persisted.move_targets,
+            online_import: state
+                .stage
+                .online_import_owners
+                .keys()
+                .filter(|key| {
+                    state.stage.import_owner(key).is_some() && state.stage.claims.contains_key(*key)
+                })
+                .map(StageKey::public)
+                .collect(),
+            online_import_resets: state
+                .stage
+                .online_import_owners
+                .keys()
+                .filter(|key| state.stage.import_was_explicitly_reset(key))
+                .map(StageKey::public)
+                .collect(),
+            settled_group: persisted
+                .pending_group
+                .as_deref()
+                .or(persisted.settled_group.as_deref()),
+        };
+        let bytes = serde_json::to_vec(&view)?;
+        private_storage::write_atomic(&self.0.directory.join("staged.json"), &bytes)?;
+        persisted.revision = Some(revision);
+        if let Some(group) = persisted.pending_group.take() {
+            persisted.settled_group = Some(group);
+        }
+        Ok(())
+    }
+}
+
+type CheckedStageReadback<'a> = (
+    &'a BTreeMap<String, super::plans::Identity>,
+    &'a dyn Fn() -> ServiceResult<()>,
+);
+
 impl Service {
     pub fn shared_stage(&self) -> ServiceResult<SharedStageSnapshot> {
         Ok(snapshot(&*lock(&self.0.state)?, true))
@@ -1657,13 +2251,20 @@ impl Service {
             recompute,
             session,
         } = request;
-        if intents.len() > MAX_INTENTS {
-            return Err(ServiceError::invalid("Provide at most 512 field intents"));
+        // The private SSH transport admits one bounded, reviewed desktop
+        // edit request rather than forcing a bulk edit into partial commits.
+        let max_intents = if self.0.ssh_owner.is_some() {
+            100_000
+        } else {
+            MAX_INTENTS
+        };
+        if intents.len() > max_intents {
+            return Err(ServiceError::invalid(format!(
+                "Provide at most {max_intents} field intents"
+            )));
         }
         if intents.is_empty() && !recompute {
-            return Err(ServiceError::invalid(
-                "Provide between 1 and 512 field intents",
-            ));
+            return Err(ServiceError::invalid("Provide at least one field intent"));
         }
         for intent in &intents {
             if intent.path.is_empty() || intent.path.len() > MAX_INTENT_PATH_BYTES {
@@ -2371,18 +2972,31 @@ impl Service {
         // App is acquired before state, the same order as native write paths.
         let guard = lock(&self.0.app)?;
         let app = guard.as_ref().ok_or_else(no_library)?;
-        self.complete_shared_apply_with_app(app, &applied, &written, applied_revision)
+        self.complete_shared_apply_with_app(app, &applied, &written, Some(applied_revision))
     }
     pub(super) fn complete_shared_apply_with_app(
         &self,
         app: &App,
         applied: &BTreeMap<StageKey, String>,
         written: &[PathBuf],
-        applied_revision: u64,
+        applied_revision: Option<u64>,
+    ) -> ServiceResult<SharedStageSnapshot> {
+        self.complete_shared_apply_with_app_checked(app, applied, written, applied_revision, None)
+    }
+
+    pub(super) fn complete_shared_apply_with_app_checked(
+        &self,
+        app: &App,
+        applied: &BTreeMap<StageKey, String>,
+        written: &[PathBuf],
+        applied_revision: Option<u64>,
+        checked: Option<CheckedStageReadback<'_>>,
     ) -> ServiceResult<SharedStageSnapshot> {
         // Build/rebase outside the state lock. A user can keep editing while
         // filesystem snapshots refresh; retry the short CAS if they did.
-        self.refresh_live_identities(written)?;
+        if checked.is_none() {
+            self.refresh_live_identities(written)?;
+        }
         loop {
             let (revision, removed, mut combined, mut human) = {
                 let state = lock(&self.0.state)?;
@@ -2455,6 +3069,12 @@ impl Service {
                     human = None;
                 }
             }
+            if let Some((identities, verify)) = checked {
+                // A racing replacement must never publish the preview we just
+                // read. Retain only identities derived from approved handles.
+                verify()?;
+                self.update_live_identities(identities)?;
+            }
             let mut state = lock(&self.0.state)?;
             if state.manual_revision != revision {
                 drop(state);
@@ -2467,14 +3087,26 @@ impl Service {
                 .collect::<BTreeSet<_>>();
             // An applied field is saved now; its raw/derived input is retired
             // so a later recompute cannot resurrect it as pending work.
-            state
-                .stage
-                .retain_inputs(|key| !written_paths.contains(key.path.as_ref()));
-            let empty = combined.is_none();
-            state.stage.human_protected.retain(|key, revision| {
-                *revision > applied_revision
-                    || (!empty && !written_paths.contains(key.path.as_ref()))
-            });
+            if let Some(applied_revision) = applied_revision {
+                state
+                    .stage
+                    .online_import_undo
+                    .retain(|undo| undo.revision > applied_revision);
+                state.stage.online_import_undo_bytes = state
+                    .stage
+                    .online_import_undo
+                    .iter()
+                    .map(|undo| undo.bytes)
+                    .sum();
+                state
+                    .stage
+                    .retain_inputs(|key| !written_paths.contains(key.path.as_ref()));
+                let empty = combined.is_none();
+                state.stage.human_protected.retain(|key, revision| {
+                    *revision > applied_revision
+                        || (!empty && !written_paths.contains(key.path.as_ref()))
+                });
+            }
             state.manual_plan = combined;
             state.stage.human_plan = human;
             state.manual_revision = state.manual_revision.wrapping_add(1);
@@ -2658,6 +3290,7 @@ mod stage_projection_accounting_tests {
             assets: HashMap::new(),
             releases: HashMap::new(),
             image_receipts: HashMap::new(),
+            ssh_release_images: HashMap::new(),
             operations: HashMap::new(),
             manual_plan: plan,
             manual_revision: 11,

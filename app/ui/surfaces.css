@@ -192,6 +192,12 @@ body .col-menu button.col-menu-row { justify-content:flex-start; text-align:star
 
 /* Group choices keep icons separate from the existing selection check column. */
 body #group-menu .col-menu-row > .ico { width:16px; height:16px; flex:none; color:color-mix(in srgb,var(--text) 75%,var(--muted)); }
+body #group-menu .group-opt[hidden] { display:none; }
+body #group-menu .group-sort-arrow { color:var(--muted); display:inline-flex; transform:rotate(-90deg); }
+body #group-menu .group-sort-arrow[hidden] { display:none; }
+body #group-menu .group-opt .group-sort-arrow { margin-inline-start:auto; }
+body #group-menu .group-sort-arrow .ico { width:14px; height:14px; }
+body #group-menu .group-sort-arrow.down { transform:rotate(90deg); }
 body #group-menu .group-more { padding-inline-start:var(--sp-2); }
 body #group-menu .group-more > .ico:last-child { margin-inline-start:auto; transition:transform 120ms ease; }
 body #group-menu .group-more[aria-expanded='true'] > .ico:last-child { transform:rotate(90deg); }

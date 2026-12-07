@@ -25,6 +25,7 @@ import {
   columnWidths,
   diffByPath,
   groupBy,
+  groupSortDir,
   setColumnWidths,
   setGroupByValue,
   setVisibleColumns,
@@ -109,9 +110,9 @@ function populateGroupMenu() {
   const menu = el("group-menu");
   const rest = ['release', ...EXTENDED_FIELDS.map(([key]) => key)].filter(key => !GROUP_COMMON.includes(key));
   const row = (value) =>
-    `<button type="button" class="col-menu-row tk-menu-item group-opt" data-group="${escapeHtml(value)}">${ico(groupIcon(value))}<span>${escapeHtml(groupKeyLabel(value))}</span></button>`;
+    `<button type="button" class="col-menu-row tk-menu-item group-opt" data-group="${escapeHtml(value)}">${ico(groupIcon(value))}<span>${escapeHtml(groupKeyLabel(value))}</span><span class="group-sort-arrow" aria-hidden="true" hidden>${ico("chevron-right")}</span></button>`;
   menu.innerHTML =
-    GROUP_COMMON.map(row).join("") +
+    GROUP_COMMON.map(row).join("") + row("drop") +
     `<div class="col-menu-sep"></div>` +
     `<button type="button" class="col-menu-row tk-menu-item group-more" aria-controls="group-more-options" aria-expanded="false">${ico('more')}<span>${escapeHtml(t('toolbar.more'))}</span>${ico('chevron-right')}</button>` +
     `<div id="group-more-options" hidden>${rest.map(row).join('')}</div>`;
@@ -141,7 +142,16 @@ function syncGroupButton() {
   btn.classList.toggle("active", groupBy !== "");
   el("group-menu")
     .querySelectorAll(".group-opt")
-    .forEach((b) => b.classList.toggle("checked", b.dataset.group === groupBy));
+    .forEach((button) => {
+      const active = button.dataset.group === groupBy;
+      button.classList.toggle("checked", active);
+      if (button.dataset.group === "drop") button.hidden = !active;
+      const arrow = button.querySelector(".group-sort-arrow");
+      arrow.hidden = !(active && groupBy);
+      arrow.classList.toggle("down", groupSortDir === -1);
+      if (arrow.hidden) button.removeAttribute("aria-description");
+      else button.setAttribute("aria-description", t(groupSortDir === 1 ? "group.ascending" : "group.descending"));
+    });
 }
 
 // One way in for every grouping change (menu pick, preset apply, library open),
@@ -936,6 +946,7 @@ export {
   renderTableHead,
   saveColumnWidths,
   setGroupBy,
+  syncGroupButton,
 };
 
 // ---- wire up the mask-column editor (#150) ----

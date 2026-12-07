@@ -1,12 +1,16 @@
 //! Operation-scoped directory capabilities. Public progress callbacks cannot
 //! redirect a later mutation by replacing an ancestor with a directory link.
+use super::GroupedFileVerifier;
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     fs::File,
     io,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 thread_local! { static ACTIVE: RefCell<Option<Authority>> = const { RefCell::new(None) }; }
@@ -37,11 +41,105 @@ fn before_rename(from: &Path, to: &Path) {
     });
 }
 
+/// The original partition is retained alongside the resolved roots. A plan
+/// can use any granted root, but an individual row always belongs to one.
+pub(super) struct GroupedRoots(Vec<(PathBuf, PathBuf)>);
+
+impl GroupedRoots {
+    pub(super) fn new(roots: &[PathBuf]) -> io::Result<Self> {
+        if roots.is_empty() || roots.len() > 256 || roots.iter().any(|root| !root.is_absolute()) {
+            return Err(changed());
+        }
+        let mut mappings: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(roots.len());
+        for root in roots {
+            let resolved = std::fs::canonicalize(root)?;
+            if mappings.iter().any(|(other, canonical)| {
+                root == other
+                    || resolved == *canonical
+                    || root.starts_with(other) != resolved.starts_with(canonical)
+                    || other.starts_with(root) != canonical.starts_with(&resolved)
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Grouped mutation roots overlap through an alias",
+                ));
+            }
+            mappings.push((root.clone(), resolved));
+        }
+        Ok(Self(mappings))
+    }
+
+    pub(super) fn canonical(&self) -> Vec<PathBuf> {
+        self.0
+            .iter()
+            .map(|(_, resolved)| resolved.clone())
+            .collect()
+    }
+
+    pub(super) fn owner(&self, path: &Path) -> io::Result<&Path> {
+        self.0
+            .iter()
+            .filter(|(original, resolved)| path.starts_with(original) || path.starts_with(resolved))
+            .max_by_key(|(_, resolved)| resolved.components().count())
+            .map(|(_, resolved)| resolved.as_path())
+            .ok_or_else(changed)
+    }
+
+    pub(super) fn is_root(&self, path: &Path) -> bool {
+        self.0
+            .iter()
+            .any(|(original, resolved)| original == path || resolved == path)
+    }
+
+    pub(super) fn require_same_root<'a>(
+        &self,
+        source: &Path,
+        related: impl IntoIterator<Item = &'a Path>,
+    ) -> io::Result<()> {
+        let owner = self.owner(source)?;
+        for path in related {
+            if self.owner(path)? != owner {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "A grouped change cannot leave its original approved library",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct ReviewSources<'a> {
+    pub paths: Vec<&'a Path>,
+    pub verify: &'a GroupedFileVerifier<'a>,
+    pub cancel: &'a AtomicBool,
+}
+
 pub(super) struct Scope(Option<Authority>);
 impl Scope {
     pub(super) fn enter(
         roots: &[PathBuf],
         paths: impl IntoIterator<Item = PathBuf>,
+    ) -> io::Result<Self> {
+        Self::capture(roots, paths, None, None, None)
+    }
+
+    pub(super) fn enter_grouped(
+        roots: &[PathBuf],
+        paths: impl IntoIterator<Item = PathBuf>,
+        grouped: GroupedRoots,
+        verify_root: &GroupedFileVerifier<'_>,
+        reviewed: Option<ReviewSources<'_>>,
+    ) -> io::Result<Self> {
+        Self::capture(roots, paths, Some(grouped), Some(verify_root), reviewed)
+    }
+
+    fn capture(
+        roots: &[PathBuf],
+        paths: impl IntoIterator<Item = PathBuf>,
+        grouped: Option<GroupedRoots>,
+        verify_root: Option<&GroupedFileVerifier<'_>>,
+        reviewed: Option<ReviewSources<'_>>,
     ) -> io::Result<Self> {
         if roots.len() > 256 {
             return Err(io::Error::other(
@@ -50,6 +148,8 @@ impl Scope {
         }
         let mut authority = Authority {
             roots: roots.to_vec(),
+            grouped,
+            reviewed: HashMap::new(),
             directories: HashMap::new(),
             aliases: HashMap::new(),
             #[cfg(unix)]
@@ -72,6 +172,14 @@ impl Scope {
                 authority.anchors.insert(root.clone(), file);
             }
         }
+        if let (Some(grouped), Some(verify_root)) = (&authority.grouped, verify_root) {
+            for (actual, canonical) in &grouped.0 {
+                verify_root(
+                    actual,
+                    authority.anchors.get(canonical).ok_or_else(changed)?,
+                )?;
+            }
+        }
         for path in paths {
             if let Some(parent) = path.parent() {
                 if parent
@@ -81,7 +189,12 @@ impl Scope {
                     continue;
                 }
                 let parent = absolute(parent)?;
-                let resolved = resolve_existing(&parent)?;
+                let grouped = authority.grouped.is_some();
+                let resolved = if grouped {
+                    authority.resolved(&parent)?
+                } else {
+                    resolve_existing(&parent)?
+                };
                 if roots.iter().any(|root| resolved.starts_with(root)) {
                     for ancestor in resolved.ancestors() {
                         planned.insert(ancestor.to_path_buf());
@@ -91,7 +204,9 @@ impl Scope {
                             "Mutation directory budget exceeded; use a smaller batch",
                         ));
                     }
-                    authority.resolved(&parent)?;
+                    if !grouped {
+                        authority.resolved(&parent)?;
+                    }
                     if authority
                         .walk(&resolved, false, true, &mut Vec::new())?
                         .is_none()
@@ -100,6 +215,48 @@ impl Scope {
                         authority.optional.insert(resolved);
                     }
                 }
+            }
+        }
+        if let Some(review) = reviewed {
+            let mut identities = HashSet::new();
+            #[cfg(unix)]
+            let mut fallback_pins = 0;
+            for path in review.paths {
+                if review.cancel.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Grouped Apply cancelled",
+                    ));
+                }
+                let file = authority.step_file(path)?;
+                (review.verify)(path, &file)?;
+                let identity = ReviewedIdentity::read(&file)?;
+                if !identities.insert(identity.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "A grouped change repeats the same source file",
+                    ));
+                }
+                #[cfg(unix)]
+                let retained = if identity.born.is_none() {
+                    if fallback_pins >= 256 {
+                        return Err(io::Error::other(
+                            "Reviewed source handle budget exceeded; use a smaller batch",
+                        ));
+                    }
+                    fallback_pins += 1;
+                    Some(file)
+                } else {
+                    None
+                };
+                authority.reviewed.insert(
+                    path.to_owned(),
+                    ReviewedSource {
+                        identity,
+                        #[cfg(unix)]
+                        _retained: retained,
+                    },
+                );
             }
         }
         Ok(Self(ACTIVE.with(|slot| slot.replace(Some(authority)))))
@@ -115,6 +272,8 @@ impl Drop for Scope {
 
 struct Authority {
     roots: Vec<PathBuf>,
+    grouped: Option<GroupedRoots>,
+    reviewed: HashMap<PathBuf, ReviewedSource>,
     #[cfg(unix)]
     directories: HashMap<PathBuf, DirectoryIdentity>,
     #[cfg(windows)]
@@ -134,6 +293,51 @@ struct Authority {
     #[cfg(unix)]
     fallback_pins: usize,
 }
+struct ReviewedSource {
+    identity: ReviewedIdentity,
+    // Retaining an inode prevents reuse when its filesystem records no birth time.
+    #[cfg(unix)]
+    _retained: Option<File>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReviewedIdentity {
+    device: u64,
+    inode: u64,
+    born: Option<std::time::SystemTime>,
+}
+#[cfg(unix)]
+impl ReviewedIdentity {
+    fn read(file: &File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(changed());
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            born: metadata.created().ok(),
+        })
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReviewedIdentity(Vec<u8>);
+#[cfg(windows)]
+impl ReviewedIdentity {
+    fn read(file: &File) -> io::Result<Self> {
+        if !file.metadata()?.is_file() {
+            return Err(changed());
+        }
+        crate::journal::native_identity(file)
+            .map(Self)
+            .ok_or_else(changed)
+    }
+}
+
 #[cfg(unix)]
 const MAX_DIRECTORIES: usize = 100_000;
 #[cfg(windows)]
@@ -231,6 +435,11 @@ impl Authority {
     fn resolved(&mut self, path: &Path) -> io::Result<PathBuf> {
         let path = absolute(path)?;
         let current = resolve_existing(&path)?;
+        if let Some(grouped) = &self.grouped {
+            if !current.starts_with(grouped.owner(&path)?) {
+                return Err(changed());
+            }
+        }
         if let Some(previous) = self.aliases.get(&path) {
             if previous != &current {
                 return Err(changed());
@@ -253,6 +462,15 @@ impl Authority {
         }
         Ok(current)
     }
+    fn verify_reviewed_source(&self, path: &Path, file: &File) -> io::Result<()> {
+        if let Some(expected) = self.reviewed.get(path) {
+            if ReviewedIdentity::read(file)? != expected.identity {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
     fn retire_optional(&mut self, directory: &Path) {
         let retired: Vec<_> = self
             .optional
@@ -414,6 +632,7 @@ impl Authority {
             ));
         }
         if !create_new {
+            self.verify_reviewed_source(path, &file)?;
             if let Some(expected) = self.step_files.get(&absolute(path)?) {
                 use std::os::unix::fs::MetadataExt;
                 let before = expected.metadata()?;
@@ -442,6 +661,7 @@ impl Authority {
         if !kind.is_file() && !kind.is_symlink() {
             return Err(changed());
         }
+        self.verify_reviewed_source(path, &file)?;
         if let Some(expected) = self.step_files.get(&absolute(path)?) {
             use std::os::unix::fs::MetadataExt;
             let expected = expected.metadata()?;
@@ -463,6 +683,12 @@ impl Authority {
             &source_name,
             rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
         )?;
+        if let Some(expected) = self.reviewed.get(from) {
+            if (expected.identity.device, expected.identity.inode) != (before.st_dev, before.st_ino)
+            {
+                return Err(changed());
+            }
+        }
         let kind = rustix::fs::FileType::from_raw_mode(before.st_mode);
         let permitted_link = self.step_files.get(&absolute(from)?).is_some_and(|file| {
             file.metadata()
@@ -632,6 +858,7 @@ impl Authority {
         if !metadata.is_file() && !metadata.file_type().is_symlink() {
             return Err(changed());
         }
+        self.verify_reviewed_source(path, &file)?;
         Ok(file)
     }
     fn step_file(&mut self, path: &Path) -> io::Result<File> {
@@ -732,6 +959,7 @@ impl Authority {
             return Err(changed());
         }
         if !create_new {
+            self.verify_reviewed_source(path, &file)?;
             if let Some(expected) = self.step_files.get(&absolute(path)?) {
                 if same_file::Handle::from_file(expected.try_clone()?)?
                     != same_file::Handle::from_file(file.try_clone()?)?
@@ -813,6 +1041,25 @@ pub(super) fn open(path: &Path, write: bool, create_new: bool) -> io::Result<Fil
             .open(path),
     })
 }
+/// Catch changes to an already admitted destination during whole-plan
+/// preflight, before a later transfer step would have to roll back earlier
+/// writes. The directory walk still checks the pinned parent at mutation.
+pub(super) fn check_grouped_target(target: &Path, resolved: &Path) -> io::Result<()> {
+    ACTIVE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(authority) = slot
+            .as_mut()
+            .filter(|authority| authority.grouped.is_some())
+        {
+            let parent = authority.resolved(target.parent().ok_or_else(changed)?)?;
+            if resolved.parent() != Some(parent.as_path()) {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn directory(path: &Path) -> io::Result<File> {
     ACTIVE.with(|slot| match slot.borrow_mut().as_mut() {
         Some(authority) => authority.directory(path)?.try_clone(),

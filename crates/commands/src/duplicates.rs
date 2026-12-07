@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -55,8 +55,7 @@ struct Stamp {
     identity: (u64, u64, i64, i64),
 }
 impl Stamp {
-    fn read(path: &Path) -> std::io::Result<Self> {
-        let metadata = std::fs::metadata(path)?;
+    fn from_metadata(metadata: std::fs::Metadata) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
@@ -70,6 +69,27 @@ impl Stamp {
                 metadata.ctime_nsec(),
             ),
         })
+    }
+}
+
+type ApprovedRead<'a> = &'a dyn Fn(&Path) -> io::Result<File>;
+
+struct Sources<'a>(Option<ApprovedRead<'a>>);
+
+impl Sources<'_> {
+    fn stamp(&self, path: &Path) -> io::Result<Stamp> {
+        let metadata = match self.0 {
+            Some(open) => open(path)?.metadata()?,
+            None => std::fs::metadata(path)?,
+        };
+        Stamp::from_metadata(metadata)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<File> {
+        match self.0 {
+            Some(open) => open(path),
+            None => File::open(path),
+        }
     }
 }
 
@@ -294,6 +314,30 @@ pub fn scan_with_updates(
     kind: &str,
     cache: &Mutex<AnalysisCache>,
     cancelled: impl Fn() -> bool,
+    update: impl FnMut(ScanProgress),
+) -> Result<DuplicateResults, QueryError> {
+    scan_sources(index, kind, cache, Sources(None), cancelled, update)
+}
+
+/// Share the desktop matcher while using the helper's held library authority
+/// for each metadata and content read.
+pub fn scan_approved(
+    index: &QueryIndex,
+    kind: &str,
+    cache: &Mutex<AnalysisCache>,
+    open: ApprovedRead<'_>,
+    cancelled: impl Fn() -> bool,
+    update: impl FnMut(ScanProgress),
+) -> Result<DuplicateResults, QueryError> {
+    scan_sources(index, kind, cache, Sources(Some(open)), cancelled, update)
+}
+
+fn scan_sources(
+    index: &QueryIndex,
+    kind: &str,
+    cache: &Mutex<AnalysisCache>,
+    sources: Sources<'_>,
+    cancelled: impl Fn() -> bool,
     mut update: impl FnMut(ScanProgress),
 ) -> Result<DuplicateResults, QueryError> {
     if !["exact", "same_audio", "likely"].contains(&kind) {
@@ -321,7 +365,7 @@ pub fn scan_with_updates(
             skipped += 1;
             None
         } else {
-            match Stamp::read(Path::new(&row.path)) {
+            match sources.stamp(Path::new(&row.path)) {
                 Ok(stamp) => {
                     if exact {
                         *sizes.entry(stamp.length).or_default() += 1;
@@ -381,9 +425,10 @@ pub fn scan_with_updates(
             let analyzed = if reused {
                 Ok(())
             } else if exact {
-                hash_file(Path::new(&row.path), &cancelled).map(|hash| entry.bytes = Some(hash))
+                hash_file(&sources, Path::new(&row.path), &cancelled)
+                    .map(|hash| entry.bytes = Some(hash))
             } else {
-                analyze_audio(Path::new(&row.path), full, &cancelled)
+                analyze_audio(&sources, Path::new(&row.path), full, &cancelled)
                     .map(|signature| entry.audio = Some(signature))
             };
             if matches!(analyzed, Err(QueryError::Cancelled)) {
@@ -391,7 +436,7 @@ pub fn scan_with_updates(
             }
             if analyzed.is_err() {
                 errors += 1;
-            } else if Stamp::read(Path::new(&row.path)).ok().as_ref() == Some(stamp) {
+            } else if sources.stamp(Path::new(&row.path)).ok().as_ref() == Some(stamp) {
                 if cache_slots > 0 {
                     cache_slots -= 1;
                     if !reused {
@@ -408,15 +453,20 @@ pub fn scan_with_updates(
                         for cluster in confirmed.iter_mut() {
                             let leader = cluster[0];
                             let leader_path = Path::new(&index.rows[leader].path);
-                            if Stamp::read(leader_path).ok().as_ref() != stamps[leader].as_ref() {
+                            if sources.stamp(leader_path).ok().as_ref() != stamps[leader].as_ref() {
                                 errors += 1;
                                 continue;
                             }
-                            match identical_files(leader_path, Path::new(&row.path), &cancelled) {
+                            match identical_files(
+                                &sources,
+                                leader_path,
+                                Path::new(&row.path),
+                                &cancelled,
+                            ) {
                                 Ok(true)
-                                    if Stamp::read(leader_path).ok().as_ref()
+                                    if sources.stamp(leader_path).ok().as_ref()
                                         == stamps[leader].as_ref()
-                                        && Stamp::read(Path::new(&row.path)).ok().as_ref()
+                                        && sources.stamp(Path::new(&row.path)).ok().as_ref()
                                             == Some(stamp) =>
                                 {
                                     cluster.push(i);
@@ -438,7 +488,8 @@ pub fn scan_with_updates(
                         if let Some(pcm) = signature.pcm {
                             let cluster = audio_groups.entry(pcm).or_default();
                             if let Some(&leader) = cluster.first() {
-                                if Stamp::read(Path::new(&index.rows[leader].path))
+                                if sources
+                                    .stamp(Path::new(&index.rows[leader].path))
                                     .ok()
                                     .as_ref()
                                     == stamps[leader].as_ref()
@@ -459,7 +510,7 @@ pub fn scan_with_updates(
             }
         } else if stamps[i]
             .as_ref()
-            .is_some_and(|stamp| Stamp::read(Path::new(&row.path)).ok().as_ref() != Some(stamp))
+            .is_some_and(|stamp| sources.stamp(Path::new(&row.path)).ok().as_ref() != Some(stamp))
         {
             // Size singletons have no hash to retain, but preserve the report
             // when their file changes during the scan.
@@ -561,7 +612,7 @@ pub fn scan_with_updates(
             if cancelled() {
                 return Err(QueryError::Cancelled);
             }
-            if Stamp::read(Path::new(&index.rows[i].path)).ok().as_ref() != stamps[i].as_ref() {
+            if sources.stamp(Path::new(&index.rows[i].path)).ok().as_ref() != stamps[i].as_ref() {
                 errors += 1;
                 invalid.push(leader);
             }
@@ -639,8 +690,12 @@ fn make_group(
     }
 }
 
-fn hash_file(path: &Path, cancelled: &impl Fn() -> bool) -> Result<[u8; 32], QueryError> {
-    let mut input = File::open(path).map_err(io_error)?;
+fn hash_file(
+    sources: &Sources,
+    path: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<[u8; 32], QueryError> {
+    let mut input = sources.open(path).map_err(io_error)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -656,14 +711,19 @@ fn hash_file(path: &Path, cancelled: &impl Fn() -> bool) -> Result<[u8; 32], Que
     Ok(hash.finalize().into())
 }
 
-fn identical_files(a: &Path, b: &Path, cancelled: &impl Fn() -> bool) -> Result<bool, QueryError> {
-    let before_a = Stamp::read(a).map_err(io_error)?;
-    let before_b = Stamp::read(b).map_err(io_error)?;
+fn identical_files(
+    sources: &Sources,
+    a: &Path,
+    b: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<bool, QueryError> {
+    let before_a = sources.stamp(a).map_err(io_error)?;
+    let before_b = sources.stamp(b).map_err(io_error)?;
     if before_a.length != before_b.length {
         return Ok(false);
     }
-    let mut a_file = File::open(a).map_err(io_error)?;
-    let mut b_file = File::open(b).map_err(io_error)?;
+    let mut a_file = sources.open(a).map_err(io_error)?;
+    let mut b_file = sources.open(b).map_err(io_error)?;
     let mut a_buffer = [0u8; 64 * 1024];
     let mut b_buffer = [0u8; 64 * 1024];
     loop {
@@ -686,19 +746,20 @@ fn identical_files(a: &Path, b: &Path, cancelled: &impl Fn() -> bool) -> Result<
             break;
         }
     }
-    Ok(Stamp::read(a).ok().as_ref() == Some(&before_a)
-        && Stamp::read(b).ok().as_ref() == Some(&before_b))
+    Ok(sources.stamp(a).ok().as_ref() == Some(&before_a)
+        && sources.stamp(b).ok().as_ref() == Some(&before_b))
 }
 fn io_error(error: impl std::fmt::Display) -> QueryError {
     QueryError::Invalid(format!("Audio analysis failed: {error}"))
 }
 
 fn analyze_audio(
+    sources: &Sources,
     path: &Path,
     full: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<AudioSignature, QueryError> {
-    let file = File::open(path).map_err(io_error)?;
+    let file = sources.open(path).map_err(io_error)?;
     let source = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|s| s.to_str()) {
@@ -1027,7 +1088,7 @@ mod tests {
         cache.put(
             track.path.clone(),
             CachedAnalysis {
-                stamp: Stamp::read(&path).unwrap(),
+                stamp: Sources(None).stamp(&path).unwrap(),
                 bytes: None,
                 audio: Some(AudioSignature {
                     pcm: None,
@@ -1082,7 +1143,7 @@ mod tests {
         std::fs::write(&a, b"pair").unwrap();
         std::fs::write(&b, b"pair").unwrap();
         std::fs::write(&singleton, b"only one with this size").unwrap();
-        let stamp = Stamp::read(&singleton).unwrap();
+        let stamp = Sources(None).stamp(&singleton).unwrap();
         let path = singleton.to_string_lossy();
         let mut cache = AnalysisCache::new(3);
         cache.put(
@@ -1128,7 +1189,8 @@ mod tests {
             assert_eq!(result.groups[0].indices, vec![0, 1, 2, 3]);
             let mut retained = cache.lock().unwrap();
             for (i, path) in paths.iter().enumerate() {
-                let entry = retained.get(&path.to_string_lossy(), &Stamp::read(path).unwrap());
+                let entry =
+                    retained.get(&path.to_string_lossy(), &Sources(None).stamp(path).unwrap());
                 assert_eq!(entry.is_some(), i < 2);
             }
         }
@@ -1179,7 +1241,7 @@ mod tests {
             cache.lock().unwrap().put(
                 path.to_string_lossy().into_owned(),
                 CachedAnalysis {
-                    stamp: Stamp::read(path).unwrap(),
+                    stamp: Sources(None).stamp(path).unwrap(),
                     bytes: Some([7; 32]),
                     audio: None,
                 },

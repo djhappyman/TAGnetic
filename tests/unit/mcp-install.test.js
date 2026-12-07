@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mcpInstallCommand, mcpCheckCommand } from '../../app/ui/js/mcp-install.js';
+import { mcpInstallCommand, mcpCheckCommand, mcpPairingGrant } from '../../app/ui/js/mcp-install.js';
 
 const pairing = {
   executable: '/Applications/Tagnetic app/tagnetic',
@@ -39,4 +39,15 @@ test('only supported clients are registered and verification never installs', ()
   assert.throws(() => mcpInstallCommand('Unknown', pairing));
   assert.equal(mcpCheckCommand('Codex'), 'codex mcp list');
   assert.equal(mcpCheckCommand('OpenCode'), 'opencode mcp list');
+});
+
+test('pairing grants SSH staging and local writing separately', () => {
+  const local = mcpPairingGrant('/local/music');
+  assert.deepEqual(local.roots, ['/local/music']);
+  assert.ok(local.actions.includes('write'));
+  assert.ok(!local.actions.includes('ssh_read') && !local.actions.includes('ssh_stage'));
+
+  const remote = mcpPairingGrant('C:/Music', true);
+  assert.deepEqual(remote.roots, []);
+  assert.deepEqual(remote.actions, ['read', 'ssh_read', 'ssh_stage']);
 });

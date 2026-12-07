@@ -47,6 +47,7 @@ export let sharedStagingEnabled = false;
 export function setSharedStagingEnabled(value) { sharedStagingEnabled = value; }
 let previewDecorator = null;
 let previewPublicationPaused = 0;
+let localWorkspaceParked = false;
 export function setPreviewDecorator(decorator) { previewDecorator = decorator; }
 export function withoutPreviewPublication(work) {
   previewPublicationPaused++;
@@ -55,8 +56,9 @@ export function withoutPreviewPublication(work) {
 export function resolvedPreviewPlan(plan) { return plan === previewInputPlan ? previewPlan : plan; }
 export function setPreviewPlan(value, { touched = [] } = {}) {
   previewInputPlan = value;
-  previewPlan = !previewPublicationPaused && previewDecorator ? previewDecorator(value, touched) : value;
-  if (!previewPublicationPaused && typeof document !== 'undefined') {
+  const publish = !previewPublicationPaused && !localWorkspaceParked;
+  previewPlan = publish && previewDecorator ? previewDecorator(value, touched) : value;
+  if (publish && typeof document !== 'undefined') {
     const event = new CustomEvent('tagrex:manual-plan-changed', { detail: value });
     event.stageTouched = touched;
     document.dispatchEvent(event);
@@ -222,6 +224,10 @@ export let groupBy = "folder";
 export function setGroupByValue(value) {
   groupBy = value;
 }
+export let groupSortDir = 1;
+export function setGroupSortDir(value) {
+  groupSortDir = value === -1 ? -1 : 1;
+}
 export const collapsedGroups = new Set();
 
 // The dropped directories of a file-set drag-and-drop (#127), or null for an
@@ -249,6 +255,44 @@ export function setCurrentMode(value) {
 export let activeRowPath = null;
 export function setActiveRowPath(value) {
   activeRowPath = value;
+}
+
+// Swapping the source is a view change. Keep the exact staged plan identities
+// and avoid the setters that publish changes to the local shared stage.
+export function parkLocalWorkspaceData() {
+  localWorkspaceParked = true;
+  const snapshot = {
+    tracks, previewPlan, previewInputPlan, diffByPath, applySelection,
+    edits: new Map([...edits].map(([path, fields]) => [path, new Map(fields)])),
+    selection: [...selection], pendingImportCover, previewSource, sessionRoot,
+    dropFolders, activeRowPath,
+  };
+  setTracks([]);
+  selectedSnapshot = null;
+  previewPlan = null;
+  previewInputPlan = null;
+  diffByPath = null;
+  applySelection = new Set();
+  edits.clear();
+  selection.clear();
+  pendingImportCover = null;
+  previewSource = null;
+  sessionRoot = "";
+  dropFolders = null;
+  activeRowPath = null;
+  return snapshot;
+}
+
+export function restoreLocalWorkspaceData(snapshot) {
+  localWorkspaceParked = false;
+  setTracks(snapshot.tracks);
+  selectedSnapshot = null;
+  ({ previewPlan, previewInputPlan, diffByPath, applySelection, pendingImportCover,
+    previewSource, sessionRoot, dropFolders, activeRowPath } = snapshot);
+  edits.clear();
+  for (const [path, fields] of snapshot.edits) edits.set(path, fields);
+  selection.clear();
+  for (const path of snapshot.selection) selection.add(path);
 }
 
 // The last full SettingsDto read from the backend. `save_settings` overwrites

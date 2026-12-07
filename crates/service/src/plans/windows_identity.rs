@@ -3,20 +3,30 @@
 //! A copy can preserve timestamps and length. ReFS also requires its full 128-bit
 //! ID: the older 64-bit file index is explicitly not guaranteed unique on ReFS.
 
-use serde::Serialize;
-use std::{fs::File, fs::Metadata, io, mem, os::windows::io::AsRawHandle, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{fs::File, io, mem, os::windows::io::AsRawHandle};
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
 };
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum WindowsIdentity {
     Extended { volume: u64, file: [u8; 16] },
     Legacy { volume: u32, file: u64 },
 }
 
-pub(super) fn read(path: &Path) -> io::Result<(Metadata, WindowsIdentity)> {
+impl WindowsIdentity {
+    pub(super) fn volume(&self) -> u64 {
+        match self {
+            Self::Extended { volume, .. } => *volume,
+            Self::Legacy { volume, .. } => u64::from(*volume),
+        }
+    }
+}
+
+#[cfg(test)]
+fn read(path: &std::path::Path) -> io::Result<(std::fs::Metadata, WindowsIdentity)> {
     // File::open retains Rust's read/write/delete sharing, so identity capture
     // does not interfere with other readers or the native writer's own handles.
     let file = File::open(path)?;
@@ -25,7 +35,7 @@ pub(super) fn read(path: &Path) -> io::Result<(Metadata, WindowsIdentity)> {
     Ok((metadata, identity))
 }
 
-fn from_file(file: &File) -> io::Result<WindowsIdentity> {
+pub(super) fn from_file(file: &File) -> io::Result<WindowsIdentity> {
     let handle = file.as_raw_handle();
     let mut info = FILE_ID_INFO::default();
     // SAFETY: file keeps the handle alive; info is writable for exactly its size.

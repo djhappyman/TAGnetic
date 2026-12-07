@@ -850,6 +850,9 @@ fn approved_copy_targets(plan: &ChangePlan, path: &Path) -> usize {
         .sum()
 }
 
+mod history;
+pub use history::{HistoryFileVersion, HistoryFileVersions};
+
 pub trait UndoJournal {
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
@@ -923,6 +926,25 @@ pub trait UndoJournal {
     /// stamps, the values it left) and clear its `interrupted` mark.
     fn finish(&mut self, id: BatchId, batch: &AppliedBatch) -> Result<(), JournalError>;
 
+    /// Capabilities must be known before media writes begin.
+    fn supports_history_outcomes(&self) -> bool {
+        false
+    }
+
+    fn finish_with_history(
+        &mut self,
+        id: BatchId,
+        batch: &AppliedBatch,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        if !outcomes.is_empty() {
+            return Err(JournalError::NotRollbackable(
+                "journal cannot record history outcomes".into(),
+            ));
+        }
+        self.finish(id, batch)
+    }
+
     /// Preserve execution facts after a failed rollback. The original record
     /// must survive even if this best-effort update fails.
     fn retain_interrupted(
@@ -935,6 +957,46 @@ pub trait UndoJournal {
 
     /// Roll back a whole batch as a unit.
     fn rollback(&mut self, id: BatchId) -> Result<(), JournalError>;
+
+    /// Check that a new keyed Undo can record durable completion.
+    fn check_undo_key(&self, _operation_key: &str) -> Result<(), JournalError> {
+        Err(JournalError::NotRollbackable(
+            "journal does not support keyed Undo".into(),
+        ))
+    }
+
+    /// Remove the restored batch and persist its successful Undo together.
+    fn complete_undo(
+        &mut self,
+        id: BatchId,
+        operation_key: Option<&str>,
+    ) -> Result<(), JournalError> {
+        if operation_key.is_some() {
+            return Err(JournalError::NotRollbackable(
+                "journal does not support keyed Undo".into(),
+            ));
+        }
+        self.rollback(id)
+    }
+
+    fn complete_undo_with_history(
+        &mut self,
+        id: BatchId,
+        key: Option<&str>,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        if !outcomes.is_empty() {
+            return Err(JournalError::NotRollbackable(
+                "journal cannot record Undo history outcomes".into(),
+            ));
+        }
+        self.complete_undo(id, key)
+    }
+
+    /// Check whether this exact operation completed Undo for the batch.
+    fn undo_completed(&self, _id: BatchId, _operation_key: &str) -> Result<bool, JournalError> {
+        Ok(false)
+    }
 }
 
 /// In-memory journal: keeps recorded batches in a `Vec` for the lifetime of
@@ -1153,6 +1215,16 @@ impl SqliteJournal {
         batch: &AppliedBatch,
         validate: impl FnOnce(&Self) -> Result<(), JournalError>,
     ) -> Result<(), JournalError> {
+        self.finish_with_validation_and_history(id, batch, &HistoryFileVersions::new(), validate)
+    }
+
+    fn finish_with_validation_and_history(
+        &mut self,
+        id: BatchId,
+        batch: &AppliedBatch,
+        outcomes: &HistoryFileVersions,
+        validate: impl FnOnce(&Self) -> Result<(), JournalError>,
+    ) -> Result<(), JournalError> {
         ensure_unicode_batch(batch)?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -1167,6 +1239,9 @@ impl SqliteJournal {
         }
         clear_outcome(&tx, id.0)?;
         insert_outcome(&tx, id.0, batch)?;
+        if !outcomes.is_empty() {
+            history::insert(&tx, id, None, outcomes)?;
+        }
         validate(self)?;
         tx.commit()?;
         Ok(())
@@ -1497,6 +1572,23 @@ impl SqliteJournal {
                  id          INTEGER PRIMARY KEY AUTOINCREMENT,
                  description TEXT NOT NULL,
                  applied_at  INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS undo_completions (
+                 operation_key TEXT PRIMARY KEY NOT NULL,
+                 batch_id INTEGER NOT NULL UNIQUE
+             );
+             CREATE TABLE IF NOT EXISTS history_apply_outcomes (
+                 batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+                 path TEXT NOT NULL,
+                 version BLOB NOT NULL,
+                 PRIMARY KEY(batch_id,path)
+             );
+             CREATE TABLE IF NOT EXISTS history_undo_outcomes (
+                 batch_id INTEGER NOT NULL,
+                 operation_key TEXT NOT NULL REFERENCES undo_completions(operation_key),
+                 path TEXT NOT NULL,
+                 version BLOB NOT NULL,
+                 PRIMARY KEY(operation_key,batch_id,path)
              );
              CREATE TABLE IF NOT EXISTS file_changes (
                  id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1945,6 +2037,19 @@ impl UndoJournal for SqliteJournal {
         self.finish_with_validation(id, batch, |_| Ok(()))
     }
 
+    fn supports_history_outcomes(&self) -> bool {
+        true
+    }
+
+    fn finish_with_history(
+        &mut self,
+        id: BatchId,
+        batch: &AppliedBatch,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        self.finish_with_validation_and_history(id, batch, outcomes, |_| Ok(()))
+    }
+
     fn retain_interrupted(
         &mut self,
         id: BatchId,
@@ -1968,11 +2073,69 @@ impl UndoJournal for SqliteJournal {
     }
 
     fn rollback(&mut self, id: BatchId) -> Result<(), JournalError> {
+        self.complete_undo(id, None)
+    }
+
+    fn check_undo_key(&self, operation_key: &str) -> Result<(), JournalError> {
+        if operation_key.is_empty() || operation_key.len() > 256 {
+            return Err(JournalError::NotRollbackable(
+                "invalid Undo operation key length".into(),
+            ));
+        }
+        let already_used: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM undo_completions WHERE operation_key = ?1)",
+            [operation_key],
+            |row| row.get(0),
+        )?;
+        if already_used {
+            return Err(JournalError::NotRollbackable(
+                "Undo operation key was already used".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn undo_completed(&self, id: BatchId, operation_key: &str) -> Result<bool, JournalError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM undo_completions WHERE operation_key = ?1 AND batch_id = ?2)",
+            rusqlite::params![operation_key, id.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn complete_undo(
+        &mut self,
+        id: BatchId,
+        operation_key: Option<&str>,
+    ) -> Result<(), JournalError> {
+        self.complete_undo_with_history(id, operation_key, &HistoryFileVersions::new())
+    }
+
+    fn complete_undo_with_history(
+        &mut self,
+        id: BatchId,
+        operation_key: Option<&str>,
+        outcomes: &HistoryFileVersions,
+    ) -> Result<(), JournalError> {
+        if operation_key.is_none() && !outcomes.is_empty() {
+            return Err(JournalError::NotRollbackable(
+                "history evidence requires keyed Undo".into(),
+            ));
+        }
         // Children cascade away via the foreign keys enabled in `open`.
         let tx = self.conn.transaction()?;
         let affected = tx.execute("DELETE FROM batches WHERE id = ?1", rusqlite::params![id.0])?;
         if affected == 0 {
             return Err(JournalError::UnknownBatch(id));
+        }
+        if let Some(key) = operation_key {
+            tx.execute(
+                "INSERT INTO undo_completions (operation_key, batch_id) VALUES (?1, ?2)",
+                rusqlite::params![key, id.0],
+            )?;
+            if !outcomes.is_empty() {
+                history::insert(&tx, id, Some(key), outcomes)?;
+            }
         }
         tx.execute("DELETE FROM journal_image_blobs WHERE NOT EXISTS (SELECT 1 FROM cover_images WHERE blob_id = journal_image_blobs.id) AND NOT EXISTS (SELECT 1 FROM block_change_images WHERE blob_id = journal_image_blobs.id)", [])?;
         tx.commit()?;
@@ -2214,6 +2377,29 @@ impl SqliteJournal {
     /// (`Path::starts_with`, not SQL wildcard/prefix matching), including empty
     /// batches and symlink-root spellings supported by the command layer.
     pub fn headers(&self, roots: &[PathBuf]) -> Result<Vec<BatchHeader>, JournalError> {
+        let mut headers = self.read_headers()?;
+        headers.retain(|header| {
+            header
+                .paths
+                .iter()
+                .all(|path| roots.iter().any(|root| path.starts_with(root)))
+        });
+        Ok(headers)
+    }
+
+    /// Retrieve exact markers in the trusted journal even when a path would
+    /// be outside the caller's current scope. Recovery compares those paths
+    /// against the original grant before accepting any matching outcome.
+    pub fn headers_by_description(
+        &self,
+        description: &str,
+    ) -> Result<Vec<BatchHeader>, JournalError> {
+        let mut headers = self.read_headers()?;
+        headers.retain(|header| header.description == description);
+        Ok(headers)
+    }
+
+    fn read_headers(&self) -> Result<Vec<BatchHeader>, JournalError> {
         check_native_header_counts(&self.conn)?;
         let mut statement = self.conn.prepare("SELECT b.id, b.description, b.message, b.applied_at, b.interrupted, CASE WHEN typeof(f.path)='blob' AND length(f.path)>8192 THEN zeroblob(0) ELSE f.path END FROM batches b LEFT JOIN file_changes f ON f.batch_id = b.id ORDER BY b.id DESC, f.id")?;
         let mut rows = statement.query([])?;
@@ -2239,12 +2425,6 @@ impl SqliteJournal {
                     .push(path);
             }
         }
-        headers.retain(|header| {
-            header
-                .paths
-                .iter()
-                .all(|path| roots.iter().any(|root| path.starts_with(root)))
-        });
         Ok(headers)
     }
 

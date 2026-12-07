@@ -1189,3 +1189,73 @@ fn repair_recipes_round_trip_masks_and_keep_legacy_rectangles() {
         json!(vec![json!({ "frame": 6000, "hz": 1000 }); 257]);
     assert!(serde_json::from_value::<AudioTreatment>(draft).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn confined_publication_rejects_a_destination_moved_under_a_replaced_root() {
+    let fixture = fixtures();
+    let active = fixture.path().join("output-library");
+    let peer = fixture.path().join("peer-library");
+    let destination = active.join("Exports");
+    let moved = fixture.path().join("original-output-library");
+    fs::create_dir_all(&destination).unwrap();
+    fs::create_dir(&peer).unwrap();
+    let source = peer.join("first.wav");
+    recording(&source);
+    let before = fs::read(&source).unwrap();
+
+    let old_root = same_file::Handle::from_path(&active).unwrap();
+    let checks = AtomicU64::new(0);
+    let root_path = active.clone();
+    let authority: AudioAuthorityCheck = Arc::new(move || {
+        // Move the same output directory only after the initial authority
+        // check, once encoding has finished and just before publication.
+        if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+            fs::rename(&root_path, &moved)?;
+            fs::create_dir(&root_path)?;
+            fs::rename(moved.join("Exports"), root_path.join("Exports"))?;
+        }
+        if same_file::Handle::from_path(&root_path)? != old_root {
+            return Err(io::Error::other("The approved output library changed"));
+        }
+        Ok(())
+    });
+    let allowed = source.clone();
+    let read: JoinFileAccess = Arc::new(move |path| {
+        if path != allowed {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        File::open(path)
+    });
+    let access = |path: &Path, directory: bool| {
+        if !directory || path != destination {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        File::open(path)
+    };
+    let studio = Studio::default();
+    let review = studio
+        .preview_confined(
+            serde_json::from_value(serde_json::json!({
+                "sources":[source], "destination":destination, "format":"flac", "saveMode":"folder"
+            }))
+            .unwrap(),
+            &active,
+            &access,
+            (&read, authority, None),
+            &fixture.path().join("recovery"),
+            None,
+        )
+        .unwrap();
+    let refused = studio
+        .export_with_library(&review.id, Some(&active))
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("approved output library changed"),
+        "{refused}"
+    );
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    assert_eq!(fs::read(source).unwrap(), before);
+}

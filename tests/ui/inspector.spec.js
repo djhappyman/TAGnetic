@@ -110,7 +110,7 @@ test('release entries stay transparent when hovered or expanded, with plain usef
     if (state === 'hover') await card.locator('.release-head').hover();
     if (state === 'expanded') {
       await card.locator('.release-head').click();
-      await expect(card).toHaveAttribute('aria-expanded', 'true');
+      await expect(card.locator('.release-head')).toHaveAttribute('aria-expanded', 'true');
     }
     const styles = await card.evaluate((node) => {
       const style = getComputedStyle(node), divider = getComputedStyle(node, '::after');

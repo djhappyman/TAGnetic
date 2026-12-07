@@ -9,6 +9,7 @@
 // plan (#142), which is the one mechanism every producer of values shares, so
 // the values here come out as the name spells them and are tidied up on the
 // preview bar like everything else.
+import { currentRemoteSource, prepareRemoteDraft } from "./workspace-source.js";
 import { el, toast } from "./dom.js";
 import { t } from "./i18n.js";
 import { invoke } from "./invoke.js";
@@ -51,7 +52,9 @@ function saveFromNamePrefs() {
 // tag plan, so it lands in the same in-table diff and applies/undoes like any
 // other change.
 async function previewTagsFromName() {
-  const paths = selectedPaths();
+  const subject = captureSelection();
+  const paths = subject.paths;
+  const remote = currentRemoteSource();
   if (paths.length === 0) {
     toast(t("toast.selectOneTrack"), true);
     return;
@@ -66,10 +69,18 @@ async function previewTagsFromName() {
     // becomes a space, a lower-cased name becomes a title — and making it two
     // presses only meant forgetting the second one.
     const plan = await runChainOverPlan(raw, "fromname");
+    if (!isSelectionCurrent(subject) || currentRemoteSource() !== remote) return;
     // Distinguish "nothing to do" from a silent no-op: with this feature an
     // empty plan usually means the pattern doesn't fit the names.
     if (plan.changes.length === 0) {
       toast(t("fromname.nothingNew"), true);
+      return;
+    }
+    if (remote) {
+      const edits = plan.changes.flatMap(change => change.tag_changes.map(field => ({
+        path:change.path, field:field.field, value:field.new,
+      })));
+      if (edits.length) await prepareRemoteDraft('draft.create', {paths:[...new Set(edits.map(edit => edit.path))], edits});
       return;
     }
     setPreviewPlan(plan);

@@ -204,7 +204,7 @@ test('Files owns immediate counts and grows for large numbers without clipping',
   await page.evaluate(()=>{document.getElementById('files-total-count').textContent='999,999,999';document.getElementById('files-selected-count').textContent='123,456,789';});
   const size=await page.locator('#files-tab').evaluate(node=>{const box=node.getBoundingClientRect(),counts=node.querySelector('.files-tab-counts'),content=counts.getBoundingClientRect();return {width:box.width,right:box.right,contentRight:content.right,client:counts.clientWidth,scroll:counts.scrollWidth};});
   expect(size.width).toBeGreaterThan(116);expect(size.contentRight).toBeLessThanOrEqual(size.right-12);expect(size.scroll).toBeLessThanOrEqual(size.client);
-  await expect(page.getByRole('tab',{name:'Files',exact:true})).toBeVisible();
+  await expect(page.locator('#files-tab')).toHaveAccessibleName('music');
 });
 
 test('a same-frame rename burst visibly completes top to bottom before the preview closes',async({page})=>{

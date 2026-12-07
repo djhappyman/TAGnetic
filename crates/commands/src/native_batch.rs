@@ -7,6 +7,20 @@ const MAX_FILES: usize = 100_000;
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MATCH_FIELD: &str = "TAGREX_IMPORT_MATCH";
 
+pub(super) enum NumberingTags {
+    Saved(std::sync::Arc<tagrex_core::model::TrackRead>),
+    Working(TagMap),
+}
+
+impl NumberingTags {
+    pub(super) fn tags(&self) -> &TagMap {
+        match self {
+            Self::Saved(read) => &read.file.tags,
+            Self::Working(tags) => tags,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TextImportMode {
@@ -420,23 +434,45 @@ impl App {
         working: Option<&PlanDto>,
         cancelled: impl Fn() -> bool,
     ) -> Result<PlanDto, AppError> {
-        self.numbering_preview(paths, options, working, None, true, cancelled)
-            .map(|preview| preview.plan)
-    }
-
-    // The desktop supplies displayed group identities, never calculated numbers.
-    // Legacy service callers retain their field/folder boundaries and composed plan.
-    pub(super) fn numbering_preview(
-        &self,
-        paths: &[PathBuf],
-        options: &NumberingOptions,
-        working: Option<&PlanDto>,
-        groups: Option<&HashMap<PathBuf, String>>,
-        number_tracks: bool,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<NumberingDialogPreview, AppError> {
         let _policy = self.model_policy.enter();
         check_cancel(&cancelled)?;
+        let paths = unique_paths(paths)?;
+        let base = working_changes(working);
+        let locked = self.locked_fields();
+        let (values, skipped_vinyl) = Self::numbering_assignments(
+            &paths,
+            options,
+            None,
+            true,
+            |path| self.numbering_tags(path, base.get(path).copied(), &locked),
+            &cancelled,
+        )?;
+        let mut plan = self.preview_assignments(&paths, values, working, cancelled)?;
+        plan.unrendered.extend(skipped_vinyl);
+        Ok(plan)
+    }
+
+    pub(super) fn numbering_tags(
+        &self,
+        path: &Path,
+        change: Option<&FileChangeDto>,
+        locked: &[String],
+    ) -> Result<NumberingTags, AppError> {
+        let read = self.read_snapshot(path)?;
+        if let Cow::Owned(tags) = unlocked_working_tags(&read.file.tags, change, locked) {
+            return Ok(NumberingTags::Working(tags));
+        }
+        Ok(NumberingTags::Saved(read))
+    }
+
+    pub(super) fn numbering_assignments(
+        paths: &[PathBuf],
+        options: &NumberingOptions,
+        groups: Option<&HashMap<PathBuf, String>>,
+        number_tracks: bool,
+        read_tags: impl Fn(&Path) -> Result<NumberingTags, AppError>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(HashMap<PathBuf, TagMap>, Vec<UnrenderedDto>), AppError> {
         if options.start == 0
             || options.step == 0
             || options.disc == Some(0)
@@ -469,9 +505,6 @@ impl App {
                 "Disc numbering options require a starting disc number.",
             ));
         }
-        let paths = unique_paths(paths)?;
-        let base = working_changes(working);
-        let locked = self.locked_fields();
         let mut counters = Vec::new();
         let mut previous: Option<[String; 3]> = None;
         let mut track_number = options.start;
@@ -479,11 +512,10 @@ impl App {
         let mut track_group = 0usize;
         let mut release_group = 0usize;
         let mut skipped_vinyl = Vec::new();
-        for path in &paths {
-            check_cancel(&cancelled)?;
-            let read = self.read_snapshot(path)?;
-            let tags =
-                unlocked_working_tags(&read.file.tags, base.get(path.as_path()).copied(), &locked);
+        for path in paths {
+            check_cancel(cancelled)?;
+            let snapshot = read_tags(path)?;
+            let tags = snapshot.tags();
             if options.keep_vinyl
                 && tags
                     .get(&TagField::TrackNumber)
@@ -495,12 +527,12 @@ impl App {
             let keys = [
                 match (groups, options.next_disc_on.as_ref()) {
                     (Some(groups), Some(_)) => groups.get(path).cloned().unwrap_or_default(),
-                    _ => boundary_key(options.next_disc_on.as_ref(), path, &tags)?,
+                    _ => boundary_key(options.next_disc_on.as_ref(), path, tags)?,
                 },
-                boundary_key(options.reset_disc_on.as_ref(), path, &tags)?,
+                boundary_key(options.reset_disc_on.as_ref(), path, tags)?,
                 match (groups, options.reset_track_on.as_ref()) {
                     (Some(groups), Some(_)) => groups.get(path).cloned().unwrap_or_default(),
-                    _ => boundary_key(options.reset_track_on.as_ref(), path, &tags)?,
+                    _ => boundary_key(options.reset_track_on.as_ref(), path, tags)?,
                 },
             ];
             if let Some(previous) = &previous {
@@ -541,7 +573,7 @@ impl App {
         }
         let mut values = HashMap::new();
         for (path, number, disc, group, release) in counters {
-            check_cancel(&cancelled)?;
+            check_cancel(cancelled)?;
             let mut tags = TagMap::new();
             if number_tracks {
                 tags.insert(
@@ -575,27 +607,7 @@ impl App {
             }
             values.insert(path, tags);
         }
-        if groups.is_none() {
-            // Preserve the existing service API's allocation profile: it does
-            // not need a second serialized copy of every assignment.
-            let matched = values.len();
-            let mut plan = self.preview_assignments(&paths, values, working, cancelled)?;
-            plan.unrendered.extend(skipped_vinyl);
-            return Ok(NumberingDialogPreview {
-                plan,
-                edits: Vec::new(),
-                matched,
-                skipped: paths.len() - matched,
-            });
-        }
-        let mut preview = self.finish_numbering(
-            &paths,
-            values,
-            if groups.is_some() { None } else { working },
-            cancelled,
-        )?;
-        preview.plan.unrendered.extend(skipped_vinyl);
-        Ok(preview)
+        Ok((values, skipped_vinyl))
     }
 }
 

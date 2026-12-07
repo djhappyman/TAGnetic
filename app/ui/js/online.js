@@ -1,8 +1,10 @@
+import { callRemoteTool, captureRemoteTool, currentRemoteSource, isRemoteWorkspaceActive, markWorkspaceDisconnected, prepareRemoteDraft } from "./workspace-source.js";
 import { onlineSearchDrafts, searchRequestFor } from './search-filter.js';
 import { withDiscogsAccess } from './discogs-access';
 import { prepareImportPreferences } from './import-preferences.js';
 import { getOnlineOptions } from './online-options.js';
 import { beginLiveImport, finishLiveImport, isLiveImportCurrent, replaceLiveImport, adoptLiveCoverPlan } from "./live-preview.js";
+import { sshCore, sshDisconnected } from '../lib/ssh-workbench';
 import { createComponentElement, upgradeComponentMarkup } from "../lib/component-elements.js";
 // The ONLINE sub-tab of TAGGER (#27, #143 split it out of app.js).
 //
@@ -1402,9 +1404,15 @@ async function embedCoverFrom(card) {
     return;
   }
   try {
-    const plan = await invoke("preview_cover_embed", { paths, cover });
     if (!isSelectionCurrent(subject)) return;
-    adoptLiveCoverPlan(plan, paths);
+    const remote = currentRemoteSource();
+    const plan = remote
+      ? await prepareRemoteDraft('draft.artwork', {
+        paths, coverUpload:{data_base64:cover.data_base64, kind:cover.kind},
+      }, () => isSelectionCurrent(subject))
+      : await invoke("preview_cover_embed", { paths, cover });
+    if (!plan || !isSelectionCurrent(subject)) return;
+    if (!remote) adoptLiveCoverPlan(plan, paths);
     toast(
       plan.changes.length
         ? t("toast.online.previewCover", { files: tn("unit.file", plan.changes.length) })
@@ -1427,27 +1435,51 @@ async function saveReleaseImages(card, all) {
     toast(t("toast.online.noImages"), true);
     return;
   }
-  const paths = selectedPaths();
-  if (paths.length === 0) {
+  const subject = captureSelection();
+  const path = subject.paths[0];
+  if (!path) {
     toast(t("toast.online.selectSaveImages"), true);
     return;
   }
+  const remote = isRemoteWorkspaceActive();
+  const connection = remote ? currentRemoteSource() : null;
+  const scope = remote ? captureRemoteTool(path) : null;
   const urls = all ? images.map((i) => i.url) : [images[0].url];
-  const token = await providerToken(releaseSource);
-  const args = { source: releaseSource, token, path: paths[0], urls, overwrite: false };
+  const source = releaseSource;
+  const prepared = [];
+  const current = () => isSelectionCurrent(subject) && (scope?.isCurrent() ?? !remote);
   try {
-    let res = await invoke("save_release_images", args);
+    if (remote && (!scope || !connection)) throw new Error('Open a writable SSH music folder to save artwork.');
+    if (connection && !connection.hello.capabilities.includes('workspace.raw_release_images')) {
+      throw new Error('Update the TAGnetic SSH helper to save release images.');
+    }
+    const token = await providerToken(source);
+    const save = overwrite => scope
+      ? scope.call('files.save_release_images', {path,images:prepared,overwrite})
+      : invoke('save_release_images', {source,token,path,urls,overwrite});
+    if (scope) {
+      for (const url of urls) {
+        if (!current()) return;
+        prepared.push(await sshCore().invoke('ssh_remote_prepare_release_image', {
+          connectionId:connection.connectionId, root:scope.root, path, source, token, url,
+        }));
+      }
+    }
+    if (!current()) return;
+    let res = await save(false);
     if (res.conflicts && res.conflicts.length) {
       const ok = await confirmDialog(
         tn("online.conflicts", res.conflicts.length, { files: res.conflicts.join(", ") }),
         t("online.overwrite"),
       );
-      if (!ok) return;
-      res = await invoke("save_release_images", { ...args, overwrite: true });
+      if (!ok || !current()) return;
+      res = await save(true);
     }
     toast(t("toast.online.savedImages", { images: tn("unit.image", res.written.length) }));
   } catch (e) {
-    toast(String(e), true);
+    toast(scope ? e?.text ?? e?.message ?? String(e) : String(e), true);
+  } finally {
+    if (scope) await Promise.all(prepared.map(handle => scope.call('handles.release', {handle}).catch(() => {})));
   }
 }
 
@@ -1470,6 +1502,14 @@ async function requestImportPreview(args, version, subject) {
   }
 }
 
+function matchRemoteRelease(tool, args) {
+  const source = currentRemoteSource();
+  if (!source) throw new Error('The SSH workspace is unavailable.');
+  return source.hello.capabilities.includes('workspace.release_match')
+    ? callRemoteTool(`connection.${tool}`, {request:args})
+    : callRemoteTool(`desktop.${tool}`, args);
+}
+
 async function matchReleaseFiles(card) {
   const captured = captureSelection();
   const paths = hooks.orderPathsForDisplay(captured.paths);
@@ -1480,7 +1520,8 @@ async function matchReleaseFiles(card) {
   const button = card.querySelector('.tk-match');
   button.disabled = true;
   try {
-    const matches = await invoke('auto_align', {paths, tracks:release.tracks.map(track => ({...track, artist:track.artist || release.artist}))});
+    const args = {paths, tracks:release.tracks.map(track => ({...track, artist:track.artist || release.artist}))};
+    const matches = isRemoteWorkspaceActive() ? await matchRemoteRelease('align', args) : await invoke('auto_align', args);
     if (!isSelectionCurrent(captured) || releaseCache.get(card.dataset.id) !== release) return;
     const paired = matches.map((match, index) => ({track:match?.track, path:paths[index]}))
       .filter(pair => Number.isInteger(pair.track) && pair.track >= 0 && pair.track < release.tracks.length)
@@ -1497,6 +1538,20 @@ async function matchReleaseFiles(card) {
   finally { button.disabled = false; }
 }
 
+let sshImportGeneration = 0;
+let sshImportPending = null;
+document.addEventListener('tagrex:workspace-source', () => {
+  sshImportGeneration++;
+  sshImportPending = null;
+});
+
+export function cancelPendingRemoteReleaseImport(source) {
+  if (!sshImportPending || sshImportPending.source !== source || sshImportPending.submitted) return false;
+  sshImportGeneration++;
+  sshImportPending = null;
+  return true;
+}
+
 async function importRelease(card) {
   const captured = captureSelection();
   let subject = { ...captured, paths: hooks.orderPathsForDisplay(captured.paths) };
@@ -1505,8 +1560,19 @@ async function importRelease(card) {
     toast(t("toast.online.selectImport"), true);
     return;
   }
-  const version = beginLiveImport();
+  const remote = currentRemoteSource();
+  if (isRemoteWorkspaceActive() && !remote) {
+    toast('Reconnect the SSH server to import this release.', true);
+    return;
+  }
   const release = releaseCache.get(card.dataset.id);
+  if (!release) return;
+  const version = remote ? ++sshImportGeneration : beginLiveImport();
+  const pending = remote ? {source:remote, submitted:false} : null;
+  if (pending) sshImportPending = pending;
+  const importIsCurrent = remote
+    ? () => currentRemoteSource() === remote && version === sshImportGeneration
+    : () => isLiveImportCurrent(version);
   // Prefer Discogs styles over coarse genres. Use the writer's multi-value
   // codec (default "; ") so these stay separate native values, while a slash
   // inside one provider genre (e.g. Pop/Rock) remains part of that value.
@@ -1541,9 +1607,13 @@ async function importRelease(card) {
     media_type: mediaTagValue(release.format),
   };
   const chosenTracks = JSON.stringify(selection.tracks);
-  const current = () => isSelectionCurrent(subject) && isLiveImportCurrent(version) && releaseCache.get(card.dataset.id) === release && JSON.stringify(enabledTracksOf(card)) === chosenTracks;
+  const current = () => isSelectionCurrent(subject) && importIsCurrent() &&
+    releaseCache.get(card.dataset.id) === release && JSON.stringify(enabledTracksOf(card)) === chosenTracks;
   try {
-    const proposal = await invoke('check_import_order', {paths, tracks:selection.tracks, releaseTracks:release.tracks.map(track => ({...track, artist:track.artist || release.artist}))});
+    const releaseTracks = release.tracks.map(track => ({...track, artist:track.artist || release.artist}));
+    const proposal = remote
+      ? await matchRemoteRelease('import_order', {paths, tracks:selection.tracks, release_tracks:releaseTracks})
+      : await invoke('check_import_order', {paths, tracks:selection.tracks, releaseTracks});
     if (!current()) return;
     if (proposal) {
       const choice = await choiceDialog(t('import.orderContradicts', {files:tn('unit.file',proposal.contradicted)}), {
@@ -1558,6 +1628,22 @@ async function importRelease(card) {
     }
     const preferences = await prepareImportPreferences();
     if (!current()) return;
+    if (remote) {
+      if (preferences.import_cover !== 'never') await loadFullCover(card.dataset.id, release.cover_image_url, card);
+      if (!current() || currentRemoteSource() !== remote) return;
+      const art = preferences.import_cover !== 'never' ? coverCache.get(card.dataset.id) : null;
+
+      pending.submitted = true;
+      await prepareRemoteDraft('draft.import', {
+        paths,
+        import:selection,
+        vinyl_sides_to_disc:getOnlineOptions().vinylSidesToDisc,
+        skip_fields:preferences.import_skip_fields ?? [],
+        ...(art ? {coverUpload:{data_base64:art.data_base64, kind:art.kind}} : {}),
+      }, current);
+      if (current() && currentRemoteSource() === remote) refreshFieldEditor({force:true});
+      return;
+    }
     const imported = await requestImportPreview({
       paths,
       selection,
@@ -1579,8 +1665,12 @@ async function importRelease(card) {
     refreshFieldEditor({force:true});
     await hooks.previewEdits();
   } catch (e) {
-    if (isLiveImportCurrent(version)) toast(String(e), true);
-  } finally { finishLiveImport(version); }
+    if (importIsCurrent()) toast(e?.message ?? String(e), true);
+    if (remote && sshDisconnected(e)) markWorkspaceDisconnected(remote.connectionId);
+  } finally {
+    if (!remote) finishLiveImport(version);
+    if (pending === sshImportPending) sshImportPending = null;
+  }
 }
 
 // ---- wire up ----

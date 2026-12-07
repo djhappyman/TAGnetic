@@ -430,7 +430,21 @@ export function initSpreadsheet(options) {
       if (command === 'clear') { clear(); return; }
       if (command === 'edit') { beginEdit(); return; }
       if (command === 'copy') { await writeClipboard(copyText()); focus(); return; }
-      if (command === 'paste') { await stage(parseTsv(await readClipboard()), 'Paste cells'); return; }
+      if (command === 'paste') {
+        const destination = range();
+        if (!destination) throw new Error('Select a cell or range first.');
+        const scope = options.getScope();
+        const visibleRows = rows(), visibleColumns = columns();
+        const text = await readClipboard();
+        const current = range();
+        if (!current || scope !== options.getScope()
+          || !sameSequence(destination.paths, current.paths) || !sameSequence(destination.keys, current.keys)
+          || !sameSequence(visibleRows, rows()) || !sameSequence(visibleColumns, columns())) {
+          throw new Error('The paste destination changed. Select the cells and try again.');
+        }
+        await stage(parseTsv(text), 'Paste cells');
+        return;
+      }
       if (command === 'fill') {
         const r = range();
         if (!r || r.paths.length < 2) throw new Error('Select at least two rows to fill down.');

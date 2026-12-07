@@ -16,7 +16,15 @@ test.beforeEach(async({page})=>{
   await page.evaluate(async()=>{document.getElementById('root').value='/music';await window.tagrex.openLibrary();});
 });
 test.afterEach(async({page})=>expect(page.groupErrors).toEqual([]));
-async function group(page,key){await page.locator('#group-btn').click();await page.locator(`#group-menu [data-group="${key}"]`).click();}
+async function group(page, key) {
+  const menu = page.locator('#group-menu');
+  const button = page.locator('#group-btn');
+  if (!await menu.isVisible()) await button.click();
+  const option = menu.locator(`[data-group="${key}"]`);
+  if (await option.evaluate(node => node.classList.contains('checked'))) await button.click();
+  else await option.click();
+  await expect(menu).toBeHidden();
+}
 async function folders(page,paths){
   await page.evaluate(async paths=>{await window.tagrex.invoke('open_drop',{paths});document.getElementById('root').value='/dropped';await window.tagrex.openLibrary();},paths);
   await group(page,'folder');
@@ -36,14 +44,49 @@ test('menu and header icons match while regrouping preserves a pending manual dr
   await openTagSource(page,'editor');const title=page.locator('#fields-body input[data-key="title"]');await title.fill('Keep this group draft');
   const selected=await page.evaluate(()=>[...window.tagrex.selection]);const paths=await page.evaluate(()=>window.tagrex.tracks.map(t=>t.path));
   for(const key of common){
-    await page.locator('#group-btn').click();
-    const icon=await page.locator(`#group-menu [data-group="${key}"] .ico use`).getAttribute('href');
-    await page.locator(`#group-menu [data-group="${key}"]`).click();
+    if (!await page.locator('#group-menu').isVisible()) await page.locator('#group-btn').click();
+    const icon=await page.locator(`#group-menu [data-group="${key}"] > .ico use`).getAttribute('href');
+    const option = page.locator(`#group-menu [data-group="${key}"]`);
+    if (!await option.evaluate(node => node.classList.contains("checked"))) {
+      await option.click();
+      await expect(page.locator("#group-menu")).toBeHidden();
+    }
     await expect(page.locator('#tracks-body .group-type-icon use').first()).toHaveAttribute('href',icon);
     await expect(title).toHaveValue('Keep this group draft');
     expect(await page.evaluate(()=>[...window.tagrex.selection])).toEqual(selected);
     expect(await page.evaluate(()=>window.tagrex.tracks.map(t=>t.path))).toEqual(paths);
   }
+});
+test('clicking the active group reverses its order without closing the picker or reordering its tracks', async ({page}) => {
+  await folders(page, ['Music/Release 10/z.mp3', 'Music/Release 2/z.mp3', 'Music/Release 2/a.mp3']);
+  const labels = page.locator('#tracks-body .group-label');
+  const groupButton = page.locator('#group-btn');
+  const picker = page.locator('#group-menu');
+  const folder = picker.locator('[data-group="folder"]');
+  const nestedPaths = () => page.locator('#tracks-body tr[data-path*="Release 2/"]').evaluateAll(
+    rows => rows.map(row => row.dataset.path)
+  );
+  await expect(labels).toHaveText(['Release 2', 'Release 10']);
+  const original = await nestedPaths();
+  expect(original).toHaveLength(2);
+  await groupButton.click();
+  await expect(groupButton).toHaveAttribute('aria-expanded', 'true');
+  await expect(picker).toBeVisible();
+  await expect(folder).toHaveAttribute('aria-description', 'Ascending');
+
+  // Click the arrow itself as well as using the keyboard on the same option.
+  await folder.locator('.group-sort-arrow').click();
+  await expect(picker).toBeVisible();
+  await expect(folder).toHaveAttribute('aria-description', 'Descending');
+  await expect(labels).toHaveText(['Release 10', 'Release 2']);
+  expect(await nestedPaths()).toEqual(original);
+  await folder.focus();
+  await page.keyboard.press('Enter');
+  await expect(picker).toBeVisible();
+  await expect(labels).toHaveText(['Release 2', 'Release 10']);
+  await page.keyboard.press('Escape');
+  await expect(picker).toBeHidden();
+  await expect(groupButton).toBeFocused();
 });
 test('folder headers trim the full-library prefix and remain stable when filtering',async({page})=>{
   await folders(page,['Music/Music Testing/Bonkers/Pack/CD1/one.mp3','Music/Music Testing/Bonkers/Pack/CD1/two.mp3','Music/Music Testing/Bonkers/Pack/CD2/three.mp3','Music/Music Testing/HTID/Set/CD1/four.mp3']);

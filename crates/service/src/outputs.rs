@@ -1,24 +1,52 @@
 //! Confined outputs and bounded, scan-scoped read-only analysis.
 use super::*;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+use tagrex_commands::query::{QueryIndex, QueryRow};
 use tagrex_core::export::{self, CueTrack, PlaylistTrack};
-use tagrex_core::mask::Mask;
-use tagrex_core::model::{AudioFormat, TagEngine, TagField, TrackFile};
+use tagrex_core::mask::{FileContext, Mask};
+use tagrex_core::model::{AudioFormat, AudioProps, TagEngine, TagField, TrackFile};
+use tagrex_core::resources::Budget;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ANALYSIS_PATH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ANALYSIS_JOBS: usize = 32;
 const MAX_RUNNING_ANALYSIS: usize = 2;
+const SSH_DUPLICATE_RESULT_IDLE: Duration = Duration::from_secs(120);
+
+type ApprovedTrackReader = dyn Fn(&Path) -> io::Result<File> + Send;
+type ApprovedRowReader = dyn Fn(&Path) -> ServiceResult<TrackDto> + Send;
+
+#[derive(Clone, Copy)]
+enum ExportReader<'a> {
+    Local(&'a App),
+    Connection(&'a ApprovedTrackReaderRef<'a>),
+}
+
+type ApprovedTrackReaderRef<'a> = dyn Fn(&Path) -> io::Result<File> + 'a;
+
+struct ExportSelection<'a> {
+    paths: &'a [PathBuf],
+    rows: &'a [TrackDto],
+}
+
+struct SshDuplicateInput {
+    paths: Vec<PathBuf>,
+    read_row: Box<ApprovedRowReader>,
+    open_track: Box<ApprovedTrackReader>,
+}
 
 struct ScanJob {
     owner: String,
     epoch: String,
     kind: String,
     cancel: AtomicBool,
+    discard: AtomicBool,
     paths: Vec<String>,
     status: Mutex<ScanStatus>,
 }
 struct ScanStatus {
+    last_observed_at: Instant,
     phase: String,
     status: String,
     processed: usize,
@@ -26,12 +54,84 @@ struct ScanStatus {
     errors: usize,
     groups: Vec<tagrex_commands::query::DuplicateQueryGroup>,
     detected: Vec<Value>,
+    no_tempo: usize,
 }
 enum AnalysisResult {
     Duplicates(tagrex_commands::query::DuplicateResults),
-    Bpm(Vec<Value>),
+    Bpm {
+        values: Vec<Value>,
+        skipped: usize,
+        failed: usize,
+        no_tempo: usize,
+    },
 }
 static SCANS: LazyLock<Mutex<HashMap<String, Arc<ScanJob>>>> = LazyLock::new(Mutex::default);
+
+fn make_room_for_scan(
+    scans: &mut HashMap<String, Arc<ScanJob>>,
+    path_bytes: usize,
+    now: Instant,
+) -> bool {
+    let running = scans
+        .values()
+        .filter(|job| {
+            job.status
+                .lock()
+                .is_ok_and(|state| state.status == "running")
+        })
+        .count();
+    if running >= MAX_RUNNING_ANALYSIS {
+        return false;
+    }
+
+    let has_room = |scans: &HashMap<String, Arc<ScanJob>>| {
+        scans.len() < MAX_ANALYSIS_JOBS
+            && scans
+                .values()
+                .map(|job| retained_path_bytes(&job.paths))
+                .sum::<usize>()
+                .saturating_add(path_bytes)
+                <= MAX_ANALYSIS_PATH_BYTES
+    };
+    if has_room(scans) {
+        return true;
+    }
+
+    // A lost SSH reply may strand a job ID. Only reclaim idle terminal SSH
+    // duplicate results, and only when a new scan needs the space.
+    scans.retain(|_, job| {
+        job.owner != SSH_OWNER_ID
+            || job.kind == "bpm"
+            || !job.status.lock().is_ok_and(|state| {
+                state.status != "running"
+                    && now.saturating_duration_since(state.last_observed_at)
+                        >= SSH_DUPLICATE_RESULT_IDLE
+            })
+    });
+    has_room(scans)
+}
+
+fn ssh_duplicate_index(
+    paths: &[PathBuf],
+    read_row: &ApprovedRowReader,
+    budget: &Budget,
+    cancelled: impl Fn() -> bool,
+) -> ServiceResult<QueryIndex> {
+    let rows = paths
+        .iter()
+        .map(|path| {
+            if cancelled() {
+                return Err(ServiceError::new("cancelled", "Scan cancelled"));
+            }
+            // Admit the indexed metadata while each decoded track is still
+            // local to this iteration. No batch of unaccounted DTOs can build up.
+            let track = read_row(path)?;
+            QueryRow::try_from_track_in(&track, budget)
+                .map_err(|error| ServiceError::from(tagrex_commands::AppError::Resource(error)))
+        })
+        .collect::<ServiceResult<Vec<_>>>()?;
+    Ok(QueryIndex::from_rows(rows))
+}
 
 pub(super) fn retire_analysis(epoch: &str) {
     if let Ok(mut scans) = SCANS.lock() {
@@ -56,8 +156,8 @@ impl Service {
         match tool {
             "exports.create" => self.export_files(principal, args),
             "artwork.export" => self.export_artwork(principal, args),
-            "analysis.duplicates" => self.duplicate_analysis(principal, args, false),
-            "analysis.bpm" => self.duplicate_analysis(principal, args, true),
+            "analysis.duplicates" => self.duplicate_analysis(principal, args, false, None),
+            "analysis.bpm" => self.duplicate_analysis(principal, args, true, None),
             _ => Err(ServiceError::new(
                 "unknown_tool",
                 "Unknown output or analysis tool",
@@ -116,25 +216,74 @@ impl Service {
     fn export_files(&self, principal: &Principal, args: &Value) -> ServiceResult<Value> {
         let grant = self.grant(principal, "outputs")?;
         let paths = self.paths(principal, args, "read")?;
-        let kind = required(args, "format")?;
         let _mutation = lock(&self.0.mutation)?;
         self.grant(principal, "outputs")?;
         let app_guard = lock(&self.0.app)?;
         let app = app_guard.as_ref().ok_or_else(no_library)?;
-        // Membership and scope are verified before the native exporter reads.
         let rows = app.read_track_rows(&paths)?;
-        if rows.iter().any(|row| row.unreadable) {
+        let root = output_root(&grant, args, app.library_root())?;
+        self.render_export_files(
+            principal,
+            args,
+            &grant,
+            &root,
+            ExportSelection {
+                paths: &paths,
+                rows: &rows,
+            },
+            ExportReader::Local(app),
+        )
+    }
+
+    /// The SSH helper supplies ordered metadata through the connection's held
+    /// read authority. Output permission remains tied to this one workspace.
+    pub fn export_ssh_connection(
+        &self,
+        principal: &Principal,
+        args: &Value,
+        paths: &[PathBuf],
+        rows: &[TrackDto],
+        open_track: impl Fn(&Path) -> io::Result<File>,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let _mutation = lock(&self.0.mutation)?;
+        let grant = self.grant(principal, "outputs")?;
+        let app = lock(&self.0.app)?;
+        let app = app.as_ref().ok_or_else(no_library)?;
+        let root = output_root(&grant, &Value::Null, app.library_root())?;
+        self.render_export_files(
+            principal,
+            args,
+            &grant,
+            &root,
+            ExportSelection { paths, rows },
+            ExportReader::Connection(&open_track),
+        )
+    }
+
+    fn render_export_files(
+        &self,
+        principal: &Principal,
+        args: &Value,
+        grant: &Grant,
+        root: &Path,
+        ExportSelection { paths, rows }: ExportSelection<'_>,
+        reader: ExportReader<'_>,
+    ) -> ServiceResult<Value> {
+        let kind = required(args, "format")?;
+        if rows.len() != paths.len() || rows.iter().any(|row| row.unreadable) {
             return Err(ServiceError::new(
                 "read_failed",
                 "A selected track cannot be read",
             ));
         }
-        let root = output_root(&grant, args, app.library_root())?;
         // The rows already carry the same tag snapshot the native exporter
         // needs, keyed by storage key. Reuse it instead of reading every file a
         // second time through `TagEngine::read`; playlist formats never need a
         // `TrackFile` at all.
-        let tracks = || tracks_from_rows(&paths, &rows);
+        let tracks = || tracks_from_rows(paths, rows);
         let split = args.get("split").and_then(Value::as_str).unwrap_or("none");
         if split != "none" {
             if !["playlist", "m3u"].contains(&kind) || !["album", "folder"].contains(&split) {
@@ -170,12 +319,24 @@ impl Service {
                 .and_then(Value::as_str)
                 .unwrap_or("%album%");
             for (_, indices) in groups {
-                let first = &paths[indices[0]];
-                let names = app.render_column(pattern, std::slice::from_ref(first))?;
-                let stem = tagrex_core::mask::portable_file_name(
-                    names.first().map(String::as_str).unwrap_or("Playlist"),
-                    true,
-                );
+                let first = indices[0];
+                let name = match reader {
+                    ExportReader::Local(app) => app
+                        .render_column(pattern, std::slice::from_ref(&paths[first]))?
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default(),
+                    ExportReader::Connection(open_track) => {
+                        let mask = Mask::parse(pattern)
+                            .map_err(|_| ServiceError::invalid("Invalid playlist mask"))?;
+                        let track = export_track(&paths[first], &rows[first])?;
+                        let context =
+                            scoped_export_context(&track, &rows[first], &mask, open_track)?;
+                        mask.render_with(&export::lenient_tags(&track.tags), &context)
+                            .unwrap_or_default()
+                    }
+                };
+                let stem = tagrex_core::mask::portable_file_name(&name, true);
                 let stem = if stem.trim().is_empty() {
                     "Playlist"
                 } else {
@@ -189,9 +350,9 @@ impl Service {
                     name = format!("{stem} ({suffix}).m3u");
                 }
                 let target = root.join(safe_name(&name)?);
-                destination(&grant, &target)?;
-                let members = indices.iter().map(|i| &rows[*i]).collect::<Vec<_>>();
-                let text = playlist(&root, members.into_iter(), MAX_OUTPUT_BYTES - budget)?;
+                destination(grant, &target)?;
+                let members = indices.into_iter().map(|i| (paths[i].as_path(), &rows[i]));
+                let text = playlist(root, members, MAX_OUTPUT_BYTES - budget)?;
                 budget = budget.saturating_add(text.len());
                 if budget > MAX_OUTPUT_BYTES {
                     return Err(ServiceError::new(
@@ -201,7 +362,7 @@ impl Service {
                 }
                 outputs.push((target, text.into_bytes()));
             }
-            return self.publish_outputs(principal, args, &root, outputs);
+            return self.publish_outputs(principal, args, root, outputs);
         }
         let name = args
             .get("filename")
@@ -209,7 +370,7 @@ impl Service {
             .and_then(Value::as_str)
             .ok_or_else(|| ServiceError::invalid("filename is required"))?;
         let target = root.join(safe_name(name)?);
-        destination(&grant, &target)?;
+        destination(grant, &target)?;
         // Playlist rendering comes from the row snapshot above; only the
         // tag-table/report formats need the full native file view. An unknown
         // format still reports its own choice error below.
@@ -231,16 +392,34 @@ impl Service {
             "report" => {
                 let mask = Mask::parse(required(args, "mask")?)
                     .map_err(|_| ServiceError::invalid("Invalid report mask"))?;
-                export::Format::Report(&tracks, &mask)
-                    .render_bounded(MAX_OUTPUT_BYTES)
-                    .map_err(export_limit)?
+                match reader {
+                    ExportReader::Local(_) => {
+                        export::Format::Report(&tracks, &mask).render_bounded(MAX_OUTPUT_BYTES)
+                    }
+                    ExportReader::Connection(open_track) => {
+                        let prepared = tracks
+                            .iter()
+                            .zip(rows)
+                            .map(|(track, row)| {
+                                Ok((track, scoped_export_context(track, row, &mask, open_track)?))
+                            })
+                            .collect::<ServiceResult<Vec<_>>>()?;
+                        export::Format::ReportWithContext(&prepared, &mask)
+                            .render_bounded(MAX_OUTPUT_BYTES)
+                    }
+                }
+                .map_err(export_limit)?
             }
-            "playlist" | "m3u" => playlist(&root, rows.iter(), MAX_OUTPUT_BYTES)?,
+            "playlist" | "m3u" => playlist(
+                root,
+                paths.iter().map(PathBuf::as_path).zip(rows),
+                MAX_OUTPUT_BYTES,
+            )?,
             "cue" => export::Format::Cue(
                 &tracks
                     .iter()
                     .map(|track| CueTrack {
-                        path: portable_path(&root, &track.path),
+                        path: portable_path(root, &track.path),
                         tags: track.tags.clone(),
                     })
                     .collect::<Vec<_>>(),
@@ -259,7 +438,7 @@ impl Service {
                 "Export exceeds the 64 MiB output budget",
             ));
         }
-        self.publish_outputs(principal, args, &root, vec![(target, text.into_bytes())])
+        self.publish_outputs(principal, args, root, vec![(target, text.into_bytes())])
     }
 
     fn publish_outputs(
@@ -353,19 +532,15 @@ impl Service {
                 skipped += 1;
                 continue;
             };
-            let extension = match cover.mime.as_str() {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/png" => "png",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                _ => return Err(ServiceError::invalid("Unsupported embedded artwork type")),
-            };
+            let extension = tagrex_commands::extension_for_mime(&cover.mime);
             let parent = if args.get("root").is_some() {
                 root.clone()
             } else {
-                fs::canonicalize(
+                permitted(
+                    &grant,
                     path.parent()
                         .ok_or_else(|| ServiceError::invalid("Missing source directory"))?,
+                    false,
                 )?
             };
             let target = parent.join(format!("{basename}.{extension}"));
@@ -389,11 +564,149 @@ impl Service {
         Ok(result)
     }
 
+    pub(super) fn save_ssh_release_images(
+        &self,
+        principal: &Principal,
+        args: &Value,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        let _mutation = lock(&self.0.mutation)?;
+        let grant = self.grant(principal, "outputs")?;
+        let track = Path::new(required(args, "path")?);
+        if permitted(&grant, track, false)? != track || !track.is_file() {
+            return Err(denied());
+        }
+        let images = if let Some(raw) = args.get("images") {
+            self.ssh_release_image_bytes(track, raw)?
+        } else {
+            self.ssh_release_artwork_assets(principal, args)?
+        };
+        let guard = lock(&self.0.app)?;
+        let app = guard.as_ref().ok_or_else(no_library)?;
+        self.check_grant(principal, "outputs")?;
+        Ok(serde_json::to_value(app.save_fetched_release_images(
+            track,
+            &images,
+            flag(args, "overwrite"),
+        )?)?)
+    }
+
+    fn ssh_release_image_bytes(
+        &self,
+        track: &Path,
+        raw: &Value,
+    ) -> ServiceResult<Vec<tagrex_core::provider::FetchedImage>> {
+        let handles = raw
+            .as_array()
+            .filter(|handles| !handles.is_empty() && handles.len() <= MAX_HANDLES)
+            .ok_or_else(|| ServiceError::invalid("Choose the prepared release images"))?;
+        let mut state = lock(&self.0.state)?;
+        let mut total = 0;
+        let mut images = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let image = handle
+                .as_str()
+                .and_then(|name| state.ssh_release_images.get_mut(name))
+                .filter(|image| {
+                    image.track == track && image.touched.elapsed() < SSH_RELEASE_IMAGE_TTL
+                })
+                .ok_or_else(missing_handle)?;
+            if image.data.len() != image.length {
+                return Err(ServiceError::invalid("A release image is still loading"));
+            }
+            total += image.length;
+            if total > MAX_OUTPUT_BYTES {
+                return Err(ServiceError::new(
+                    "quota",
+                    "Release images exceed the 64 MiB output budget",
+                ));
+            }
+            image.touched = std::time::Instant::now();
+            images.push(tagrex_core::provider::FetchedImage {
+                mime: image.mime.clone(),
+                data: image.data.clone(),
+            });
+        }
+        Ok(images)
+    }
+
+    fn ssh_release_artwork_assets(
+        &self,
+        principal: &Principal,
+        args: &Value,
+    ) -> ServiceResult<Vec<tagrex_core::provider::FetchedImage>> {
+        let assets = args
+            .get("assets")
+            .and_then(Value::as_array)
+            .filter(|assets| !assets.is_empty() && assets.len() <= 512)
+            .ok_or_else(|| ServiceError::invalid("Choose the prepared release images"))?;
+        let prepared = {
+            let state = lock(&self.0.state)?;
+            let mut total = 0;
+            assets
+                .iter()
+                .map(|id| {
+                    let asset = id
+                        .as_str()
+                        .and_then(|id| state.assets.get(id))
+                        .filter(|asset| asset.owner == principal.id)
+                        .ok_or_else(missing_handle)?;
+                    total += asset.bytes;
+                    if total > MAX_OUTPUT_BYTES {
+                        return Err(ServiceError::new(
+                            "quota",
+                            "Artwork exceeds the 64 MiB output budget",
+                        ));
+                    }
+                    Ok((asset.cover.mime.clone(), asset.cover.data_base64.clone()))
+                })
+                .collect::<ServiceResult<Vec<_>>>()?
+        };
+        use base64::Engine as _;
+        prepared
+            .into_iter()
+            .map(|(mime, bytes)| {
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(bytes.as_bytes())
+                    .map_err(|_| ServiceError::invalid("A prepared image is invalid"))?;
+                Ok(tagrex_core::provider::FetchedImage { mime, data })
+            })
+            .collect()
+    }
+
+    /// Admit a read-only selection gathered by the SSH helper across approved
+    /// scopes. The helper supplies an opener for only those explicit paths.
+    pub fn scan_ssh_duplicates(
+        &self,
+        principal: &Principal,
+        args: &Value,
+        paths: Vec<PathBuf>,
+        read_row: impl Fn(&Path) -> ServiceResult<TrackDto> + Send + 'static,
+        open_track: impl Fn(&Path) -> io::Result<File> + Send + 'static,
+    ) -> ServiceResult<Value> {
+        if self.0.ssh_owner.is_none() || principal.id != SSH_OWNER_ID {
+            return Err(denied());
+        }
+        self.duplicate_analysis(
+            principal,
+            args,
+            false,
+            Some(SshDuplicateInput {
+                paths,
+                read_row: Box::new(read_row),
+                open_track: Box::new(open_track),
+            }),
+        )
+    }
+
     fn duplicate_analysis(
         &self,
         principal: &Principal,
         args: &Value,
         bpm: bool,
+        mut selection: Option<SshDuplicateInput>,
     ) -> ServiceResult<Value> {
         self.grant(principal, "read")?;
         let action = args
@@ -402,18 +715,35 @@ impl Service {
             .unwrap_or("start");
         if action != "start" {
             let id = required(args, "job")?;
-            let job = lock(&SCANS)?
-                .get(id)
-                .filter(|job| {
-                    job.owner == principal.id
-                        && job.epoch == self.0.epoch
-                        && (job.kind == "bpm") == bpm
-                })
-                .cloned()
-                .ok_or_else(missing_handle)?;
+            let job = {
+                let scans = lock(&SCANS)?;
+                let job = scans
+                    .get(id)
+                    .filter(|job| {
+                        job.owner == principal.id
+                            && job.epoch == self.0.epoch
+                            && (job.kind == "bpm") == bpm
+                    })
+                    .ok_or_else(missing_handle)?;
+                if action == "status" && principal.id == SSH_OWNER_ID && !bpm {
+                    // Observe under the registry lock so pressure cannot
+                    // reclaim the result between lookup and renewal.
+                    lock(&job.status)?.last_observed_at = Instant::now();
+                }
+                Arc::clone(job)
+            };
             match action {
                 "cancel" => {
                     job.cancel.store(true, Ordering::Release);
+                    return Ok(json!({"job":id,"cancel_requested":true}));
+                }
+                "discard" if principal.id == SSH_OWNER_ID => {
+                    job.discard.store(true, Ordering::Release);
+                    job.cancel.store(true, Ordering::Release);
+                    let terminal = lock(&job.status)?.status != "running";
+                    if terminal {
+                        lock(&SCANS)?.remove(id);
+                    }
                     return Ok(json!({"job":id,"cancel_requested":true}));
                 }
                 "release" => {
@@ -433,7 +763,25 @@ impl Service {
                 }
             }
         }
-        let paths = self.paths(principal, args, "read")?;
+        let paths = if let Some(selection) = &mut selection {
+            let paths = std::mem::take(&mut selection.paths);
+            if paths.is_empty() || paths.len() > self.grant(principal, "read")?.max_files {
+                return Err(ServiceError::invalid(
+                    "Select a bounded set of approved SSH tracks",
+                ));
+            }
+            paths
+        } else {
+            self.paths(principal, args, "read")?
+        };
+        let bpm_options = if bpm && principal.id == SSH_OWNER_ID {
+            args.get("options")
+                .map(|options| serde_json::from_value(options.clone()))
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            BpmAnalysisOptions::default()
+        };
         let kind = if bpm {
             "bpm"
         } else {
@@ -444,18 +792,7 @@ impl Service {
         }
         let (job_paths, path_bytes) = retained_paths(&paths, MAX_ANALYSIS_PATH_BYTES)?;
         let mut scans = lock(&SCANS)?;
-        let running = scans
-            .values()
-            .filter(|job| job.status.lock().is_ok_and(|s| s.status == "running"))
-            .count();
-        let retained_bytes = scans
-            .values()
-            .map(|job| retained_path_bytes(&job.paths))
-            .sum::<usize>();
-        if scans.len() >= MAX_ANALYSIS_JOBS
-            || running >= MAX_RUNNING_ANALYSIS
-            || retained_bytes.saturating_add(path_bytes) > MAX_ANALYSIS_PATH_BYTES
-        {
+        if !make_room_for_scan(&mut scans, path_bytes, Instant::now()) {
             return Err(ServiceError::new(
                 "busy",
                 "Analysis capacity is full; release completed scans or await an active scan",
@@ -469,8 +806,10 @@ impl Service {
             epoch: self.0.epoch.clone(),
             kind: kind.into(),
             cancel: AtomicBool::new(false),
+            discard: AtomicBool::new(false),
             paths: job_paths,
             status: Mutex::new(ScanStatus {
+                last_observed_at: Instant::now(),
                 phase: "queued".into(),
                 status: "running".into(),
                 processed: 0,
@@ -478,6 +817,7 @@ impl Service {
                 errors: 0,
                 groups: Vec::new(),
                 detected: Vec::new(),
+                no_tempo: 0,
             }),
         });
         scans.insert(id.clone(), job.clone());
@@ -496,15 +836,16 @@ impl Service {
                     if cancelled() {
                         return Err(ServiceError::new("cancelled", "Scan cancelled"));
                     }
-                    let rows = {
+                    let local_rows = || -> ServiceResult<Vec<TrackDto>> {
                         let app_guard = lock(&service.0.app)?;
                         app_guard
                             .as_ref()
                             .ok_or_else(no_library)?
-                            .read_track_rows(&paths)?
+                            .read_track_rows(&paths)
+                            .map_err(ServiceError::from)
                     };
                     if bpm {
-                        drop(rows);
+                        local_rows()?;
                         let backend = lock(&service.0.desktop)?.clone().ok_or_else(|| {
                             ServiceError::new(
                                 "unavailable",
@@ -520,7 +861,12 @@ impl Service {
                                 status.processed = done.min(total);
                             }
                         };
-                        let value = backend.bpm(&paths, &job.cancel, &mut progress)?;
+                        let value = backend.bpm_with_options(
+                            &paths,
+                            &job.cancel,
+                            &mut progress,
+                            bpm_options,
+                        )?;
                         let detected = value
                             .get("detected")
                             .and_then(Value::as_array)
@@ -546,33 +892,55 @@ impl Service {
                                 "Tempo analysis returned a file outside its selection",
                             ));
                         }
-                        return Ok(AnalysisResult::Bpm(detected));
+                        return Ok(AnalysisResult::Bpm {
+                            values: detected,
+                            skipped: number(&value, "skipped", 0),
+                            failed: value
+                                .get("failed")
+                                .and_then(Value::as_array)
+                                .map_or(0, Vec::len),
+                            no_tempo: number(&value, "no_tempo", 0),
+                        });
                     }
-                    let index = tagrex_commands::query::QueryIndex::try_from_tracks(&rows)
-                        .map_err(|error| {
+                    let index = if let Some(selection) = &selection {
+                        ssh_duplicate_index(
+                            &paths,
+                            &*selection.read_row,
+                            &Budget::process(),
+                            cancelled,
+                        )?
+                    } else {
+                        QueryIndex::try_from_tracks(&local_rows()?).map_err(|error| {
                             ServiceError::from(tagrex_commands::AppError::Resource(error))
-                        })?;
-                    drop(rows);
+                        })?
+                    };
                     let cache = Mutex::new(tagrex_commands::duplicates::AnalysisCache::default());
-                    tagrex_commands::duplicates::scan_with_updates(
-                        &index,
-                        &kind,
-                        &cache,
-                        cancelled,
-                        |update| {
-                            if let Ok(mut status) = job.status.lock() {
-                                status.phase = update.phase.into();
-                                status.processed = update.processed;
-                                status.skipped = update.skipped;
-                                status.errors = update.errors;
-                                if let Some(groups) = update.groups {
-                                    status.groups = groups;
-                                }
+                    use tagrex_commands::duplicates::{
+                        scan_approved, scan_with_updates, ScanProgress,
+                    };
+                    let update = |update: ScanProgress| {
+                        if let Ok(mut status) = job.status.lock() {
+                            status.phase = update.phase.into();
+                            status.processed = update.processed;
+                            status.skipped = update.skipped;
+                            status.errors = update.errors;
+                            if let Some(groups) = update.groups {
+                                status.groups = groups;
                             }
-                        },
-                    )
-                    .map(AnalysisResult::Duplicates)
-                    .map_err(|_| {
+                        }
+                    };
+                    let result = match &selection {
+                        Some(selection) => scan_approved(
+                            &index,
+                            &kind,
+                            &cache,
+                            &*selection.open_track,
+                            cancelled,
+                            update,
+                        ),
+                        None => scan_with_updates(&index, &kind, &cache, cancelled, update),
+                    };
+                    result.map(AnalysisResult::Duplicates).map_err(|_| {
                         ServiceError::new(
                             if cancelled() {
                                 "cancelled"
@@ -592,6 +960,7 @@ impl Service {
                     });
                 let was_cancelled = cancelled();
                 if let Ok(mut status) = job.status.lock() {
+                    status.last_observed_at = Instant::now();
                     match result {
                         Ok(AnalysisResult::Duplicates(results)) if !was_cancelled => {
                             status.status = "complete".into();
@@ -601,11 +970,25 @@ impl Service {
                             status.errors = results.errors;
                             status.processed = job.paths.len();
                         }
-                        Ok(AnalysisResult::Bpm(values)) if !was_cancelled => {
-                            status.status = "complete".into();
-                            status.phase = "complete".into();
-                            status.processed = job.paths.len();
-                            status.skipped = job.paths.len().saturating_sub(values.len());
+                        Ok(AnalysisResult::Bpm {
+                            values,
+                            skipped,
+                            failed,
+                            no_tempo,
+                        }) if !was_cancelled || actor.id == SSH_OWNER_ID => {
+                            status.status = if was_cancelled {
+                                "cancelled"
+                            } else {
+                                "complete"
+                            }
+                            .into();
+                            status.phase = status.status.clone();
+                            if !was_cancelled {
+                                status.processed = job.paths.len();
+                            }
+                            status.skipped = skipped;
+                            status.errors = failed;
+                            status.no_tempo = no_tempo;
                             status.detected = values;
                         }
                         Ok(_) => {
@@ -621,6 +1004,11 @@ impl Service {
                             .into();
                             status.groups.clear();
                         }
+                    }
+                }
+                if job.discard.load(Ordering::Acquire) {
+                    if let Ok(mut scans) = SCANS.lock() {
+                        scans.remove(&task_id);
                     }
                 }
                 service.emit("analysis_changed", json!({"job":task_id,"complete":true}));
@@ -653,13 +1041,13 @@ fn output_root(grant: &Grant, args: &Value, default: &Path) -> ServiceResult<Pat
 
 fn playlist<'a>(
     root: &Path,
-    rows: impl Iterator<Item = &'a TrackDto>,
+    rows: impl Iterator<Item = (&'a Path, &'a TrackDto)>,
     limit: usize,
 ) -> ServiceResult<String> {
     export::Format::M3u(
         &rows
-            .map(|row| PlaylistTrack {
-                path: portable_path(root, Path::new(&row.path)),
+            .map(|(path, row)| PlaylistTrack {
+                path: portable_path(root, path),
                 artist: row.tags.get("artist").cloned().unwrap_or_default(),
                 title: row.tags.get("title").cloned().unwrap_or_else(|| {
                     Path::new(&row.path)
@@ -693,27 +1081,47 @@ fn tracks_from_rows(paths: &[PathBuf], rows: &[TrackDto]) -> ServiceResult<Vec<T
     paths
         .iter()
         .zip(rows)
-        .map(|(path, row)| {
-            if row.unreadable {
-                return Err(ServiceError::new(
-                    "read_failed",
-                    "A selected track cannot be read",
-                ));
-            }
-            let format = audio_format(&row.format).ok_or_else(|| {
-                ServiceError::new("read_failed", "A selected track cannot be read")
-            })?;
-            Ok(TrackFile {
-                path: path.clone(),
-                format,
-                tags: row
-                    .tags
-                    .iter()
-                    .map(|(key, value)| (TagField::from_storage_key(key), value.clone()))
-                    .collect(),
-            })
-        })
+        .map(|(path, row)| export_track(path, row))
         .collect()
+}
+
+fn export_track(path: &Path, row: &TrackDto) -> ServiceResult<TrackFile> {
+    let format = audio_format(&row.format)
+        .filter(|_| !row.unreadable)
+        .ok_or_else(|| ServiceError::new("read_failed", "A selected track cannot be read"))?;
+    Ok(TrackFile {
+        path: path.to_owned(),
+        format,
+        tags: row
+            .tags
+            .iter()
+            .map(|(key, value)| (TagField::from_storage_key(key), value.clone()))
+            .collect(),
+    })
+}
+
+fn scoped_export_context<'a>(
+    track: &'a TrackFile,
+    row: &TrackDto,
+    mask: &Mask,
+    open_track: &ApprovedTrackReaderRef<'_>,
+) -> ServiceResult<FileContext<'a>> {
+    let metadata = mask
+        .needs_metadata()
+        .then(|| open_track(&track.path)?.metadata())
+        .transpose()?;
+    Ok(FileContext {
+        path: Some(&track.path),
+        format: Some(track.format),
+        props: row.duration_secs.map(|duration_secs| AudioProps {
+            duration_secs,
+            bitrate_kbps: row.bitrate_kbps,
+            sample_rate_hz: row.sample_rate_hz,
+            channels: row.channels,
+        }),
+        size_bytes: metadata.as_ref().map(|metadata| metadata.len()),
+        modified: metadata.and_then(|metadata| metadata.modified().ok()),
+    })
 }
 
 /// Inverse of the debug spelling `TrackDto::from` stores for `AudioFormat`.
@@ -743,6 +1151,7 @@ fn scan_page(id: &str, job: &ScanJob, args: &Value) -> ServiceResult<Value> {
         "processed":status.processed,"total":job.paths.len(),"skipped":status.skipped,
         "errors":status.errors,"group_count":status.groups.len()});
     if job.kind == "bpm" {
+        response["no_tempo"] = json!(status.no_tempo);
         let detected = status
             .detected
             .iter()
@@ -760,19 +1169,56 @@ fn scan_page(id: &str, job: &ScanJob, args: &Value) -> ServiceResult<Value> {
             .groups
             .get(group as usize)
             .ok_or_else(|| ServiceError::invalid("Group is outside scan results"))?;
-        let paths = group
-            .indices
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .filter_map(|i| job.paths.get(*i))
-            .collect::<Vec<_>>();
+        let mut paths = Vec::new();
+        let mut max_bytes = 768 * 1024usize;
+        for index in group.indices.iter().skip(offset).take(limit) {
+            let path = job.paths.get(*index).ok_or_else(missing_handle)?;
+            let wire_bytes = path.len().saturating_mul(6).saturating_add(3);
+            if !paths.is_empty() && wire_bytes > max_bytes {
+                break;
+            }
+            max_bytes = max_bytes.saturating_sub(wire_bytes);
+            paths.push(path);
+        }
         response["group"] = json!({"id":group.id,"label":group.label,"reason":group.reason,"confidence":group.confidence,"member_count":group.indices.len()});
         response["members"] = json!(paths);
         response["next_offset"] = json!((offset.saturating_add(paths.len()) < group.indices.len())
             .then_some(offset.saturating_add(paths.len())));
     } else {
-        let groups = status.groups.iter().enumerate().skip(offset).take(limit).map(|(i,g)|json!({"index":i,"id":g.id,"label":g.label,"reason":g.reason,"confidence":g.confidence,"member_count":g.indices.len()})).collect::<Vec<_>>();
+        let include_members = job.owner == SSH_OWNER_ID && flag(args, "include_members");
+        let paged_members = include_members && flag(args, "paged_members");
+        let mut groups = Vec::new();
+        let mut remaining = 768 * 1024usize;
+        for (i, group) in status.groups.iter().enumerate().skip(offset).take(limit) {
+            let mut value = json!({"index":i,"id":group.id,"label":group.label,"reason":group.reason,"confidence":group.confidence,"member_count":group.indices.len()});
+            let bytes = json_accounting::size(&value)? + 1;
+            if bytes > remaining && !groups.is_empty() {
+                break;
+            }
+            remaining = remaining.saturating_sub(bytes);
+            if include_members {
+                let paths = group
+                    .indices
+                    .iter()
+                    .filter_map(|index| job.paths.get(*index));
+                if !paged_members {
+                    value["paths"] = json!(paths.collect::<Vec<_>>());
+                } else {
+                    let mut available = remaining.saturating_sub(12);
+                    let fits = paths.clone().all(|path| {
+                        let bytes = path.len().saturating_mul(6).saturating_add(3);
+                        let fits = bytes <= available;
+                        available = available.saturating_sub(bytes);
+                        fits
+                    });
+                    if fits {
+                        remaining = available;
+                        value["paths"] = json!(paths.collect::<Vec<_>>());
+                    }
+                }
+            }
+            groups.push(value);
+        }
         response["next_offset"] = json!((offset.saturating_add(groups.len())
             < status.groups.len())
         .then_some(offset.saturating_add(groups.len())));
@@ -1207,20 +1653,135 @@ mod tests {
     }
 
     #[test]
+    fn ssh_duplicate_index_stops_reading_at_the_metadata_budget() {
+        use tagrex_core::resources::Limits;
+
+        let track: TrackDto = serde_json::from_value(json!({
+            "path":"/music/one.wav", "format":"WAV", "tags":{"title":"Known title"}
+        }))
+        .unwrap();
+        let budget_for = |retained| {
+            Budget::new(Limits {
+                retained,
+                transient: 0,
+                total: retained,
+                jobs: 0,
+            })
+        };
+        let probe = budget_for(64 * 1024);
+        let admitted = QueryRow::try_from_track_in(&track, &probe).unwrap();
+        let single_row_peak = probe.usage().1.retained;
+        drop(admitted);
+        let budget = budget_for(single_row_peak);
+        let paths = ["/music/one.wav", "/music/two.wav", "/music/end.wav"].map(PathBuf::from);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_count = Arc::clone(&reads);
+        let read_row = move |path: &Path| {
+            read_count.fetch_add(1, Ordering::Relaxed);
+            let mut row = track.clone();
+            row.path = path.to_string_lossy().into_owned();
+            Ok(row)
+        };
+
+        assert!(ssh_duplicate_index(&paths, &read_row, &budget, || false).is_err());
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            budget.usage().0.retained,
+            0,
+            "refusal releases the admitted rows"
+        );
+    }
+
+    #[test]
+    fn registry_pressure_reclaims_an_abandoned_ssh_result_and_keeps_observed_jobs() {
+        let before_timeout = Instant::now();
+        let now = before_timeout + SSH_DUPLICATE_RESULT_IDLE;
+        let fresh = now - Duration::from_secs(1);
+        let job = |owner: &str, kind: &str, status: &str, last_observed_at| {
+            Arc::new(ScanJob {
+                owner: owner.to_owned(),
+                epoch: "test".into(),
+                kind: kind.to_owned(),
+                cancel: AtomicBool::new(false),
+                discard: AtomicBool::new(false),
+                paths: vec!["/music/one.wav".into(), "/music/two.wav".into()],
+                status: Mutex::new(ScanStatus {
+                    last_observed_at,
+                    phase: status.to_owned(),
+                    status: status.to_owned(),
+                    processed: 2,
+                    skipped: 0,
+                    errors: 0,
+                    groups: Vec::new(),
+                    detected: Vec::new(),
+                    no_tempo: 0,
+                }),
+            })
+        };
+        let mut scans = HashMap::from([
+            (
+                "lost-reply".to_owned(),
+                job(SSH_OWNER_ID, "exact", "complete", before_timeout),
+            ),
+            (
+                "recent-page".to_owned(),
+                job(SSH_OWNER_ID, "exact", "complete", fresh),
+            ),
+            (
+                "active".to_owned(),
+                job(SSH_OWNER_ID, "exact", "running", before_timeout),
+            ),
+            (
+                "tempo".to_owned(),
+                job(SSH_OWNER_ID, "bpm", "complete", before_timeout),
+            ),
+        ]);
+        assert!(make_room_for_scan(&mut scans, 100, now));
+        assert!(
+            scans.contains_key("lost-reply"),
+            "no eviction without pressure"
+        );
+        for index in scans.len()..MAX_ANALYSIS_JOBS {
+            scans.insert(
+                format!("local-{index}"),
+                job("local", "exact", "complete", before_timeout),
+            );
+        }
+
+        assert!(!make_room_for_scan(
+            &mut scans,
+            100,
+            now - Duration::from_secs(1)
+        ));
+        assert_eq!(scans.len(), MAX_ANALYSIS_JOBS);
+        assert!(make_room_for_scan(&mut scans, 100, now));
+        assert_eq!(scans.len(), MAX_ANALYSIS_JOBS - 1);
+        assert!(!scans.contains_key("lost-reply"));
+        let result = scan_page("recent-page", &scans["recent-page"], &json!({})).unwrap();
+        assert_eq!(result["status"], "complete");
+        assert_eq!(scans["active"].status.lock().unwrap().status, "running");
+        assert!(!scans["active"].cancel.load(Ordering::Relaxed));
+        assert!(scans.contains_key("tempo"));
+    }
+
+    #[test]
     fn result_pages_do_not_expand_large_groups() {
         let job = ScanJob {
             owner: "p".into(),
             epoch: "e".into(),
             kind: "exact".into(),
             cancel: AtomicBool::new(false),
+            discard: AtomicBool::new(false),
             paths: (0..20_000).map(|n| format!("/music/{n}.flac")).collect(),
             status: Mutex::new(ScanStatus {
+                last_observed_at: Instant::now(),
                 phase: "complete".into(),
                 status: "complete".into(),
                 processed: 20_000,
                 skipped: 0,
                 errors: 0,
                 detected: Vec::new(),
+                no_tempo: 0,
                 groups: vec![tagrex_commands::query::DuplicateQueryGroup {
                     id: "g".into(),
                     label: "Track".into(),

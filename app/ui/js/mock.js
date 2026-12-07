@@ -462,7 +462,16 @@ function mockInvoke(cmd, args) {
           text: `no such folder: ${args.root}`,
         });
       }
+      s.folderTabRoot = args.root;
       return Promise.resolve();
+    case "add_library_folder": {
+      const base = s.folderTabRoot?.replace(/\/+$/, '');
+      const folder = args.folder?.replace(/\/+$/, '');
+      if (base && folder && (base === folder || folder.startsWith(base + '/'))) {
+        return Promise.resolve(folder);
+      }
+      return Promise.reject('Choose a folder inside the current library');
+    }
     case "artwork_import_sources": {
       const result = { assignments: [], missing: [], skipped_existing: [] };
       const paths = [];
@@ -510,6 +519,7 @@ function mockInvoke(cmd, args) {
           mk(`${root}/CD2/01 c.mp3`, "Library", "C"),
           mk(`${root}/00 root note.mp3`, "Library", "Root file"),
         ];
+        s.folderTabRoot = root;
         return Promise.resolve({ mode: "library", root, folders: [] });
       }
       const all = [];
@@ -522,6 +532,7 @@ function mockInvoke(cmd, args) {
       const existing = new Map(s.tracks.map(track => [track.path, track]));
       files.forEach((f) => all.push(existing.get(f) || mk(`/dropped/${f}`, "Loose", f)));
       s.tracks = [...new Map(all.map(track => [track.path, track])).values()];
+      s.folderTabRoot = null;
       return Promise.resolve({ mode: "files", root: "/dropped", folders: dirs });
     }
     case "open_mask_guide":
@@ -1389,6 +1400,7 @@ function mockInvoke(cmd, args) {
       }
       return Promise.resolve();
     case "player_stop":
+    case "player_stop_and_wait":
       mockPlayer.current = null;
       mockPlayer.next = null;
       mockPlayer.pausedAt = 0;

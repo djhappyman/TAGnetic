@@ -142,6 +142,52 @@ fn undo_works_against_a_reopened_journal() {
 }
 
 #[test]
+fn keyed_rename_undo_survives_reopening_the_journal() {
+    let dir = TempDir::new("keyed-undo");
+    let track = dir.flac("track.flac");
+    let renamed = dir.path().join("renamed.flac");
+    let second_target = dir.path().join("second.flac");
+    let roots = roots(dir.path());
+    let batch_id = {
+        let mut journal = SqliteJournal::open(&dir.db()).unwrap();
+        let mut plan = set_artist(&track, None, Some("Temporary"));
+        plan.changes[0].rename_to = Some(renamed.clone());
+        let batch = Executor::apply(&plan, &mut journal, &roots).unwrap();
+        assert!(!batch.native_tags);
+        assert!(!journal.undo_completed(batch.id, "first-undo").unwrap());
+        Executor::undo_with_key(&mut journal, batch.id, &roots, "first-undo", &mut |_| {}).unwrap();
+        batch.id
+    };
+
+    let mut journal = SqliteJournal::open(&dir.db()).unwrap();
+    assert!(journal.batch(batch_id).unwrap().is_none());
+    assert!(journal.undo_completed(batch_id, "first-undo").unwrap());
+    assert!(!journal.undo_completed(batch_id, "other-undo").unwrap());
+    assert!(!renamed.exists());
+    assert!(!TagEngine::read(&track)
+        .unwrap()
+        .tags
+        .contains_key(&TagField::Artist));
+
+    let mut plan = set_artist(&track, None, Some("Another"));
+    plan.changes[0].rename_to = Some(second_target.clone());
+    let second_batch = Executor::apply(&plan, &mut journal, &roots).unwrap();
+    assert!(!journal
+        .undo_completed(second_batch.id, "first-undo")
+        .unwrap());
+    assert!(Executor::undo_with_key(
+        &mut journal,
+        second_batch.id,
+        &roots,
+        "first-undo",
+        &mut |_| {},
+    )
+    .is_err());
+    assert!(second_target.is_file());
+    assert!(journal.batch(second_batch.id).unwrap().is_some());
+}
+
+#[test]
 fn custom_field_round_trips_through_storage() {
     let dir = TempDir::new("custom");
     let track = dir.flac("track.flac");

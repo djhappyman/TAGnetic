@@ -13,6 +13,7 @@ function harness(invoke, native = true) {
   const calls = { adopted: [], toast: [], fileReader: 0 };
   let current = true;
   const context = vm.createContext({
+    isRemoteWorkspaceActive: () => false,
     TAURI: native ? {} : null, invoke, nativePickActive: false,
     window: { __TAURI__: { dialog: { open: async () => '/elsewhere/picked.png' } } },
     captureSelection: () => subject, selectedPaths: () => paths,

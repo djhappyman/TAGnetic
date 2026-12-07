@@ -2,7 +2,7 @@
 //! the interface supplies only selection order and displayed group identities.
 use super::*;
 use crate::field_operations::invalid;
-use crate::native_batch::{check_cancel, unique_paths, unlocked_working_tags};
+use crate::native_batch::{check_cancel, unique_paths, NumberingTags};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -80,6 +80,33 @@ fn vinyl_numbers(value: &str) -> Result<Option<(u32, u32)>, AppError> {
     Ok(Some((disc, track)))
 }
 
+/// One validated file set and its working metadata in a desktop numbering selection.
+pub struct NumberingDialogScope<'a> {
+    pub app: &'a App,
+    pub paths: &'a [PathBuf],
+    pub working: Option<&'a PlanDto>,
+}
+
+fn numbering_selection(paths: &[PathBuf], groups: &[String]) -> Result<Vec<PathBuf>, AppError> {
+    if paths.len() != groups.len() {
+        return Err(invalid("Numbering groups must match the selected files."));
+    }
+    let selected = unique_paths(paths)?;
+    if selected.len() != paths.len() {
+        return Err(invalid("Numbering selection contains duplicate files."));
+    }
+    if groups
+        .iter()
+        .try_fold(0usize, |n, value| n.checked_add(value.len()))
+        .is_none_or(|n| n > 16 * 1024 * 1024)
+    {
+        return Err(invalid(
+            "Numbering group identities exceed the 16 MiB limit.",
+        ));
+    }
+    Ok(selected)
+}
+
 impl App {
     /// Preview one of the independent desktop numbering actions. `groups` must
     /// align exactly with `paths`; identities describe the currently displayed
@@ -94,23 +121,98 @@ impl App {
     ) -> Result<NumberingDialogPreview, AppError> {
         let _policy = self.model_policy.enter();
         check_cancel(&cancelled)?;
-        if paths.len() != groups.len() {
-            return Err(invalid("Numbering groups must match the selected files."));
+        let selected = numbering_selection(paths, groups)?;
+        self.validate_numbering_inputs(&selected, working, &cancelled)?;
+        let locked = self.locked_fields();
+        Self::validate_numbering_locks(options, &locked)?;
+        let working_tags = working_changes(working);
+        let values = Self::numbering_dialog_assignments(
+            &selected,
+            groups,
+            options,
+            |path| self.numbering_tags(path, working_tags.get(path).copied(), &locked),
+            &cancelled,
+        )?;
+        let preview = self.finish_numbering(&selected, values, &cancelled)?;
+        self.validate_numbering_inputs(&selected, working, &cancelled)?;
+        Ok(preview)
+    }
+
+    /// Keep all counters in one ordered pass. Each workspace independently
+    /// validates its own snapshots and builds plans only for its own files.
+    pub fn preview_group_numbering_dialog(
+        scopes: &[NumberingDialogScope<'_>],
+        paths: &[PathBuf],
+        groups: &[String],
+        options: &NumberingDialogOptions,
+    ) -> Result<Vec<NumberingDialogPreview>, AppError> {
+        let cancelled = || false;
+        let selected = numbering_selection(paths, groups)?;
+        let mut owners = HashMap::new();
+        for (index, scope) in scopes.iter().enumerate() {
+            for path in scope.paths {
+                if owners.insert(path.as_path(), index).is_some() {
+                    return Err(invalid(
+                        "Numbering files must each belong to one workspace.",
+                    ));
+                }
+            }
         }
-        let selected = unique_paths(paths)?;
-        if selected.len() != paths.len() {
-            return Err(invalid("Numbering selection contains duplicate files."));
-        }
-        if groups
-            .iter()
-            .try_fold(0usize, |n, value| n.checked_add(value.len()))
-            .is_none_or(|n| n > 16 * 1024 * 1024)
+        if owners.len() != selected.len()
+            || selected
+                .iter()
+                .any(|path| !owners.contains_key(path.as_path()))
         {
             return Err(invalid(
-                "Numbering group identities exceed the 16 MiB limit.",
+                "Numbering workspaces must match the selected files.",
             ));
         }
-        self.validate_numbering_inputs(&selected, working, &cancelled)?;
+        let mut inputs = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            scope.app.validate_track_paths(scope.paths)?;
+            scope
+                .app
+                .validate_numbering_inputs(scope.paths, scope.working, &cancelled)?;
+            let locked = scope.app.locked_fields();
+            Self::validate_numbering_locks(options, &locked)?;
+            inputs.push((working_changes(scope.working), locked));
+        }
+        let mut values = Self::numbering_dialog_assignments(
+            &selected,
+            groups,
+            options,
+            |path| {
+                let index = owners[path];
+                let (working, locked) = &inputs[index];
+                scopes[index]
+                    .app
+                    .numbering_tags(path, working.get(path).copied(), locked)
+            },
+            &cancelled,
+        )?;
+        scopes
+            .iter()
+            .map(|scope| {
+                let scoped_values = scope
+                    .paths
+                    .iter()
+                    .filter_map(|path| values.remove(path).map(|tags| (path.clone(), tags)))
+                    .collect();
+                let preview = scope
+                    .app
+                    .finish_numbering(scope.paths, scoped_values, cancelled)?;
+                scope
+                    .app
+                    .validate_numbering_inputs(scope.paths, scope.working, &cancelled)?;
+                Ok(preview)
+            })
+            .collect()
+    }
+
+    fn validate_numbering_locks(
+        options: &NumberingDialogOptions,
+        locked: &[String],
+    ) -> Result<(), AppError> {
         let fields: &[&str] = match options {
             NumberingDialogOptions::Tracks {
                 track_total: true, ..
@@ -122,7 +224,6 @@ impl App {
             NumberingDialogOptions::Disc { .. } => &["disc"],
             NumberingDialogOptions::Vinyl { .. } => &["track", "disc"],
         };
-        let locked = self.locked_fields();
         let mut targets = fields.to_vec();
         if let NumberingDialogOptions::Vinyl {
             keep_position,
@@ -147,6 +248,16 @@ impl App {
         {
             return Err(invalid("Unlock the numbering fields before continuing."));
         }
+        Ok(())
+    }
+
+    fn numbering_dialog_assignments(
+        paths: &[PathBuf],
+        groups: &[String],
+        options: &NumberingDialogOptions,
+        read_tags: impl Fn(&Path) -> Result<NumberingTags, AppError>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<HashMap<PathBuf, TagMap>, AppError> {
         if let NumberingDialogOptions::Vinyl {
             source,
             keep_position,
@@ -154,15 +265,13 @@ impl App {
             disc_total,
         } = options
         {
-            let preview = self.preview_vinyl_numbers(
-                &selected,
+            return Self::vinyl_numbering_assignments(
+                paths,
                 source,
                 (*keep_position, *track_total, *disc_total),
-                working,
-                &cancelled,
-            )?;
-            self.validate_numbering_inputs(&selected, working, &cancelled)?;
-            return Ok(preview);
+                read_tags,
+                cancelled,
+            );
         }
         let group_keys = paths.iter().cloned().zip(groups.iter().cloned()).collect();
         let mut native = NumberingOptions {
@@ -196,16 +305,15 @@ impl App {
             }
             NumberingDialogOptions::Vinyl { .. } => unreachable!(),
         };
-        let preview = self.numbering_preview(
-            &selected,
+        Self::numbering_assignments(
+            paths,
             &native,
-            working,
             Some(&group_keys),
             number_tracks,
-            &cancelled,
-        )?;
-        self.validate_numbering_inputs(&selected, working, &cancelled)?;
-        Ok(preview)
+            read_tags,
+            cancelled,
+        )
+        .map(|(values, _)| values)
     }
 
     // Source validation remains separate from the output plan: quick Write must
@@ -243,32 +351,28 @@ impl App {
         check_cancel(cancelled)
     }
 
-    fn preview_vinyl_numbers(
-        &self,
+    fn vinyl_numbering_assignments(
         paths: &[PathBuf],
         source: &str,
         totals: (bool, bool, bool),
-        working: Option<&PlanDto>,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<NumberingDialogPreview, AppError> {
+        read_tags: impl Fn(&Path) -> Result<NumberingTags, AppError>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<HashMap<PathBuf, TagMap>, AppError> {
         let source = match source {
             "track" => TagField::TrackNumber,
             "disc" => TagField::DiscNumber,
             _ => return Err(invalid("Choose the Track or Disc field containing A1/B2.")),
         };
         let (keep_position, track_total, disc_total) = totals;
-        let base = working_changes(working);
-        let locked = self.locked_fields();
         let mut previous_album = None;
         let mut release = 0usize;
         let mut rows = Vec::new();
         let mut tracks = HashMap::<(usize, u32), u32>::new();
         let mut discs = HashMap::<usize, u32>::new();
         for path in paths {
-            check_cancel(&cancelled)?;
-            let read = self.read_snapshot(path)?;
-            let tags =
-                unlocked_working_tags(&read.file.tags, base.get(path.as_path()).copied(), &locked);
+            check_cancel(cancelled)?;
+            let snapshot = read_tags(path)?;
+            let tags = snapshot.tags();
             let album = tags.get(&TagField::Album).cloned().unwrap_or_default();
             if previous_album
                 .as_ref()
@@ -296,7 +400,7 @@ impl App {
         }
         let mut values = HashMap::new();
         for (path, release, disc, number, raw) in rows {
-            check_cancel(&cancelled)?;
+            check_cancel(cancelled)?;
             let mut tags: TagMap = [
                 (TagField::TrackNumber, number.to_string()),
                 (TagField::DiscNumber, disc.to_string()),
@@ -314,14 +418,13 @@ impl App {
             }
             values.insert(path, tags);
         }
-        self.finish_numbering(paths, values, None, cancelled)
+        Ok(values)
     }
 
-    pub(super) fn finish_numbering(
+    fn finish_numbering(
         &self,
         paths: &[PathBuf],
         values: HashMap<PathBuf, TagMap>,
-        working: Option<&PlanDto>,
         cancelled: impl Fn() -> bool,
     ) -> Result<NumberingDialogPreview, AppError> {
         let mut edits = Vec::new();
@@ -339,7 +442,7 @@ impl App {
                 }
             }
         }
-        let plan = self.preview_assignments(paths, values, working, &cancelled)?;
+        let plan = self.preview_assignments(paths, values, None, &cancelled)?;
         check_cancel(&cancelled)?;
         Ok(NumberingDialogPreview {
             plan,

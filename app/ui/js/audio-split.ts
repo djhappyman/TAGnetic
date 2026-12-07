@@ -1,3 +1,7 @@
+import type { StudioFileKind } from '../lib/ssh-workbench';
+import { chooseRemoteStudioCue, chooseRemoteStudioFiles, chooseRemoteStudioFolder, remoteRecordingCover, runRemoteAudioCommand } from './ssh-audio-studio';
+export { forgetRemoteStudioReview, remoteStudioRecovery } from './ssh-audio-studio';
+
 export type Launch = {
   mode: 'split' | 'convert' | 'join'; paths: string[]; opener: HTMLElement | null; pendingPaths?: string[];
   refreshLibrary?: (paths: string[], replaced?: string[]) => Promise<boolean>;
@@ -98,7 +102,7 @@ async function invokeNative<T>(command: string, args: Record<string, unknown>): 
 }
 
 export function audioCommand<T>(action: string, args: Record<string, unknown>) {
-  return invokeNative<T>('audio_split_' + action, args);
+  return runRemoteAudioCommand<T>(action, args, invokeNative) ?? invokeNative<T>('audio_split_' + action, args);
 }
 
 const splitSessionKey = 'tagnetic.audio-split-session';
@@ -142,6 +146,10 @@ export function recoverAudioSplitSession() {
 type CoverImage = { mime: string; data_base64: string };
 
 export async function recordingCover(path: string, replacement: string) {
+  if (!replacement) {
+    const remote = await remoteRecordingCover(path);
+    if (remote !== undefined) return remote;
+  }
   const image = replacement
     ? await invokeNative<CoverImage>('read_cover_image', { path: replacement })
     : (await invokeNative<{ samples: CoverImage[] }>('read_cover_summary', { paths: [path] })).samples[0];
@@ -152,14 +160,30 @@ export function openDiscogsRelease(id: string) {
   return invokeNative('open_provider_page', { source: 'discogs', entity: 'release', id });
 }
 
-export async function choosePath(options: Record<string, unknown>, save = false) {
+export async function choosePath(options: Record<string, unknown>, save = false,
+  studio?: { kind?: StudioFileKind; folder?: string; recordingId?: string },
+) {
+  if (studio?.kind) {
+    const files = chooseRemoteStudioFiles(studio.kind, false, studio.folder ?? '', studio.recordingId);
+    if (files) return (await files)?.[0] ?? null;
+  }
+  if (save && typeof options.defaultPath === 'string' && /\.cue$/i.test(options.defaultPath)) {
+    const cue = chooseRemoteStudioCue(options.defaultPath, studio?.recordingId);
+    if (cue) return cue;
+  }
+  if (!save && options.directory) {
+    const folder = chooseRemoteStudioFolder(typeof options.defaultPath === 'string' ? options.defaultPath : '', studio?.recordingId);
+    if (folder) return folder;
+  }
   const dialog = native()?.dialog;
   if (!dialog) throw new Error('The native file chooser is unavailable.');
   const selected = save ? await dialog.save(options) : await dialog.open({ multiple: false, ...options });
   return typeof selected === 'string' ? selected : null;
 }
 
-export async function choosePaths(options: Record<string, unknown>) {
+export async function choosePaths(options: Record<string, unknown>, studio: { folder: string }) {
+  const files = chooseRemoteStudioFiles('recording', true, studio.folder);
+  if (files) return await files ?? [];
   const dialog = native()?.dialog;
   if (!dialog) throw new Error('The native file chooser is unavailable.');
   const selected = await dialog.open({ ...options, multiple: true });

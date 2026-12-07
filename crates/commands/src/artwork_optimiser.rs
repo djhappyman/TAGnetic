@@ -131,6 +131,12 @@ pub struct ResultPlan {
     _lease: tagrex_core::resources::Lease,
 }
 
+impl ResultPlan {
+    pub fn plan(&self) -> &PlanDto {
+        &self.plan
+    }
+}
+
 fn pipeline_error(error: Error) -> AppError {
     let kind = if error == Error::Cancelled {
         io::ErrorKind::Interrupted

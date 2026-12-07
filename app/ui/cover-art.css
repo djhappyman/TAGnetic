@@ -10,6 +10,7 @@ body .mode-col button.cover-main-image:hover:not(:disabled) { background:transpa
 .cover-main-image img { display:block; width:auto; max-width:100%; height:auto; max-height:200px; margin:auto; object-fit:contain; border-radius:var(--r-media); box-shadow:0 4px 12px rgb(0 0 0 / .18); }
 body .mode-col button.cover-empty-target { display:flex; align-items:center; justify-content:center; flex-direction:column; gap:var(--sp-2); width:min(100%, 200px); min-height:160px; margin:0 auto; padding:16px; border:1px dashed var(--border); border-radius:var(--r-media); background:transparent; box-shadow:none; color:var(--muted); text-align:center; }
 .cover-empty-target .ico { width:26px; height:26px; opacity:.65; }
+.cover-preview-progress { width: min(90px, 80%); height: 4px; accent-color: var(--accent); }
 .cover-empty-target small { font-size:var(--type-help-size); }
 body .mode-col button.cover-empty-target:hover:not(:disabled) { background:var(--sel-tint); border-color:var(--accent); }
 body .mode-col button.cover-empty-target:disabled { cursor:default; }

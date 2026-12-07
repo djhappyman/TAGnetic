@@ -6,6 +6,7 @@
 // the tracks, and the nth track goes to the nth selected file in table order. Extraction is the mask engine's job
 // in Rust, as it is for FROM NAME; this module only stages the plan it returns,
 // and the chain FROM NAME runs over its values runs over these too.
+import { currentRemoteSource, prepareRemoteDraft } from "./workspace-source.js";
 import { el, escapeHtml, toast } from "./dom.js";
 import { t, tn } from "./i18n.js";
 import { invoke } from "./invoke.js";
@@ -56,7 +57,9 @@ function renderCount(tracks, files, skipped) {
 }
 
 async function previewTagsFromText() {
-  const paths = selectedPaths();
+  const subject = captureSelection();
+  const paths = subject.paths;
+  const remote = currentRemoteSource();
   if (paths.length === 0) {
     toast(t("toast.selectOneTrack"), true);
     return;
@@ -74,8 +77,16 @@ async function previewTagsFromText() {
     // FROM NAME's chain, as part of the same press (#237): both read values
     // out of a string with a mask, and both want them tidied the same way.
     const plan = await runChainOverPlan(raw, "fromname");
+    if (!isSelectionCurrent(subject) || currentRemoteSource() !== remote) return;
     if (plan.changes.length === 0) {
       toast(t("fromText.nothingNew"), true);
+      return;
+    }
+    if (remote) {
+      const edits = plan.changes.flatMap(change => change.tag_changes.map(field => ({
+        path:change.path, field:field.field, value:field.new,
+      })));
+      if (edits.length) await prepareRemoteDraft('draft.create', {paths:[...new Set(edits.map(edit => edit.path))], edits});
       return;
     }
     setPreviewPlan(plan);
@@ -216,13 +227,18 @@ function scheduleTextProbe() {
 async function loadTextFile() {
   const dialog = window.__TAURI__ && window.__TAURI__.dialog;
   if (!dialog) return;
+  const remote = currentRemoteSource();
   try {
     const picked = await dialog.open({
       multiple: false,
       filters: [{ name: t("fromText.fileFilter"), extensions: ["txt", "text", "csv", "tsv", "m3u", "cue"] }],
     });
-    if (!picked) return;
-    el("from-text-lines").value = await invoke("read_text_list", { path: picked });
+    if (typeof picked !== "string" || currentRemoteSource() !== remote) return;
+    const text = remote
+      ? await window.__TAURI__.core.invoke("read_text_list", {path:picked})
+      : await invoke("read_text_list", {path:picked});
+    if (currentRemoteSource() !== remote) return;
+    el("from-text-lines").value = text;
     refreshTextProbe();
   } catch (e) {
     toast(String(e), true);

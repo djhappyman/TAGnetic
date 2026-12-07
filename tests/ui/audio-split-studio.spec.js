@@ -1098,7 +1098,7 @@ for (const originalFormat of ['mp3', 'flac']) {
 
     await method.click();
     await page.getByRole('option', { name: 'Exact cuts' }).click();
-    await expect.poll(async () => (await calls(page, 'cancel')).at(-1)?.args).toEqual({ id: 'review-1' });
+    await expect.poll(async () => (await calls(page, 'cancel')).at(-1)?.args).toEqual({ id: 'review-1', discard: true });
     if (originalFormat === 'mp3') {
       const quality = studio.getByRole('combobox', { name: 'MP3 quality' });
       await expect(quality).toBeVisible();
@@ -1969,12 +1969,15 @@ test('Repair selection arms a filtered loop and changes its boundaries on the ru
   await send({ action: 'play' });
   await expect.poll(lastTransport).toMatchObject({ action: 'pause' });
   expect((await lastTransport()).frame).toBeGreaterThan(adjustment.startFrame);
+  const beforeResume = (await transport()).length;
+  const resumedAudition = async () => (await transport()).slice(beforeResume)
+    .find(call => call.args.action === 'audition')?.args;
   await send({ action: 'play' });
-  await expect.poll(lastTransport).toMatchObject({
+  await expect.poll(resumedAudition).toMatchObject({
     action: 'audition', repeat: true, loopStartFrame: adjustment.startFrame,
     endFrame: adjustment.endFrame, previewSelection: adjustment,
   });
-  expect((await lastTransport()).frame).toBeGreaterThan(adjustment.startFrame);
+  expect((await resumedAudition()).frame).toBeGreaterThan(adjustment.startFrame);
   await listen({ type: 'clear-selection', frame: 88_000 });
   await expect.poll(lastTransport).toMatchObject({ action: 'play', frame: 88_000 });
   expect(await lastTransport()).not.toHaveProperty('previewSelection');

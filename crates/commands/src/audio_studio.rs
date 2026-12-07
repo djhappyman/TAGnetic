@@ -1,4 +1,5 @@
 //! Native studio drafts, review, output ownership and work scheduling.
+pub use crate::output::AudioAuthorityCheck;
 use crate::output::{
     write_new_cue, AudioDestination, AudioPublishedFolder, AudioReplacement, AudioSet,
     CompletedReplacement,
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -33,7 +34,7 @@ use tagrex_core::model::{
 
 mod join;
 use join::JoinedTimeline;
-pub use join::{JoinClip, JoinRecording};
+pub use join::{JoinClip, JoinFileAccess, JoinRecording};
 pub use tagrex_audio_workbench::JoinLoudness;
 
 type Values = BTreeMap<String, String>;
@@ -92,8 +93,17 @@ impl Stamp {
     }
 }
 
+type OpenStudioFile<'a> = dyn Fn(&Path, bool) -> std::io::Result<File> + 'a;
+type OpenRecordingFile = Arc<dyn Fn() -> std::io::Result<File> + Send + Sync>;
+
+/// Runs replacement publication while the affected SSH workspaces hold
+/// their live-stage mutation permits.
+pub type AudioReplacementGate =
+    Arc<dyn Fn(&[PathBuf], &mut dyn FnMut()) -> io::Result<()> + Send + Sync>;
+
 struct Source {
     path: PathBuf,
+    reopen: Option<OpenRecordingFile>,
     identity: Mutex<Option<same_file::Handle>>,
     stamp: Stamp,
     info: audio::SourceInfo,
@@ -139,6 +149,26 @@ impl Source {
             .is_ok_and(|metadata| metadata.is_file());
         let canonical = path.canonicalize().map_err(StudioError::new)?;
         let file = open_regular(&canonical)?;
+        Self::analyse(
+            canonical,
+            file,
+            replaceable,
+            None,
+            bins,
+            cancelled,
+            progress,
+        )
+    }
+
+    fn analyse(
+        canonical: PathBuf,
+        file: File,
+        replaceable: bool,
+        reopen: Option<OpenRecordingFile>,
+        bins: usize,
+        cancelled: impl FnMut() -> bool,
+        progress: Option<impl FnMut(audio::AnalysisProgress)>,
+    ) -> Result<Self> {
         let stamp = Stamp::of(&file)?;
         let identity = same_file::Handle::from_file(file.try_clone().map_err(StudioError::new)?)
             .map_err(StudioError::new)?;
@@ -147,10 +177,20 @@ impl Source {
             None => audio::inspect_file(file, bins, cancelled),
         }
         .map_err(StudioError::new)?;
-        let tagged = TagEngine::read(&canonical).map_err(StudioError::new)?;
+        let tagged = if let Some(open) = &reopen {
+            let name = canonical
+                .file_name()
+                .ok_or_else(|| StudioError::new("Expected an audio file"))?;
+            TagEngine::read_with_props_file(open().map_err(StudioError::new)?, Path::new(name))
+                .map_err(StudioError::new)?
+                .file
+        } else {
+            TagEngine::read(&canonical).map_err(StudioError::new)?
+        };
         let overview_level = overview_level(&analysis);
         let source = Self {
             path: canonical,
+            reopen,
             identity: Mutex::new(Some(identity)),
             stamp,
             info: analysis.source,
@@ -173,6 +213,7 @@ impl Source {
             same_file::Handle::from_file(self.open_current()?).map_err(StudioError::new)?;
         Ok(Self {
             path: self.path.clone(),
+            reopen: self.reopen.clone(),
             identity: Mutex::new(Some(identity)),
             stamp: self.stamp.clone(),
             info: self.info,
@@ -190,7 +231,10 @@ impl Source {
 
     fn open_current(&self) -> Result<File> {
         let bound = lock(&self.identity)?;
-        let file = open_regular(&self.path)?;
+        let file = match &self.reopen {
+            Some(open) => open().map_err(StudioError::new)?,
+            None => open_regular(&self.path)?,
+        };
         let identity = same_file::Handle::from_file(file.try_clone().map_err(StudioError::new)?)
             .map_err(StudioError::new)?;
         if bound.as_ref() != Some(&identity) || Stamp::of(&file)? != self.stamp {
@@ -417,6 +461,10 @@ pub struct ReviewRequest {
 }
 
 impl ReviewRequest {
+    pub fn needs_recovery(&self) -> bool {
+        self.save_mode == SaveMode::Replace
+    }
+
     pub fn needs_default_recovery(&self) -> bool {
         self.save_mode == SaveMode::Replace && self.backup_directory.is_none()
     }
@@ -504,6 +552,8 @@ struct ExportState {
     cancelled: AtomicBool,
     result: Mutex<Option<ExportResult>>,
     replacement: Mutex<Option<CompletedReplacement>>,
+    replacement_gate: Option<AudioReplacementGate>,
+    replacement_paths: Vec<PathBuf>,
     published_folders: Mutex<Vec<AudioPublishedFolder>>,
 }
 
@@ -525,8 +575,12 @@ struct PlannedDestination {
 }
 
 impl PlannedDestination {
-    fn new(root: PathBuf, folder: Option<String>) -> Result<Self> {
-        let guard = AudioDestination::open(&root).map_err(StudioError::new)?;
+    fn new(
+        root: PathBuf,
+        folder: Option<String>,
+        access: Option<&OpenStudioFile<'_>>,
+    ) -> Result<Self> {
+        let guard = open_destination(&root, access)?;
         if let Some(folder) = &folder {
             require_unused(&root.join(folder))?;
         }
@@ -555,6 +609,16 @@ impl PlannedDestination {
     }
 }
 
+fn open_destination(root: &Path, access: Option<&OpenStudioFile<'_>>) -> Result<AudioDestination> {
+    match access {
+        Some(open) => {
+            let file = open(root, true).map_err(StudioError::new)?;
+            AudioDestination::from_approved_file(root.to_owned(), file).map_err(StudioError::new)
+        }
+        None => AudioDestination::open(root).map_err(StudioError::new),
+    }
+}
+
 fn require_unused(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -566,6 +630,12 @@ fn require_unused(path: &Path) -> Result<()> {
     }
 }
 
+struct ConfinedInputs<'a> {
+    tracks: &'a JoinFileAccess,
+    authority: AudioAuthorityCheck,
+    replacement_gate: Option<AudioReplacementGate>,
+}
+
 struct Plan {
     session_id: Option<String>,
     destinations: Vec<PlannedDestination>,
@@ -574,6 +644,8 @@ struct Plan {
     files: Vec<PlannedFile>,
     artwork: Option<CoverArt>,
     replacement: Option<AudioReplacement>,
+    authority: Option<AudioAuthorityCheck>,
+    replacement_gate: Option<AudioReplacementGate>,
     tag_policy: u64,
 }
 
@@ -707,12 +779,11 @@ fn flat_stereo(peaks: impl IntoIterator<Item = [audio::Peak; 2]>) -> Vec<f32> {
 
 impl Studio {
     pub fn apply_settings(&self, settings: &crate::SettingsDto) {
-        self.policy.configure(
-            settings.id3_v23,
-            &settings.read_priority,
-            &settings.multi_value_separator,
-            &settings.legacy_code_page,
-        );
+        self.apply_file_preferences(&crate::FileOperationPreferences::from(settings));
+    }
+
+    pub fn apply_file_preferences(&self, preferences: &crate::FileOperationPreferences) {
+        preferences.configure_model(&self.policy);
     }
 
     fn id(&self) -> String {
@@ -815,6 +886,62 @@ impl Studio {
             return Err(StudioError::new(message));
         }
         self.register_recording(&mut state, source)
+    }
+
+    /// Open a remote recording using the server's pinned-directory authority.
+    /// The same opener is checked on every subsequent read of the source.
+    pub fn open_confined(
+        &self,
+        path: PathBuf,
+        reopen: impl Fn() -> std::io::Result<File> + Send + Sync + 'static,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<OpenedRecording> {
+        self.open_confined_with_progress(path, reopen, cancelled, |_| {})
+    }
+
+    pub fn open_confined_with_progress(
+        &self,
+        path: PathBuf,
+        reopen: impl Fn() -> std::io::Result<File> + Send + Sync + 'static,
+        cancelled: impl FnMut() -> bool,
+        mut progress: impl FnMut(RecordingProgress),
+    ) -> Result<OpenedRecording> {
+        let _policy = self.policy.enter();
+        if lock(&self.state)?.sources.len() >= MAX_SESSIONS {
+            return Err(StudioError::new(
+                "Close an audio studio session before opening another",
+            ));
+        }
+        let file = reopen().map_err(StudioError::new)?;
+        let source = Source::analyse(
+            path,
+            file,
+            true,
+            Some(Arc::new(reopen)),
+            OVERVIEW_BINS,
+            cancelled,
+            Some(|part: audio::AnalysisProgress| {
+                progress(RecordingProgress {
+                    frames: part.source.source.frames,
+                    sample_rate: part.source.source.sample_rate,
+                    scanned_frames: part.scanned_frames,
+                    overview: flat_peaks(part.peaks),
+                    overview_rms: part.rms,
+                    stereo_overview: part.stereo_peaks.map(flat_stereo),
+                    stereo_overview_rms: part
+                        .stereo_rms
+                        .map(|values| values.into_iter().flatten().collect()),
+                    join_preparing: None,
+                })
+            }),
+        )?;
+        let mut state = lock(&self.state)?;
+        if state.sources.len() >= MAX_SESSIONS {
+            return Err(StudioError::new(
+                "Close an audio studio session before opening another",
+            ));
+        }
+        self.register_recording(&mut state, Arc::new(source))
     }
 
     fn register_recording(
@@ -1198,11 +1325,25 @@ impl Studio {
         reference: &Path,
         cancelled: impl FnMut() -> bool,
     ) -> Result<EqReferenceMatch> {
+        self.match_reference_file(
+            id,
+            range,
+            File::open(reference).map_err(StudioError::new)?,
+            cancelled,
+        )
+    }
+
+    pub fn match_reference_file(
+        &self,
+        id: &str,
+        range: FrameRange,
+        target: File,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<EqReferenceMatch> {
         let source = self.source(id)?;
         if range.start >= range.end || range.end > source.info.frames {
             return Err(StudioError::new("Choose an excerpt inside the recording"));
         }
-        let target = File::open(reference).map_err(StudioError::new)?;
         let result = audio::match_reference_details(
             source.open_current()?,
             range,
@@ -1216,6 +1357,10 @@ impl Studio {
         .map_err(StudioError::new)?;
         source.open_current()?;
         Ok(result)
+    }
+
+    pub fn check_source(&self, id: &str) -> Result<()> {
+        self.source(id)?.open_current().map(drop)
     }
 
     pub fn cue_geometry(&self, id: &str) -> Result<(u32, u64)> {
@@ -1277,11 +1422,76 @@ impl Studio {
         self.preview_with_recovery(request, None, None)
     }
 
+    /// Preview export of an already authorized recording into its library.
+    /// The same Studio session holds the reviewed source and the output plan.
+    pub fn preview_confined(
+        &self,
+        mut request: ReviewRequest,
+        root: &Path,
+        access: &OpenStudioFile<'_>,
+        (tracks, authority, replacement_gate): (
+            &JoinFileAccess,
+            AudioAuthorityCheck,
+            Option<AudioReplacementGate>,
+        ),
+        recovery: &Path,
+        artwork: Option<Vec<u8>>,
+    ) -> Result<Review> {
+        if let Some(id) = request.session_id.as_deref() {
+            let source = self.source(id)?;
+            if let Some(joined) = &source.joined {
+                joined.check_confined_origins()?;
+            } else if source.reopen.is_none() || !source.path.starts_with(root) {
+                return Err(StudioError::new("The recording is outside this library"));
+            }
+            request.sources.clear();
+            source.open_current()?;
+        }
+        if request
+            .backup_directory
+            .as_deref()
+            .is_some_and(|path| Path::new(path) != recovery)
+        {
+            return Err(StudioError::new(
+                "Use the server’s private audio recovery folder",
+            ));
+        }
+        request.backup_directory = None;
+        let artwork = artwork
+            .map(|bytes| read_artwork(std::io::Cursor::new(bytes)))
+            .transpose()?;
+        self.preview_plan(
+            request,
+            Some(recovery),
+            Some(root),
+            Some(access),
+            Some(ConfinedInputs {
+                tracks,
+                authority,
+                replacement_gate,
+            }),
+            artwork,
+        )
+    }
+
     pub fn preview_with_recovery(
         &self,
         request: ReviewRequest,
         default_recovery: Option<&Path>,
         library_root: Option<&Path>,
+    ) -> Result<Review> {
+        self.preview_plan(request, default_recovery, library_root, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)] // Existing review plus the server’s confined readers.
+    fn preview_plan(
+        &self,
+        request: ReviewRequest,
+        default_recovery: Option<&Path>,
+        library_root: Option<&Path>,
+        access: Option<&OpenStudioFile<'_>>,
+        confined_inputs: Option<ConfinedInputs<'_>>,
+        prepared_artwork: Option<CoverArt>,
     ) -> Result<Review> {
         let _policy = self.policy.enter();
         let tag_policy = self.policy.revision();
@@ -1328,9 +1538,13 @@ impl Studio {
             if !destination.is_absolute() {
                 return Err(StudioError::new("Choose or enter a full folder path"));
             }
-            Some(destination.canonicalize().map_err(|error| {
-                StudioError::new(format!("Could not open the save folder: {error}"))
-            })?)
+            if access.is_some() {
+                Some(destination.to_owned())
+            } else {
+                Some(destination.canonicalize().map_err(|error| {
+                    StudioError::new(format!("Could not open the save folder: {error}"))
+                })?)
+            }
         } else {
             None
         };
@@ -1405,11 +1619,21 @@ impl Studio {
             .filter(|row| row.include)
             .count()
             .to_string();
-        let artwork = request
-            .artwork_path
-            .as_deref()
-            .map(read_artwork)
-            .transpose()?;
+        let artwork = match prepared_artwork {
+            Some(artwork) => Some(artwork),
+            None => request
+                .artwork_path
+                .as_deref()
+                .map(|path| {
+                    let path = Path::new(path);
+                    let file = match access {
+                        Some(open) => open(path, false).map_err(StudioError::new)?,
+                        None => open_regular(path)?,
+                    };
+                    read_artwork(file)
+                })
+                .transpose()?,
+        };
         let copy_cost = split_source
             .as_ref()
             .filter(|_| copying)
@@ -1462,7 +1686,7 @@ impl Studio {
                 *index
             } else {
                 let index = destinations.len();
-                destinations.push(PlannedDestination::new(root.to_path_buf(), folder)?);
+                destinations.push(PlannedDestination::new(root.to_path_buf(), folder, access)?);
                 destination_ids.insert(destination_key, index);
                 index
             };
@@ -1655,10 +1879,29 @@ impl Studio {
             let mut sources: Vec<Arc<Source>> = Vec::new();
             for path in &request.sources {
                 let path = Path::new(path);
-                if !seen.insert(path.canonicalize().map_err(StudioError::new)?) {
+                let source = if let Some(confined) = &confined_inputs {
+                    let tracks = confined.tracks;
+                    let path = path.to_owned();
+                    let file = tracks(&path).map_err(StudioError::new)?;
+                    let reopen = Arc::clone(tracks);
+                    let reopen_path = path.clone();
+                    let reopen: OpenRecordingFile = Arc::new(move || reopen(&reopen_path));
+                    Source::analyse(
+                        path,
+                        file,
+                        true,
+                        Some(reopen),
+                        1,
+                        || false,
+                        None::<fn(audio::AnalysisProgress)>,
+                    )?
+                } else {
+                    Source::load(path, 1, || false)?
+                };
+                if !seen.insert(source.path.clone()) {
                     return Err(StudioError::new("A recording was selected twice"));
                 }
-                let source = Arc::new(Source::load(path, 1, || false)?);
+                let source = Arc::new(source);
                 let already_selected = {
                     let identity = lock(&source.identity)?;
                     sources.iter().any(|previous| {
@@ -1732,13 +1975,29 @@ impl Studio {
                     "Choose a recovery folder outside the open library",
                 ));
             }
-            Some(
+            let replacement = if let Some(confined) = &confined_inputs {
+                let by_path = files
+                    .iter()
+                    .map(|file| (file.source.path.as_path(), file))
+                    .collect::<BTreeMap<_, _>>();
+                let originals = by_path
+                    .into_iter()
+                    .map(|(path, file)| {
+                        Ok((
+                            path,
+                            &destinations[file.destination].guard,
+                            file.source.open_current()?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                AudioReplacement::plan_confined(&backup, originals, Arc::clone(&confined.authority))
+            } else {
                 AudioReplacement::plan(
                     &backup,
                     &seen_source.into_iter().cloned().collect::<Vec<_>>(),
                 )
-                .map_err(StudioError::new)?,
-            )
+            };
+            Some(replacement.map_err(StudioError::new)?)
         } else {
             None
         };
@@ -1778,6 +2037,13 @@ impl Studio {
                 tags: public_tags(&file.tags),
             })
             .collect();
+        if let Some(gate) = confined_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.replacement_gate.as_ref())
+        {
+            gate(&replacement_paths(&files, &destinations), &mut || {})
+                .map_err(StudioError::new)?;
+        }
         let id = self.id();
         let mut state = lock(&self.state)?;
         if let Some(session) = &request.session_id {
@@ -1796,6 +2062,10 @@ impl Studio {
                 files,
                 artwork,
                 replacement,
+                authority: confined_inputs
+                    .as_ref()
+                    .map(|inputs| Arc::clone(&inputs.authority)),
+                replacement_gate: confined_inputs.and_then(|inputs| inputs.replacement_gate),
                 tag_policy,
             },
         );
@@ -1886,6 +2156,12 @@ impl Studio {
                 cancelled: AtomicBool::new(false),
                 result: Mutex::new(None),
                 replacement: Mutex::new(None),
+                replacement_paths: if plan.replacement_gate.is_some() {
+                    replacement_paths(&plan.files, &plan.destinations)
+                } else {
+                    Vec::new()
+                },
+                replacement_gate: plan.replacement_gate.clone(),
                 published_folders: Mutex::new(Vec::new()),
             });
             state.jobs.clear();
@@ -1940,11 +2216,14 @@ impl Studio {
         let job = self.job(id)?;
         let result = self.published_result(id)?;
         let mut replacement = lock(&job.replacement)?;
-        let retained = replacement
+        let completed = replacement
             .as_ref()
-            .ok_or_else(|| StudioError::new("This export has no replacement to undo"))?
-            .undo()
-            .map_err(StudioError::new)?;
+            .ok_or_else(|| StudioError::new("This export has no replacement to undo"))?;
+        let retained = with_replacement_gate(
+            job.replacement_gate.as_ref(),
+            &job.replacement_paths,
+            || completed.undo().map_err(StudioError::new),
+        )?;
         *replacement = None;
         let warnings =
             lock(&job.published_folders)?
@@ -1991,10 +2270,9 @@ fn draft_ranges(
     Ok(result)
 }
 
-fn read_artwork(path: &str) -> Result<CoverArt> {
+fn read_artwork(file: impl Read) -> Result<CoverArt> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     let mut data = Vec::new();
-    let file = open_regular(Path::new(path))?;
     file.take(LIMIT + 1)
         .read_to_end(&mut data)
         .map_err(StudioError::new)?;
@@ -2029,11 +2307,18 @@ fn output_covers(
 ) -> Result<(Vec<CoverArt>, Option<String>)> {
     const FLAC_PICTURE_LIMIT: usize = (16 * 1024 * 1024) - 4096;
     const ARTWORK_SET_LIMIT: usize = 32 * 1024 * 1024;
-    let cover_source = source
-        .joined
-        .as_ref()
-        .map_or(source.path.as_path(), |join| join.first_path());
-    let mut covers = TagEngine::read_covers(cover_source).map_err(StudioError::new)?;
+    let mut covers = if let Some(join) = &source.joined {
+        join.first_covers()?
+    } else if source.reopen.is_some() {
+        let name = source
+            .path
+            .file_name()
+            .ok_or_else(|| StudioError::new("Expected an audio file"))?;
+        TagEngine::read_covers_file(source.open_current()?, Path::new(name))
+            .map_err(StudioError::new)?
+    } else {
+        TagEngine::read_covers(&source.path).map_err(StudioError::new)?
+    };
     source.open_current()?;
     if let Some(artwork) = artwork {
         if format == OutputFormat::Flac && artwork.data.len() > FLAC_PICTURE_LIMIT {
@@ -2077,6 +2362,36 @@ fn check_space(destination: &AudioDestination, bytes: u64) -> Result<()> {
     Ok(())
 }
 
+fn with_replacement_gate<T>(
+    gate: Option<&AudioReplacementGate>,
+    paths: &[PathBuf],
+    mut action: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let Some(gate) = gate else {
+        return action();
+    };
+    let mut result = None;
+    gate(paths, &mut || {
+        result = Some(action());
+    })
+    .map_err(StudioError::new)?;
+    result.ok_or_else(|| {
+        StudioError::new("The SSH replacement did not acquire publication authority")
+    })?
+}
+
+fn replacement_paths(files: &[PlannedFile], destinations: &[PlannedDestination]) -> Vec<PathBuf> {
+    files
+        .iter()
+        .flat_map(|file| {
+            [
+                file.source.path.clone(),
+                destinations[file.destination].output_path(&file.name),
+            ]
+        })
+        .collect()
+}
+
 fn execute(mut plan: Plan, job: &ExportState, studio: &Studio) -> Result<ExportResult> {
     let cancelled = || job.cancelled.load(Ordering::Acquire);
     let check_stop = || {
@@ -2098,6 +2413,20 @@ fn execute(mut plan: Plan, job: &ExportState, studio: &Studio) -> Result<ExportR
         Ok(())
     };
     check_policy()?;
+    let authority = plan.authority.clone();
+    let check_authority = || {
+        authority
+            .as_ref()
+            .map_or(Ok(()), |check| check())
+            .map_err(StudioError::new)
+    };
+    check_authority()?;
+    let replacement_gate = plan.replacement_gate.take();
+    let affected = replacement_gate
+        .as_ref()
+        .map(|_| replacement_paths(&plan.files, &plan.destinations))
+        .unwrap_or_default();
+    with_replacement_gate(replacement_gate.as_ref(), &affected, || Ok(()))?;
     for destination in &plan.destinations {
         check_space(&destination.guard, destination.bytes_required)?;
     }
@@ -2287,95 +2616,109 @@ fn execute(mut plan: Plan, job: &ExportState, studio: &Studio) -> Result<ExportR
         }
         check_stop()?;
         check_policy()?;
-        lock(&job.progress)?.phase = "publishing";
-        let mut witnesses = Vec::new();
-        let mut folders = Vec::new();
-        for (index, stage) in stages.iter_mut().enumerate() {
-            let names = plan
-                .files
-                .iter()
-                .filter(|file| file.destination == index)
-                .map(|file| file.name.clone())
-                .collect::<Vec<_>>();
-            if plan.destinations[index].folder.is_some() {
-                let folder = stage.publish(&names, cancelled).map_err(StudioError::new)?;
-                published_paths.extend(names.iter().map(|name| folder.join(name)));
-                if plan.replacement.is_some() {
-                    witnesses.extend(
-                        stage
-                            .published_witnesses(&names, &folder)
-                            .map_err(StudioError::new)?,
-                    );
-                    folders.push(stage.published_folder_witness().map_err(StudioError::new)?);
+        let publish = || {
+            check_stop()?;
+            check_policy()?;
+            lock(&job.progress)?.phase = "publishing";
+            let mut witnesses = Vec::new();
+            let mut folders = Vec::new();
+            for (index, stage) in stages.iter_mut().enumerate() {
+                check_stop()?;
+                check_authority()?;
+                if authority.is_some() {
+                    if let Some(joined) = plan
+                        .files
+                        .first()
+                        .and_then(|file| file.source.joined.as_ref())
+                    {
+                        joined.check_confined_origins()?;
+                    }
                 }
-            } else {
-                let published = stage.publish_files(&names).map_err(StudioError::new)?;
-                published_paths.extend(published.iter().map(|(path, _)| path.clone()));
-                if plan.replacement.is_some() {
-                    witnesses.extend(published);
+                let names = plan
+                    .files
+                    .iter()
+                    .filter(|file| file.destination == index)
+                    .map(|file| file.name.clone())
+                    .collect::<Vec<_>>();
+                if plan.destinations[index].folder.is_some() {
+                    let folder = stage.publish(&names, cancelled).map_err(StudioError::new)?;
+                    published_paths.extend(names.iter().map(|name| folder.join(name)));
+                    if plan.replacement.is_some() {
+                        witnesses.extend(
+                            stage
+                                .published_witnesses(&names, &folder)
+                                .map_err(StudioError::new)?,
+                        );
+                        folders.push(stage.published_folder_witness().map_err(StudioError::new)?);
+                    }
+                } else {
+                    let published = stage.publish_files(&names).map_err(StudioError::new)?;
+                    published_paths.extend(published.iter().map(|(path, _)| path.clone()));
+                    if plan.replacement.is_some() {
+                        witnesses.extend(published);
+                    }
                 }
             }
-        }
-        let mut replaced = Vec::new();
-        let mut backups = Vec::new();
-        let mut warnings = Vec::new();
-        if let Some(replacement) = plan.replacement.take() {
-            let mut original_paths = BTreeSet::new();
-            for (source, path) in replacement.backups() {
-                replaced.push(source.to_string_lossy().into_owned());
-                backups.push(path.to_string_lossy().into_owned());
-                original_paths.insert(source.to_path_buf());
-            }
-            let completed = replacement
-                .commit(&witnesses, || {
-                    // The original names are retired and their backups are
-                    // verified. Drop studio pins before Windows removes them.
-                    let mut state = studio.state.lock().unwrap_or_else(|p| p.into_inner());
-                    state.pending.retain(|_, pending| {
-                        !pending
+            let mut replaced = Vec::new();
+            let mut backups = Vec::new();
+            let mut warnings = Vec::new();
+            if let Some(replacement) = plan.replacement.take() {
+                let mut original_paths = BTreeSet::new();
+                for (source, path) in replacement.backups() {
+                    replaced.push(source.to_string_lossy().into_owned());
+                    backups.push(path.to_string_lossy().into_owned());
+                    original_paths.insert(source.to_path_buf());
+                }
+                let completed = replacement
+                    .commit(&witnesses, || {
+                        // The original names are retired and their backups are
+                        // verified. Drop studio pins before Windows removes them.
+                        let mut state = studio.state.lock().unwrap_or_else(|p| p.into_inner());
+                        state.pending.retain(|_, pending| {
+                            !pending
+                                .files
+                                .iter()
+                                .any(|file| original_paths.contains(&file.source.path))
+                        });
+                        for source in plan
                             .files
                             .iter()
-                            .any(|file| original_paths.contains(&file.source.path))
-                    });
-                    for source in plan
-                        .files
-                        .iter()
-                        .map(|file| &file.source)
-                        .chain(state.sources.values())
-                        .chain(&state.recent_sources)
-                        .filter(|source| original_paths.contains(&source.path))
-                    {
-                        source
-                            .identity
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .take();
-                    }
-                })
-                .map_err(StudioError::new)?;
-            warnings.extend(
-                completed.retained_paths().iter().map(|path| {
+                            .map(|file| &file.source)
+                            .chain(state.sources.values())
+                            .chain(&state.recent_sources)
+                            .filter(|source| original_paths.contains(&source.path))
+                        {
+                            source
+                                .identity
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take();
+                        }
+                    })
+                    .map_err(StudioError::new)?;
+                warnings.extend(completed.retained_paths().iter().map(|path| {
                     format!("An extra recovery file was retained at {}.", path.display())
-                }),
-            );
-            *lock(&job.replacement)? = Some(completed);
-            *lock(&job.published_folders)? = folders;
-        }
-        Ok(ExportResult {
-            paths: plan
-                .files
-                .iter()
-                .map(|file| {
-                    plan.destinations[file.destination]
-                        .output_path(&file.name)
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect(),
-            replaced,
-            backups,
-            warnings,
-        })
+                }));
+                *lock(&job.replacement)? = Some(completed);
+                *lock(&job.published_folders)? = folders;
+            }
+            Ok(ExportResult {
+                paths: plan
+                    .files
+                    .iter()
+                    .map(|file| {
+                        plan.destinations[file.destination]
+                            .output_path(&file.name)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect(),
+                replaced,
+                backups,
+                warnings,
+            })
+        };
+        with_replacement_gate(replacement_gate.as_ref(), &affected, publish)
     })();
     match result {
         Err(error) => {
@@ -2450,10 +2793,18 @@ fn cue_values(tags: &CueTags) -> Values {
 
 impl Studio {
     pub fn import_cue(&self, id: &str, path: &Path, encoding: CueEncoding) -> Result<ImportedCue> {
+        self.import_cue_file(id, open_regular(path)?, encoding)
+    }
+
+    pub fn import_cue_file(
+        &self,
+        id: &str,
+        file: File,
+        encoding: CueEncoding,
+    ) -> Result<ImportedCue> {
         let source = self.source(id)?;
         source.open_current()?;
         let mut bytes = Vec::new();
-        let file = open_regular(path)?;
         file.take(CUE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(StudioError::new)?;
@@ -2504,9 +2855,20 @@ impl Studio {
         segments: &[DraftSegment],
         values: &Values,
     ) -> Result<Vec<String>> {
+        self.save_cue_with_access(id, path, segments, values, None)
+    }
+
+    pub fn save_cue_with_access(
+        &self,
+        id: &str,
+        path: &Path,
+        segments: &[DraftSegment],
+        values: &Values,
+        access: Option<&OpenStudioFile<'_>>,
+    ) -> Result<Vec<String>> {
         let source = self.source(id)?;
         source.open_current()?;
-        self.write_recording_cue(&source, &source.path, path, segments, values)
+        self.write_recording_cue(&source, &source.path, path, segments, values, access)
     }
 
     pub fn save_join_cue(
@@ -2515,6 +2877,17 @@ impl Studio {
         export_id: &str,
         segments: &[DraftSegment],
         values: &Values,
+    ) -> Result<Vec<String>> {
+        self.save_join_cue_with_access(id, export_id, segments, values, None)
+    }
+
+    pub fn save_join_cue_with_access(
+        &self,
+        id: &str,
+        export_id: &str,
+        segments: &[DraftSegment],
+        values: &Values,
+        access: Option<&OpenStudioFile<'_>>,
     ) -> Result<Vec<String>> {
         let source = self.source(id)?;
         if source.joined.is_none() {
@@ -2535,13 +2908,18 @@ impl Studio {
             ));
         };
         let output = Path::new(output);
-        open_regular(output)?;
+        if let Some(access) = access {
+            access(output, false).map_err(StudioError::new)?;
+        } else {
+            open_regular(output)?;
+        }
         self.write_recording_cue(
             &source,
             output,
             &output.with_extension("cue"),
             segments,
             values,
+            access,
         )
     }
 
@@ -2552,6 +2930,7 @@ impl Studio {
         path: &Path,
         segments: &[DraftSegment],
         values: &Values,
+        access: Option<&OpenStudioFile<'_>>,
     ) -> Result<Vec<String>> {
         let info = source.info;
         let mut shared = source.tags.clone();
@@ -2603,7 +2982,14 @@ impl Studio {
         let parent = path
             .parent()
             .ok_or_else(|| StudioError::new("Choose a CUE destination"))?;
-        let parent = parent.canonicalize().map_err(StudioError::new)?;
+        let (parent, destination) = if let Some(access) = access {
+            let handle = access(parent, true).map_err(StudioError::new)?;
+            let destination = AudioDestination::from_approved_file(parent.to_owned(), handle)
+                .map_err(StudioError::new)?;
+            (parent.to_owned(), Some(destination))
+        } else {
+            (parent.canonicalize().map_err(StudioError::new)?, None)
+        };
         let file_name = path
             .file_name()
             .ok_or_else(|| StudioError::new("Choose a CUE filename"))?;
@@ -2624,7 +3010,28 @@ impl Studio {
         .ok_or_else(|| StudioError::new("This recording path cannot be written as text"))?;
         let cue = markers::write_cue(source_name, info.sample_rate, info.frames, &tags, &tracks)
             .map_err(StudioError::new)?;
-        write_new_cue(&parent.join(file_name), cue.text).map_err(StudioError::new)?;
+        if let Some(destination) = destination {
+            let name = file_name
+                .to_str()
+                .ok_or_else(|| StudioError::new("Use a text CUE filename"))?;
+            let mut pending = AudioSet::begin_flat(&destination).map_err(StudioError::new)?;
+            let publish: io::Result<_> = (|| {
+                let mut file = pending.create_file(name)?;
+                file.write_all(cue.text.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                let checked = pending.checked_file(name)?;
+                pending.mark_verified(name, &checked, AudioSet::witness(&checked)?)?;
+                drop(checked);
+                pending.publish_files(&[name.to_owned()])
+            })();
+            if publish.is_err() {
+                pending.discard().map_err(StudioError::new)?;
+            }
+            publish.map_err(StudioError::new)?;
+        } else {
+            write_new_cue(&parent.join(file_name), cue.text).map_err(StudioError::new)?;
+        }
         Ok(cue.warnings)
     }
 }

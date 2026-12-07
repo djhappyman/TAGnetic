@@ -66,6 +66,37 @@ pub fn verify_private(path: &Path, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Verify the owner and protected DACL of an already opened Windows pipe.
+#[cfg(windows)]
+pub fn verify_private_pipe(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    // SAFETY: file owns the initialized Windows handle.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_PIPE {
+        return Err(denied());
+    }
+    windows_security::verify_opened(file)
+}
+
+/// Check the policy of the exact Windows file or directory already opened by
+/// a capability-relative caller. The handle must include READ_CONTROL.
+#[cfg(windows)]
+pub fn verify_private_handle(file: &File, directory: bool) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        }
+    {
+        return Err(denied());
+    }
+    windows_security::verify_opened(file)
+}
+
 fn verify_metadata(metadata: &fs::Metadata) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -135,12 +166,49 @@ pub fn open_private_read(path: &Path) -> io::Result<File> {
 pub fn open_private_lock(path: &Path) -> io::Result<File> {
     match create_private_file(path) {
         Ok(file) => Ok(file),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            verify_private(path, false)?;
-            let file = options().read(true).write(true).open(path)?;
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => reopen_private_lock(path),
+        Err(error) => Err(error),
+    }
+}
+
+fn reopen_private_lock(path: &Path) -> io::Result<File> {
+    verify_private(path, false)?;
+    let file = options().read(true).write(true).open(path)?;
+    verify_opened(&file)?;
+    Ok(file)
+}
+
+/// Opens a private lock relative to a directory descriptor the caller retains.
+#[cfg(target_os = "linux")]
+pub fn open_private_lock_in(directory: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    use std::path::{Component, PathBuf};
+
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        || components.next().is_some()
+    {
+        return Err(denied());
+    }
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() {
+        return Err(denied());
+    }
+    verify_metadata(&metadata)?;
+    let path = PathBuf::from("/proc/self/fd")
+        .join(directory.as_raw_fd().to_string())
+        .join(name);
+    match options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => {
             verify_opened(&file)?;
             Ok(file)
         }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => reopen_private_lock(&path),
         Err(error) => Err(error),
     }
 }

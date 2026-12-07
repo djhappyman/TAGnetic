@@ -2,7 +2,16 @@
 // existing edit ledger remains the publication source; this module owns no writes.
 import { edits, diffByPath, trackAt, tracks } from './state.js';
 let subject = null;
-const rawFields = new Map();
+let rawFields = new Map();
+export function parkRawFields() {
+  const snapshot = { subject, rawFields };
+  subject = null;
+  rawFields = new Map();
+  return snapshot;
+}
+export function restoreRawFields(snapshot) {
+  ({ subject, rawFields } = snapshot);
+}
 export function presentRawField(path, field, value, valid = true) {
   if (subject !== tracks) { rawFields.clear(); subject = tracks; }
   if (!rawFields.has(path)) rawFields.set(path, new Map());

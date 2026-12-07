@@ -8,6 +8,8 @@
 import { hooks } from "./hooks.js";
 import { embedCoverFromPath } from "./cover.js";
 import { invoke } from "./invoke.js";
+import { toast } from "./dom.js";
+import { isRemoteWorkspaceActive } from "./workspace-source.js";
 
 // ---- drag-and-drop onto the window to open folders/files (#127) ----
 // Tauri v2 intercepts OS file drops (dragDropEnabled) and re-emits them as
@@ -15,7 +17,7 @@ import { invoke } from "./invoke.js";
 // HTML5 file DnD (which the webview suppresses). Enter/over/leave toggle the
 // drop-cue overlay; the drop hands the paths to the backend resolver.
 function showDropCue(on) {
-  document.body.classList.toggle("drag-active", on);
+  document.body.classList.toggle("drag-active", on && !isRemoteWorkspaceActive());
 }
 
 function isImagePath(p) {
@@ -30,6 +32,10 @@ function isImagePath(p) {
     event.listen("tauri://drag-leave", () => showDropCue(false));
     event.listen("tauri://drag-drop", (e) => {
       showDropCue(false);
+      if (isRemoteWorkspaceActive()) {
+        if (e?.payload?.paths?.length) toast("Switch to Local before dropping files from this computer.", true);
+        return;
+      }
       const paths = (e && e.payload && e.payload.paths) || [];
       // A single dropped image has only one meaning — embed it as the cover of
       // the selection (#133). No position hit-test: an image can't be "opened"
@@ -58,6 +64,10 @@ function isImagePath(p) {
     if (e.target.closest("#cover-well")) return;
     e.preventDefault();
     showDropCue(false);
+    if (isRemoteWorkspaceActive()) {
+      toast("Switch to Local before dropping files from this computer.", true);
+      return;
+    }
     hooks.openDrop(Array.from(e.dataTransfer.files).map((f) => f.name));
   });
 })();
@@ -72,9 +82,14 @@ function isImagePath(p) {
 // before this listener exists; draining is what makes the two paths safe to
 // have both — whichever asks first gets the paths, and the other gets nothing.
 async function openHandedOverPaths() {
+  const receivedRemotely = isRemoteWorkspaceActive();
   try {
     const paths = await invoke("take_launch_paths");
     if (paths && paths.length) {
+      if (receivedRemotely || isRemoteWorkspaceActive()) {
+        toast("Switch to Local and open the files from this computer again.", true);
+        return false;
+      }
       await hooks.openDrop(paths);
       return true;
     }
