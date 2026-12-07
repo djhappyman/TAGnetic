@@ -19,7 +19,7 @@ use super::{
 };
 
 pub struct AgentControl {
-    service: Arc<Service>,
+    pub(crate) service: Arc<Service>,
     profile: PathBuf,
     host: tauri::async_runtime::Mutex<Option<tagrex_mcp::HostHandle>>,
     view_preferences: std::sync::Mutex<Value>,
@@ -42,7 +42,18 @@ fn shell_error(error: impl std::fmt::Display) -> ErrorDto {
     ErrorDto::plain(error.to_string())
 }
 
-fn trusted_window(window: &tauri::WebviewWindow) -> Result<(), ErrorDto> {
+fn connector_path() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+    {
+        return Ok(path);
+    }
+    std::env::current_exe()
+}
+
+pub(crate) fn trusted_window(window: &tauri::WebviewWindow) -> Result<(), ErrorDto> {
     if window.label() != "main" {
         return Err(shell_error(
             "Agent connections can only be managed from the main application window.",
@@ -192,6 +203,7 @@ impl DesktopBackend for DesktopActions {
     fn call(&self, action: &str, args: Value) -> Result<Value, ServiceError> {
         let player = self.app.state::<tagrex_player::Player>();
         match action {
+            "open_folders" => super::mcp_folders::call(&self.app, args),
             "ssh.workspace" => {
                 let sessions = self.app.state::<RemoteSessions>();
                 let principal_id = args["principal_id"].as_str().ok_or_else(|| {
@@ -507,11 +519,13 @@ pub fn install(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>>
     });
     service.set_settings_backend(settings.clone())?;
     service.set_desktop_backend(Arc::new(DesktopActions { app: app.clone() }))?;
+    service.require_desktop_open_folders();
     let handle = app.clone();
     service.set_event_sink(Arc::new(move |name, value| {
         let _ = handle.emit("tagrex://agent-event", json!({"kind":name,"data":value}));
     }))?;
     let enabled = service.enabled()?;
+    app.manage(super::mcp_folders::OpenFolders::default());
     app.manage(AgentControl {
         service,
         profile,
@@ -582,7 +596,7 @@ pub async fn mcp_status(
             "clients":clients,"drafts":drafts,
             "operations":service.operations().map_err(shell_error)?,"analysis":service.analysis_jobs().map_err(shell_error)?,
             "recovery":recovery,"ssh_workspace":ssh_workspace,
-            "profile":profile,"executable":std::env::current_exe().map_err(shell_error)?}),
+            "profile":profile,"executable":connector_path().map_err(shell_error)?}),
         )
     })
     .await
@@ -605,12 +619,39 @@ pub async fn mcp_agent_status(
         .as_ref()
         .map(tagrex_mcp::HostHandle::activity)
         .unwrap_or_else(|| json!({"connections":[],"work":[]}));
+    if let Some(connections) = status["connections"]
+        .as_array_mut()
+        .filter(|rows| !rows.is_empty())
+    {
+        let names = control
+            .service
+            .open_folder_client_names()
+            .map_err(shell_error)?;
+        for connection in connections {
+            if let Some(name) = connection["principal"]
+                .as_str()
+                .and_then(|id| names.get(id))
+            {
+                connection["label"] = json!(name);
+            }
+        }
+    }
     status["enabled"] = json!(host.is_some());
     status["can_reconnect"] = json!(control.service.has_agent_pairing().map_err(shell_error)?);
     let mut work = control.service.agent_work_status().map_err(shell_error)?;
     if let Some(host) = host.as_ref() {
         if let Some(writes) = work["writes"].as_array_mut() {
             host.annotate_writes(writes);
+        }
+    }
+    if let (Some(folders), Some(jobs)) = (
+        app.try_state::<crate::mcp_folders::OpenFolders>(),
+        status["work"].as_array_mut(),
+    ) {
+        for job in jobs {
+            job["folder"] = json!(job["folder"]
+                .as_str()
+                .and_then(|id| folders.activity_label(id)));
         }
     }
     status["writes"] = work["writes"].clone();
@@ -720,7 +761,7 @@ pub async fn mcp_pair_client(
     let service = control.service.clone();
     let profile = control.profile.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let executable = std::env::current_exe().map_err(shell_error)?;
+        let executable = connector_path().map_err(shell_error)?;
         let dir = profile.join("mcp").join("credentials");
         tagrex_service::private_storage::ensure_private_dir(&dir).map_err(shell_error)?;
         let paired = service.pair_client(label, grant).map_err(shell_error)?;
@@ -742,6 +783,64 @@ pub async fn mcp_pair_client(
             json!({"principal_id":paired.principal_id,"credential_file":file,
             "profile":profile,"executable":executable}),
         )
+    })
+    .await
+    .map_err(shell_error)?
+}
+
+#[tauri::command]
+pub async fn mcp_pairing_configuration(
+    window: tauri::WebviewWindow,
+    control: State<'_, AgentControl>,
+    principal_id: String,
+) -> Result<Value, ErrorDto> {
+    trusted_window(&window)?;
+    let clients = control.service.list_clients().map_err(shell_error)?;
+    let known = clients["clients"].as_array().is_some_and(|clients| {
+        clients.iter().any(|client| {
+            client["id"].as_str() == Some(&principal_id)
+                && client["revoked"].as_bool() == Some(false)
+        })
+    });
+    if !known {
+        return Err(shell_error("That pairing is unavailable."));
+    }
+    let profile = &control.profile;
+    let file = profile
+        .join("mcp")
+        .join("credentials")
+        .join(format!("{principal_id}.token"));
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err(shell_error(
+            "That pairing’s credential is missing. Connect the agent again.",
+        ));
+    }
+    control
+        .service
+        .repair_desktop_pairing(&principal_id)
+        .map_err(shell_error)?;
+    Ok(
+        json!({"principal_id":principal_id,"credential_file":file,"profile":profile,
+        "executable":connector_path().map_err(shell_error)?}),
+    )
+}
+
+#[tauri::command]
+pub async fn mcp_rename_pairing(
+    window: tauri::WebviewWindow,
+    control: State<'_, AgentControl>,
+    principal_id: String,
+    label: String,
+) -> Result<(), ErrorDto> {
+    trusted_window(&window)?;
+    let service = control.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        service
+            .rename_open_folder_client(&principal_id, &label)
+            .map_err(shell_error)
     })
     .await
     .map_err(shell_error)?
@@ -937,6 +1036,7 @@ pub async fn mcp_publish_shared_intents(
     paths: Option<Vec<String>>,
     recompute: Option<bool>,
     session: Option<String>,
+    folder_origins: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<tagrex_service::StageIntentOutcome, ErrorDto> {
     trusted_window(&window)?;
     let service = control.service.clone();
@@ -957,7 +1057,7 @@ pub async fn mcp_publish_shared_intents(
                 ));
             }
             service
-                .publish_human_intents_request(request)
+                .publish_human_intents_in_folders(request, folder_origins.unwrap_or_default())
                 .map_err(shell_error)
         })
         .await
@@ -970,12 +1070,18 @@ pub async fn mcp_publish_shared_stage(
     plan: Option<tagrex_commands::PlanDto>,
     expected_revision: u64,
     touched: Vec<tagrex_service::StageFieldRef>,
+    folder_origins: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<tagrex_service::SharedStageSnapshot, ErrorDto> {
     trusted_window(&window)?;
     let service = control.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
         service
-            .publish_manual_plan_with_intents(plan, expected_revision, touched)
+            .publish_manual_plan_in_folders(
+                plan,
+                expected_revision,
+                touched,
+                folder_origins.unwrap_or_default(),
+            )
             .map_err(shell_error)
     })
     .await

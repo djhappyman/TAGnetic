@@ -376,6 +376,7 @@ fn dispatch(library: &mut Library, ready: &mut bool, request: Request) -> Result
             "track.artwork",
             "track.artwork_summary",
             "workspace.supported",
+            "workspace.folder_tools",
             "settings.file_preferences",
         ];
         capabilities.extend(["media.open", "media.read", "media.close"]);
@@ -392,6 +393,7 @@ fn dispatch(library: &mut Library, ready: &mut bool, request: Request) -> Result
             capabilities.extend([
                 "workspace.call",
                 "workspace.agent_stage",
+                "workspace.open_folders",
                 "workspace.transfer",
                 "workspace.folder_artwork",
                 "workspace.export_scopes",

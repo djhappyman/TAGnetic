@@ -41,9 +41,21 @@ impl Service {
                 .map(|asset| asset.cover.clone())
                 .ok_or_else(missing_handle)?
         };
+        let keep_dimensions = flag(args, "keep_dimensions");
         if mode == "replace_all" {
-            return Ok(app.preview_cover_set(paths, &[cover])?);
+            return if keep_dimensions {
+                Ok(app.preview_exact_cover_set(paths, &[cover])?)
+            } else {
+                Ok(app.preview_cover_set(paths, &[cover])?)
+            };
         }
+        let prepare = |paths: &[PathBuf]| {
+            if keep_dimensions {
+                app.preview_exact_cover_embed(paths, &cover)
+            } else {
+                app.preview_cover_embed(paths, &cover)
+            }
+        };
         let has_prior_artwork = previous.is_some_and(|plan| {
             plan.changes.iter().any(|change| {
                 change.cover_change.is_some()
@@ -51,14 +63,14 @@ impl Service {
             })
         });
         if mode == "native" && !has_prior_artwork {
-            return Ok(app.preview_cover_embed(paths, &cover)?);
+            return Ok(prepare(paths)?);
         }
 
         let mut combined: Option<PlanDto> = None;
         for path in paths {
             // This producer prepares only the incoming image with the app's
             // resize policy, leaving existing Back/Other bytes untouched.
-            let mut next = app.preview_cover_embed(std::slice::from_ref(path), &cover)?;
+            let mut next = prepare(std::slice::from_ref(path))?;
             let saved = match next.changes.first().and_then(|c| c.cover_change.as_ref()) {
                 Some(change) => change
                     .old

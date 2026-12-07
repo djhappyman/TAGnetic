@@ -6876,3 +6876,16 @@ button.release-cover[aria-busy="true"] { opacity: 0.55; cursor: progress; }
 
 @media (prefers-reduced-motion: reduce) {
 }
+
+#open-folders-menu button {
+  display: block;
+  width: 100%;
+  text-align: start;
+}
+#staging-author {
+  color: var(--ink);
+  background: var(--field);
+  border: 0;
+  border-radius: var(--input-radius);
+  padding: 4px 8px;
+}

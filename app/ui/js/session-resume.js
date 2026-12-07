@@ -20,6 +20,15 @@ export function normalizeSession(value) {
   try { conditions = normalizeConditions(value.conditions); queryRoot=value.queryRoot?normalizeRoot(value.queryRoot):null; } catch { return null; }
   return {
     version: 1, root,
+    ...(Array.isArray(value.folderTabs) ? {
+      folderTabs: value.folderTabs.map(tab => ({
+        path: text(tab?.path, 4096),
+        added: paths(tab?.added),
+        origins: Array.isArray(tab?.origins) ? tab.origins.filter(pair => Array.isArray(pair) &&
+          text(pair[0], 4096) && typeof pair[1] === 'string' && /^[a-f0-9-]{7,64}$/.test(pair[1])) : [],
+      })),
+      activeFolderTab: Number.isSafeInteger(value.activeFolderTab) ? value.activeFolderTab : 0,
+    } : {}),
     conditions, conditionMode: value.conditionMode === "any" ? "any" : "all",
     ...(queryRoot ? { queryRoot, commandMode: value.commandMode === 'duplicates' ? 'duplicates' : 'search', duplicateKind: ['exact','same_audio','likely'].includes(value.duplicateKind) ? value.duplicateKind : 'exact' } : {}),
     mode: modes.has(value.mode) ? value.mode : 'tagger',

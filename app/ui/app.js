@@ -299,7 +299,7 @@ function emptyFolderTab() {
 
 function trackInFolderView(track) {
   const view = activeFolderView;
-  return !view || view.path === openedRoot || Boolean(view.path &&
+  return !view || Boolean(dropFolders && view.id === 'files-tab') || Boolean(view.path &&
     (isWithinFolder(track.path, view.path, PLATFORM === 'win') ||
       view.added.some(folder => isWithinFolder(track.path, folder, PLATFORM === 'win'))));
 }
@@ -358,6 +358,11 @@ function syncFileView() {
   }
   el('staged-tab').setAttribute('aria-selected', String(stagedView));
   el('staged-tab').tabIndex = stagedView ? 0 : -1;
+  if (!stagedView) {
+    stagedAuthor = '';
+    const select = el('staging-author');
+    if (select) select.hidden = true;
+  }
   if (changingTab) {
     const next = el(visibleId);
     if (!stagedView) next?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -394,6 +399,8 @@ function sessionStorage() { try { return localStorage; } catch { return null; } 
 function sessionSnapshot() {
   return {
     version: 1, root: resumableRoot,
+    folderTabs:[...folderViews.values()].map(savedFolderTab),
+    activeFolderTab:[...folderViews.values()].indexOf(activeFolderView),
     mode: currentMode,
     subtab: document.querySelector('.subtab-panel:not([hidden])')?.id.replace('subtab-', ''),
     filter: filterText, queryRoot: filterRoot, commandMode, duplicateKind, conditions: [], conditionMode: filterConditionMode,
@@ -1314,13 +1321,13 @@ function buildViewModel(preparedFilter = null) {
     if (inFolder) folderViewCount += 1;
     const matches = preparedFilter ? preparedFilter.has(track.path) : matchesFilter(track);
     if (inFolder && matches) matchingTrackCount += 1;
-    if (stagedView) return !!diffByPath?.has(track.path); // every pending file, regardless of the Files filter
+    if (stagedView) return !!diffByPath?.has(track.path) && stagedAuthorMatches(track.path);
     return inFolder && matches;
   });
   if (stagedView && remoteWorkspace && diffByPath) {
     const present = new Set(visible.map(track => track.path));
     for (const [path, change] of diffByPath) {
-      if (present.has(path)) continue;
+      if (present.has(path) || !stagedAuthorMatches(path)) continue;
       // Review includes rows from other folder tabs even while fresh metadata
       // is arriving. The old values in the plan are the saved review baseline.
       visible.push(remoteWorkspace.stageRows?.get(path) || {
@@ -2097,13 +2104,13 @@ document.addEventListener('tagrex:working-fields', event => {
   if (nativeLiveFields && sharedStageSync) {
     const entries = event.detail.map(({path,field}) => ({path,field,value:workingField(path,field).value}));
     applyBtn.disabled = true;
-    void sharedStageSync.intents(entries, liveIntentOptions()).then(() => updateDiffBar());
+    void sharedStageSync.intents(entries, {...liveIntentOptions(),folderOrigins:humanFolderOrigins(entries)}).then(() => updateDiffBar());
   }
 });
 document.addEventListener('tagrex:native-recompute', event => {
   if (!sharedStageSync) return;
   applyBtn.disabled=true;
-  void sharedStageSync.intents(event.detail.entries,event.detail.options).then(()=>updateDiffBar());
+  void sharedStageSync.intents(event.detail.entries,{...event.detail.options,folderOrigins:humanFolderOrigins(event.detail.entries)}).then(()=>updateDiffBar());
 });
 
 function onCellEdit(td) {
@@ -2309,7 +2316,10 @@ function exitDiffState() {
   syncFileView();
   el("diff-actionbar").hidden = false; updateDiffBar();
   closePlanReport(); // a report about this plan goes with it (#562)
-  if (stagedView) renderTracks({ preserveDuplicateRows: true });
+  if (stagedView) {
+    renderTracks({ preserveDuplicateRows: true });
+    void refreshStageAuthors();
+  }
   else patchMountedFields();
   refreshGenerator();
   updateRefreshButton(); // the re-read is reachable again (#212)
@@ -2615,6 +2625,8 @@ function renderRootDisplay() {
   const name = display.querySelector(".path-name");
   const path = activeFolderPath();
   const primaryPath = folderViews.get('files-tab')?.path ?? openedRoot;
+  const manage = el('open-folders-button');
+  if (manage) manage.hidden = !activeFolderView?.path;
   el('files-tab-label').textContent = primaryPath ? (remoteWorkspace ? remoteLeaf(primaryPath) : folderName(primaryPath)) : msg('staging.files');
   if (!path) {
     parent.textContent = "";
@@ -2796,6 +2808,7 @@ async function openLibrary(options = {}) {
     toast(msg("app.enterPath"), true);
     return;
   }
+  if (!options.restore && !options.tab && !await approveFolderRemovals([...folderViews.values()])) return;
   invalidateBpm();
   flushSessionView();
   const version = ++openVersion;
@@ -2883,6 +2896,25 @@ async function afterOpen(label, version = openVersion, savedView = null, tab = n
   // so they are handed to it again (#48).
   await pushFieldLocks();
   if (version !== openVersion) return;
+  if (savedView?.folderTabs?.length) {
+    const restored = [];
+    for (const [index, saved] of savedView.folderTabs.entries()) {
+      const admit = async path => {
+        if (!path || path === label) return path;
+        try { return await invoke('add_library_folder', {folder:path}); }
+        catch { return ''; }
+      };
+      const path = await admit(saved.path);
+      const added = (await Promise.all(saved.added.map(admit))).filter(Boolean);
+      if (version !== openVersion) return;
+      restored.push({id:index ? `folder-tab-${++nextFolderTabId}` : 'files-tab',path,added,snapshot:null});
+      loadFolderOrigins(restored.at(-1), saved);
+    }
+    folderViews.clear();
+    for (const view of restored) folderViews.set(view.id, view);
+    activeFolderView = restored[savedView.activeFolderTab] ?? restored[0];
+    renderFolderTabs();
+  }
   const loadedTracks = await invoke("list_tracks", {});
   if (version !== openVersion) return;
   folderSortOrders.clear();
@@ -2977,6 +3009,10 @@ async function afterOpen(label, version = openVersion, savedView = null, tab = n
   } else {
     toast(opened);
   }
+  if (savedView && TAURI && await syncAgentOpenFolders()) {
+    try { await invoke('mcp_restore_local_stage', {}); }
+    catch (error) { toast(String(error), true); }
+  }
   void sharedStageSync?.refresh();
 }
 
@@ -2985,6 +3021,7 @@ async function afterOpen(label, version = openVersion, savedView = null, tab = n
 // drives the table's drop-origin grouping, and is null for library mode.
 async function openDrop(paths, options = {}) {
   if (isRemoteWorkspaceActive() || !paths?.length) return;
+  if (!options.restore && !await approveFolderRemovals([...folderViews.values()])) return;
   invalidateBpm();
   flushSessionView();
   const version = ++openVersion;
@@ -3792,6 +3829,193 @@ function resetFolderViews(path, fileSet) {
   renderFolderTabs();
 }
 
+const openFolderHandles = new WeakMap();
+const newFolderToken = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16)).join('-');
+function savedFolderTab(view) {
+  return {path:view.path, added:view.added, origins:[...(view.stageOrigins ?? new Map())]};
+}
+function loadFolderOrigins(view, saved) {
+  view.stageOrigins = new Map((saved?.origins ?? []).filter(pair =>
+    Array.isArray(pair) && [view.path, ...view.added].includes(pair[0]) &&
+    typeof pair[1] === 'string' && /^[a-f0-9-]{7,64}$/.test(pair[1])));
+}
+let folderSyncQueue = Promise.resolve(false);
+let folderSyncPayload = '';
+let folderNativeSyncUsed = false;
+let folderClosePending = false;
+
+let stagedAuthor = '';
+let stagedAuthors = {};
+let authorRefresh = 0;
+let authorContext;
+
+async function refreshStageAuthors() {
+  const select = el('staging-author');
+  if (!select) return;
+  if (!stagedView || !TAURI) { select.hidden = true; return; }
+  const remote = remoteWorkspace;
+  if (authorContext !== remote) {
+    authorContext = remote;
+    stagedAuthor = '';
+    stagedAuthors = {};
+  }
+  const request = ++authorRefresh;
+  try {
+    const authors = await invoke('mcp_open_folder_authors', {
+      connectionId:remote?.source.connectionId ?? null,
+      roots:remote?.stage?.roots() ?? [],
+    });
+    if (request !== authorRefresh || remote !== remoteWorkspace || !stagedView) return;
+    stagedAuthors = authors;
+    const names = [...new Set(Object.values(authors).flat())].sort();
+    if (!names.includes(stagedAuthor)) stagedAuthor = '';
+    select.replaceChildren(new Option('All authors', ''), ...names.map(name => new Option(name === 'You' ? 'Mine' : name, name)));
+    select.value = stagedAuthor;
+    select.hidden = names.length < 2;
+    if (stagedAuthor) renderTracks();
+  } catch { select.hidden = true; }
+}
+
+function stagedAuthorMatches(path) {
+  return !stagedAuthor || authorContext !== remoteWorkspace || stagedAuthors[path]?.includes(stagedAuthor);
+}
+
+function scopedFolders(view, paths = [view.path, ...view.added], remote = remoteWorkspace) {
+  let handles = openFolderHandles.get(view);
+  if (!handles) openFolderHandles.set(view, handles = new Map());
+  return [...new Set(paths.filter(Boolean))].map(path => {
+    const key = JSON.stringify([remote?.source.connectionId ?? null, path]);
+    if (!handles.has(key)) handles.set(key, newFolderToken());
+    if (!view.stageOrigins) view.stageOrigins = new Map();
+    if (!view.stageOrigins.has(path)) view.stageOrigins.set(path, newFolderToken());
+    return {id:handles.get(key), origin:view.stageOrigins.get(path), path, connectionId:remote?.source.connectionId ?? null,
+      source:remote?.source.profile.name ?? 'Local'};
+  });
+}
+
+document.addEventListener('tagrex:agent-quit', event => {
+  const request = event.detail;
+  const plan = remoteWorkspace ? localWorkspaceView?.data.previewPlan : previewPlan;
+  const remotePlans = [...remoteWorkspaces.values()].map(workspace => workspace.stageSnapshot?.plan);
+  request.files = (plan?.changes.length ?? 0) + remotePlans.reduce((total, stage) => total + (stage?.changes.length ?? 0), 0);
+  request.prepare = async keep => {
+    if (applying || undoing) throw new Error('Finish writing changes before quitting.');
+    await sharedStageSync?.flush();
+    await Promise.all([...remoteWorkspaces.values()].filter(workspace => workspace.online).map(workspace => workspace.stage?.flush()));
+    if (!await syncAgentOpenFolders()) return;
+    if (keep) {
+      if (localWorkspaceView) {
+        const previous = readSession(sessionStorage()) || {version:1};
+        saveSession(sessionStorage(), {...previous, root:localWorkspaceView.openedRoot,
+          folderTabs:localWorkspaceView.tabs.map(([,view]) => savedFolderTab(view)),
+          activeFolderTab:localWorkspaceView.tabs.findIndex(([,view]) => view === localWorkspaceView.active)});
+      } else {
+        flushSessionView();
+      }
+      if (remoteWorkspace) saveRemoteFolders();
+    } else {
+      const ids = desktopOpenFolders().map(folder => folder.id);
+      const summary = await invoke('mcp_close_open_folders', {ids, revisions:null});
+      await invoke('mcp_close_open_folders', {ids, revisions:summary.revisions, expectedWorking:summary.working});
+    }
+    await invoke('mcp_keep_local_stage', {});
+  };
+});
+
+function humanFolderOrigins(entries) {
+  if (!activeFolderView?.path) return {};
+  const scopes = scopedFolders(activeFolderView).sort((a,b) => b.path.length - a.path.length);
+  const windows = remoteWorkspace ? scopes.some(scope => /^[A-Za-z]:|^\/\//.test(scope.path)) : PLATFORM === 'win';
+  return Object.fromEntries(entries.flatMap(entry => {
+    const scope = scopes.find(scope => isWithinFolder(entry.path, scope.path, windows));
+    return scope ? [[entry.path, scope.origin]] : [];
+  }));
+}
+
+function editRemoteScoped(entries) {
+  if (!remoteWorkspace) return;
+  const origins = remoteWorkspace.source.hello.capabilities.includes('workspace.open_folders')
+    ? humanFolderOrigins(entries) : {};
+  remoteWorkspace.stage.edit(entries.map(entry => ({...entry, folderOrigin:origins[entry.path]})));
+}
+
+function desktopOpenFolders() {
+  const result = [...folderViews.values()].flatMap(view => scopedFolders(view));
+  if (localWorkspaceView) {
+    for (const [,view] of localWorkspaceView.tabs) result.push(...scopedFolders(view, undefined, null));
+  }
+  for (const remote of remoteWorkspaces.values()) {
+    if (remote === remoteWorkspace) continue;
+    for (const [,view] of remote.parked?.tabs ?? []) result.push(...scopedFolders(view, undefined, remote));
+  }
+  return result;
+}
+
+function syncAgentOpenFolders() {
+  if (!TAURI) return folderSyncQueue;
+  const folders = desktopOpenFolders();
+  const stagingRoots = Object.fromEntries([...remoteWorkspaces].map(([id, remote]) =>
+    [id, remote.stage?.roots() ?? []]));
+  const payload = JSON.stringify({folders, stagingRoots});
+  if (payload === folderSyncPayload) return folderSyncQueue;
+  folderSyncPayload = payload;
+  folderSyncQueue = folderSyncQueue.then(async () => {
+    try {
+      await invoke('mcp_sync_open_folders', {folders, stagingRoots});
+      folderNativeSyncUsed = true;
+      return true;
+    } catch (failure) {
+      if (folderSyncPayload === payload) folderSyncPayload = '';
+      // Allow development fixtures and an older desktop to keep their existing
+      // library controls while they lack the new native command.
+      if (/not found|unknown|unexpected|unsupported|unmocked/i.test(String(failure))) return false;
+      toast(String(failure), true);
+      return false;
+    }
+  });
+  return folderSyncQueue;
+}
+
+function approveFolderRemoval(view, paths = [view.path, ...view.added]) {
+  return approveFolderRemovals([view], paths);
+}
+
+async function approveFolderRemovals(views, paths) {
+  const entries = views.flatMap(view => scopedFolders(view, paths));
+  if (!entries.length) return true;
+  if (applying || undoing) {
+    toast('Finish writing changes before closing a folder.', true);
+    return false;
+  }
+  if (!await syncAgentOpenFolders()) return !TAURI || !folderNativeSyncUsed;
+  const ids = entries.map(entry => entry.id);
+  const remote = remoteWorkspace;
+  try {
+    if (remote?.online) await remote.stage?.flush();
+    else if (!remote) await sharedStageSync?.flush();
+    const summary = await invoke('mcp_close_open_folders', {ids, revisions:null});
+    const details = [];
+    if (summary.working.length) details.push(
+      `${summary.working.join(', ')} ${summary.working.length === 1 ? 'is' : 'are'} working here. Closing stops that work and revokes access.`);
+    if (summary.files) details.push(
+      `${summary.files} ${summary.files === 1 ? 'file has' : 'files have'} unapplied changes from ${summary.authors.join(', ')}. Closing discards these changes.`);
+    if (details.length && !await confirmDialog(views.length > 1 ? 'Close these folders?' : 'Close this folder?', summary.files ? 'Discard changes and close' : 'Stop work and close', {
+      detail:details.join(' '), danger:true, cancelLabel:'Keep folder open',
+    })) return false;
+    if (applying || undoing || remote !== remoteWorkspace || views.some(view => folderViews.get(view.id) !== view)) return false;
+    await invoke('mcp_close_open_folders', {ids, revisions:summary.revisions, expectedWorking:summary.working});
+    for (const view of views) {
+      const handles = openFolderHandles.get(view);
+      for (const [key, id] of handles ?? []) if (ids.includes(id)) handles.delete(key);
+      for (const path of paths ?? [view.path, ...view.added]) view.stageOrigins?.delete(path);
+    }
+    return true;
+  } catch (failure) {
+    toast(String(failure), true);
+    return false;
+  }
+}
+
 function renderFolderTabs() {
   const original = el('files-tab');
   original.hidden = !folderViews.has(original.id);
@@ -3848,6 +4072,7 @@ function renderFolderTabs() {
     close.setAttribute('aria-label', close.title);
   }
   syncFileView();
+  void syncAgentOpenFolders();
 }
 
 function revealFolderTab(view) {
@@ -3987,7 +4212,7 @@ function saveRemoteFolders() {
   if (!remoteWorkspace) return;
   try {
     localStorage.setItem(remoteFolderPreferenceKey(remoteWorkspace.source.profile), JSON.stringify({
-      tabs: [...folderViews.values()].map(view => ({path:view.path, added:view.added})),
+      tabs: [...folderViews.values()].map(savedFolderTab),
       active: [...folderViews.values()].indexOf(activeFolderView),
       recent: remoteWorkspace.recent,
       workspace: remoteWorkspace.stage?.root ?? remoteWorkspace.workspaceFolder,
@@ -4050,8 +4275,10 @@ function publishAgentWorkspace(remote = remoteWorkspace) {
 
 window.__TAURI__?.event?.listen('tagrex://remote-agent-stage-changed', ({ payload }) => {
   const remote = remoteWorkspaces.get(payload.connectionId);
-  if (remote?.online && remote.stage?.roots().includes(payload.root)) {
-    void remote.stage.refresh(payload.root).catch(error => { if (remote === remoteWorkspace) remoteStageError(error); });
+  if (remote?.online && remote.stage) {
+    void remote.stage.refreshAgentStage(payload.root).catch(error => {
+      if (remote === remoteWorkspace) remoteStageError(error);
+    });
   }
 }).catch(() => {});
 
@@ -4063,6 +4290,7 @@ function attachRemoteStage(remote, folder = remote.workspaceFolder) {
     remote.editorReady = remote.stage?.ready();
     const changed = remote.stageSnapshot !== snapshot;
     remote.stageSnapshot = snapshot;
+    void syncAgentOpenFolders();
     remote.stageHistory = history;
     if (remote !== remoteWorkspace) return;
     if (previewPlan !== snapshot.plan) {
@@ -4082,6 +4310,7 @@ function attachRemoteStage(remote, folder = remote.workspaceFolder) {
   if (stage) {
     remote.workspaceFolder = folder;
     remote.workspaceRoots = stage.roots();
+    void syncAgentOpenFolders();
     void stage.refresh().catch(error => { if (remote === remoteWorkspace) remoteStageError(error); });
   }
 }
@@ -4328,6 +4557,7 @@ function showWorkspaceSource(source, adapter) {
     const path = allowed(tab?.path) ? tab.path : '';
     const view = index ? addFolderView(path) : addFolderView(path, 'files-tab');
     if (path && Array.isArray(tab.added)) view.added = tab.added.filter(allowed);
+    loadFolderOrigins(view, tab);
   });
   el('root-recent').hidden = !recent.length;
   activeFolderView = [...folderViews.values()][saved.active] || folderViews.values().next().value;
@@ -4337,7 +4567,7 @@ function showWorkspaceSource(source, adapter) {
   updateDiffBar();
 }
 
-function pickRemoteFolder(connectionId, path, append) {
+async function pickRemoteFolder(connectionId, path, append) {
   const remote = remoteWorkspace;
   if (remote?.source.connectionId !== connectionId || !remote.online || stagedView) return;
   if (!isApprovedRemoteFolder(remote.source, path)) {
@@ -4356,6 +4586,8 @@ function pickRemoteFolder(connectionId, path, append) {
     const cached = remote.cache.get(view);
     if (cached) cached.complete = false;
   } else if (view.path !== path) {
+    if (view.path && !await approveFolderRemoval(view)) return;
+    if (remote !== remoteWorkspace || view !== activeFolderView) return;
     view.path = path;
     view.added = [];
     view.snapshot = null;
@@ -4539,17 +4771,46 @@ function updateRemoteNativeSearch(query) {
   }, 100);
 }
 
-function closeFolderView(view) {
-  if (!view || folderViewSwitchBlocked() || view.id === 'files-tab') return;
-  const tabs = [...folderViews.values()];
-  const index = tabs.indexOf(view);
-  if (view === activeFolderView && !activateFolderView(tabs[index + 1] || tabs[index - 1])) return;
-  folderViews.delete(view.id);
-  if (remoteWorkspace) { remoteWorkspace.cache.delete(view); saveRemoteFolders(); }
-  if (view.path) closedFolderViews.push(view);
-  if (closedFolderViews.length > 24) closedFolderViews.shift();
-  renderFolderTabs();
-  el(stagedView ? 'staged-tab' : activeFolderView.id)?.focus({ preventScroll: true });
+async function closeFolderView(view) {
+  if (!view || folderClosePending || folderViewSwitchBlocked() || !view.path && view.id === 'files-tab') return;
+  folderClosePending = true;
+  try {
+    if (!await approveFolderRemoval(view)) return;
+    const tabs = [...folderViews.values()];
+    const index = tabs.indexOf(view);
+    folderViews.delete(view.id);
+    if (remoteWorkspace) remoteWorkspace.cache.delete(view);
+    if (view.path) closedFolderViews.push(view);
+    if (closedFolderViews.length > 24) closedFolderViews.shift();
+    if (!folderViews.size) addFolderView('', 'files-tab');
+    if (view === activeFolderView) {
+      const next = tabs[index + 1] ?? tabs[index - 1] ?? folderViews.values().next().value;
+      activateFolderView(next);
+    }
+    if (remoteWorkspace) saveRemoteFolders();
+    renderFolderTabs();
+    el(stagedView ? 'staged-tab' : activeFolderView.id)?.focus({ preventScroll: true });
+  } finally {
+    folderClosePending = false;
+  }
+}
+
+async function removeAppendedFolder(view, path) {
+  if (folderClosePending || folderViewSwitchBlocked() || !view?.added.includes(path)) return;
+  folderClosePending = true;
+  try {
+    if (!await approveFolderRemoval(view, [path])) return;
+    view.added = view.added.filter(folder => folder !== path);
+    view.snapshot = captureFolderView();
+    if (remoteWorkspace) {
+      remoteWorkspace.cache.delete(view);
+      saveRemoteFolders();
+    }
+    renderFolderTabs();
+    displayFolderView(view);
+  } finally {
+    folderClosePending = false;
+  }
 }
 
 function folderTabIsScoped() {
@@ -4594,6 +4855,8 @@ async function loadFolderInTab(path, append) {
         focusFolderTab(existing);
         return;
       }
+      if (view.path && !await approveFolderRemoval(view)) return;
+      if (!current() || view !== activeFolderView) return;
       view.path = admitted;
       view.added = [];
       view.snapshot = null;
@@ -4619,9 +4882,13 @@ el('files-tab').addEventListener('click', () => {
   if (root) activateFolderView(root);
   else setFileView(false);
 });
-el('staged-tab').addEventListener('click', () => setFileView(true));
+el('staged-tab').addEventListener('click', () => { setFileView(true); void refreshStageAuthors(); });
+el('staging-author')?.addEventListener('change', event => {
+  stagedAuthor = event.currentTarget.value;
+  renderTracks();
+});
 folderTabAdd.addEventListener('click', () => {
-  if (folderTabPending || folderViewSwitchBlocked()) return;
+  if (folderTabPending || folderClosePending || folderViewSwitchBlocked()) return;
   if (!document.dispatchEvent(new CustomEvent('tagrex:request-folder-tab', { cancelable: true }))) return;
   if (!folderViews.size) activeFolderView = addFolderView('', 'files-tab');
   const view = addFolderView('');
@@ -4635,7 +4902,7 @@ folderTabStrip.parentElement.addEventListener('keydown', event => {
   if (!current || folderViewSwitchBlocked()) return;
   if (event.key === 'Delete') {
     const view = [...folderViews.values()].find(candidate => candidate.id === current.id);
-    if (view?.id !== 'files-tab' && view) {
+    if (view && (view.path || view.id !== 'files-tab')) {
       event.preventDefault();
       closeFolderView(view);
     }
@@ -4672,15 +4939,8 @@ function folderCommandBlocked() {
   }
   return false;
 }
-async function addFolderToList(root) {
-  if (folderCommandBlocked()) return;
-  const savedView = sessionSnapshot();
-  const existingPaths = tracks.map(track => track.path);
-  const paths = [...new Set([...existingPaths, cleanPastedPath(root)])];
-  if (!paths.at(-1)) return;
-  ribbonFolderBusy = true;
-  try { await openDrop(paths, { restore: savedView }); }
-  finally { ribbonFolderBusy = false; typedFolderAction = 'open'; }
+function addFolderToList(root) {
+  return loadFolderInTab(root, true);
 }
 function launchAudioTools(mode, paths, opener) {
   if (isWorkspaceSourceSwitching()) return;
@@ -5134,6 +5394,47 @@ el("lib-action").addEventListener("click", () =>
   libraryIsDirty() ? openTypedFolder() : browseForFolder()
 );
 el("lib-refresh").addEventListener("click", () => refreshLibrary());
+el('open-folders-button')?.addEventListener('click', async event => {
+  const button = event.currentTarget;
+  const view = activeFolderView;
+  if (!view?.path) return;
+  const panel = el('open-folders-menu');
+  if (!panel.hidden) { panel.hidden = true; button.setAttribute('aria-expanded', 'false'); return; }
+  panel.replaceChildren();
+  for (const path of [view.path, ...view.added]) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'file-menu-item';
+    row.textContent = `Close ${remoteWorkspace ? remoteLeaf(path) : folderName(path)}`;
+    row.title = path;
+    row.addEventListener('click', () => {
+      panel.hidden = true;
+      button.setAttribute('aria-expanded', 'false');
+      if (path === view.path) void closeFolderView(view);
+      else void removeAppendedFolder(view, path);
+    });
+    panel.append(row);
+  }
+  panel.hidden = false;
+  placeContextMenu(panel, button.getBoundingClientRect().left, button.getBoundingClientRect().bottom);
+  button.setAttribute('aria-expanded', 'true');
+  panel.firstElementChild?.focus();
+});
+document.addEventListener('pointerdown', event => {
+  const panel = el('open-folders-menu');
+  const button = el('open-folders-button');
+  if (panel && !panel.hidden && !panel.contains(event.target) && !button.contains(event.target)) {
+    panel.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+  }
+});
+el('open-folders-menu')?.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  event.currentTarget.hidden = true;
+  const button = el('open-folders-button');
+  button.setAttribute('aria-expanded', 'false');
+  button.focus();
+});
 el("root-display").addEventListener("click", editRootPath);
 el("root-recent").addEventListener("click", (e) => {
   e.stopPropagation();
@@ -6596,7 +6897,7 @@ async function stageSpreadsheetEdits(list, kind) {
   if (isWorkspaceSourceSwitching()) return;
   if (isRemoteWorkspaceActive()) {
     if (!canEditRemote()) return;
-    remoteWorkspace.stage.edit(list);
+    editRemoteScoped(list);
     await remoteWorkspace.stage.flush();
     return;
   }
@@ -6796,7 +7097,8 @@ if (TAURI) {
     if (clearingSharedStage) return;
     if (sharedStageSync) {
       sharedStageSync.touched(touchedFields());
-      void sharedStageSync.changed(event.detail, event.stageTouched || []);
+      void sharedStageSync.changed(event.detail, event.stageTouched || [],
+        humanFolderOrigins(event.detail?.changes ?? []));
     }
     else mirrorManualPlan(event.detail);
   });
@@ -6816,8 +7118,8 @@ if (TAURI) {
     sharedStageSync = createSharedStageSync({
       intents: live?.publish,
       read: live?.read || (() => invoke('mcp_shared_stage', {})),
-      publish: async (plan, expectedRevision, touched) => {
-        const value = await invoke('mcp_publish_shared_stage', { plan, expectedRevision, touched });
+      publish: async (plan, expectedRevision, touched, folderOrigins) => {
+        const value = await invoke('mcp_publish_shared_stage', { plan, expectedRevision, touched, folderOrigins });
         return live ? live.reconcile(value) : value;
       },
       clear: async expectedRevision => {
@@ -7054,7 +7356,7 @@ registerLocalWorkspace({
   showSource: showWorkspaceSource,
   remoteSource: () => remoteWorkspace?.online ? remoteWorkspace.source : null,
   canEditRemote,
-  stageRemoteTagEdits: edits => { if (canEditRemote()) remoteWorkspace.stage.edit(edits); },
+  stageRemoteTagEdits: edits => { if (canEditRemote()) editRemoteScoped(edits); },
   async prepareRemoteDraft(tool, args, isCurrent) {
     if (!canEditRemote()) throw new Error('This SSH workspace is read-only');
     const remote = remoteWorkspace;

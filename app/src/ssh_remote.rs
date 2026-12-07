@@ -685,6 +685,7 @@ struct Session {
     media: Option<media::Access>,
     file_preferences: Option<FilePreferenceSync>,
     agent_stage: bool,
+    open_folder_agents: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -1028,6 +1029,36 @@ impl RemoteSessions {
             .await
     }
 
+    pub(crate) fn available_open_folder(&self, connection_id: u32) -> bool {
+        self.session(connection_id)
+            .is_ok_and(|session| session.open_folder_agents && !*session.closed.borrow())
+    }
+
+    pub(crate) async fn open_folder_request(
+        &self,
+        connection_id: u32,
+        root: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, RemoteError> {
+        let session = self.session(connection_id)?;
+        if *session.closed.borrow() {
+            return Err(RemoteError::disconnected());
+        }
+        if !session.open_folder_agents && tool != "desktop.stage" {
+            return Err(RemoteError::new(
+                "remote.agent_helper_update",
+                AGENT_HELPER_UPDATE,
+            ));
+        }
+        session
+            .request(
+                "workspace.call",
+                json!({"root":root,"tool":tool,"args":args}),
+            )
+            .await
+    }
+
     pub(crate) fn invalidate_playback(&self) {
         let mut intent = self
             .playback_intent
@@ -1142,6 +1173,10 @@ impl RemoteSessions {
                 .capabilities
                 .iter()
                 .any(|capability| capability == AGENT_STAGE_CAPABILITY),
+            open_folder_agents: hello
+                .capabilities
+                .iter()
+                .any(|entry| entry == "workspace.open_folders"),
             media: media::METHODS
                 .iter()
                 .all(|method| media::has(&hello, method))
@@ -1534,6 +1569,7 @@ mod tests {
             media: None,
             file_preferences: None,
             agent_stage: false,
+            open_folder_agents: false,
             _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         };
         let rejection = session.request("browse", json!({})).await.unwrap_err();
@@ -1562,6 +1598,7 @@ mod tests {
             media: None,
             file_preferences: None,
             agent_stage: false,
+            open_folder_agents: false,
             _permit: permit,
         })
     }
@@ -1586,6 +1623,7 @@ mod tests {
             media: None,
             file_preferences: None,
             agent_stage: true,
+            open_folder_agents: false,
             _permit: sessions.admission.clone().try_acquire_owned().unwrap(),
         });
         let other_session =

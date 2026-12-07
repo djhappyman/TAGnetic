@@ -22,6 +22,8 @@ mod artwork_policy;
 mod catalog;
 mod domains;
 mod json_accounting;
+mod open_folders;
+pub use open_folders::{open_folder_tool, open_folder_tool_catalog, FolderEditOrigin};
 mod outputs;
 mod plans;
 pub mod private_storage;
@@ -205,10 +207,16 @@ impl Default for Grant {
 pub struct Principal {
     id: String,
     epoch: u64,
+    folder: Option<open_folders::FolderPrincipal>,
+    session_name: Option<String>,
 }
 impl Principal {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn name_session(&mut self, name: Option<String>) {
+        self.session_name = name;
     }
 }
 #[derive(Debug, Clone, Serialize)]
@@ -423,6 +431,7 @@ struct Inner {
     settings: Mutex<Option<Arc<dyn SettingsBackend>>>,
     providers: Mutex<Option<Arc<dyn ProviderBackend>>>,
     desktop: Mutex<Option<Arc<dyn DesktopBackend>>>,
+    desktop_open_folders: std::sync::atomic::AtomicBool,
     events: Mutex<Option<EventSink>>,
     mutation: Mutex<()>,
     write_workers: std::sync::atomic::AtomicUsize,
@@ -481,6 +490,8 @@ impl Service {
             Principal {
                 id: SSH_OWNER_ID.to_owned(),
                 epoch: 1,
+                folder: None,
+                session_name: None,
             },
         ))
     }
@@ -511,6 +522,8 @@ impl Service {
         let principal = Principal {
             id: format!("{SSH_AGENT_PREFIX}{}", hash(actor.as_bytes())),
             epoch: 1,
+            folder: None,
+            session_name: None,
         };
         let result = self.call(&principal, tool, args)?;
         if tool == "draft.create" {
@@ -576,6 +589,7 @@ impl Service {
             settings: Mutex::new(None),
             providers: Mutex::new(None),
             desktop: Mutex::new(None),
+            desktop_open_folders: std::sync::atomic::AtomicBool::new(false),
             events: Mutex::new(None),
             mutation: Mutex::new(()),
             write_workers: std::sync::atomic::AtomicUsize::new(0),
@@ -653,6 +667,7 @@ impl Service {
             "ui",
             "ssh_read",
             "ssh_stage",
+            "open_folders",
         ];
         if grant.actions.iter().any(|a| !known.contains(&a.as_str())) {
             return Err(ServiceError::invalid("Unknown grant action"));
@@ -760,6 +775,49 @@ impl Service {
         self.emit("service_changed", json!({"revoked":id}));
         Ok(())
     }
+    pub fn require_desktop_open_folders(&self) {
+        self.0.desktop_open_folders.store(true, Ordering::Release);
+    }
+
+    pub fn repair_desktop_pairing(&self, id: &str) -> ServiceResult<()> {
+        let mut state = lock(&self.0.state)?;
+        let client = state
+            .security
+            .clients
+            .iter_mut()
+            .find(|client| client.id == id && !client.revoked && !expired(&client.grant))
+            .ok_or_else(denied)?;
+        if client.grant.actions.contains("open_folders") {
+            return Ok(());
+        }
+        let previous = client.grant.clone();
+        client.grant.roots.clear();
+        client.grant.write_files.clear();
+        client.grant.actions = ["read", "open_folders", "providers"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut published = false;
+        if let Err(error) = write_json_with_publication(
+            &self.0.directory.join("clients.json"),
+            &state.security,
+            || published = true,
+        ) {
+            if !published {
+                if let Some(client) = state
+                    .security
+                    .clients
+                    .iter_mut()
+                    .find(|client| client.id == id)
+                {
+                    client.grant = previous;
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn authenticate(&self, credential: &str) -> ServiceResult<Principal> {
         if credential.len() > 4096 {
             return Err(denied());
@@ -782,9 +840,19 @@ impl Service {
                     && !expired(&c.grant)
             })
             .ok_or_else(denied)?;
+        if self.0.desktop_open_folders.load(Ordering::Acquire)
+            && !client.grant.actions.contains("open_folders")
+        {
+            return Err(ServiceError::new(
+                "pairing_upgrade",
+                "In TAGnetic, open Settings → MCP connection and copy the repaired setup for this pairing.",
+            ));
+        }
         Ok(Principal {
             id: client.id.clone(),
             epoch: client.epoch,
+            folder: None,
+            session_name: None,
         })
     }
     fn grant(&self, principal: &Principal, action: &str) -> ServiceResult<Grant> {
@@ -798,9 +866,21 @@ impl Service {
     fn grant_in_state<'a>(
         &'a self,
         state: &'a State,
-        principal: &Principal,
+        principal: &'a Principal,
         action: &str,
     ) -> ServiceResult<&'a Grant> {
+        if let Some(folder) = &principal.folder {
+            if !folder.grant.actions.contains(action) {
+                return Err(denied());
+            }
+            if let Some(client) = &folder.client {
+                self.grant_in_state(state, client, "open_folders")?;
+            } else {
+                let owner = self.0.ssh_owner.as_ref().ok_or_else(denied)?;
+                (owner.check_root)()?;
+            }
+            return Ok(&folder.grant);
+        }
         if principal.epoch == 1
             && (principal.id == SSH_OWNER_ID || principal.id.starts_with(SSH_AGENT_PREFIX))
         {
@@ -951,6 +1031,15 @@ impl Service {
     pub fn manual_plan(&self) -> ServiceResult<Option<PlanDto>> {
         Ok(lock(&self.0.state)?.manual_plan.clone())
     }
+    pub fn client_tool_catalog(&self, principal: &Principal) -> Vec<ToolDefinition> {
+        let mut tools = Self::tool_catalog();
+        if self.grant(principal, "open_folders").is_ok() {
+            tools.retain(|tool| open_folder_connector_tool(&tool.name));
+        } else {
+            tools.retain(|tool| tool.name != "workspace.open_folders");
+        }
+        tools
+    }
     pub fn call(&self, principal: &Principal, tool: &str, args: Value) -> ServiceResult<Value> {
         self.check_grant(principal, "read")?;
         if !json_accounting::fits_wire_cap(&args)? {
@@ -961,6 +1050,15 @@ impl Service {
         }
         if !args.is_object() {
             return Err(ServiceError::invalid("Tool arguments must be an object"));
+        }
+        if principal.folder.is_none()
+            && self.grant(principal, "open_folders").is_ok()
+            && !open_folder_connector_tool(tool)
+        {
+            return Err(ServiceError::new(
+                "folder_scope_required",
+                "Use workspace.open_folders to choose a folder open in TAGnetic.",
+            ));
         }
         let result = match tool {
             "session.status" => self.session_status(principal),
@@ -1024,7 +1122,7 @@ impl Service {
         let grant = self.grant(principal, "read")?;
         let app = lock(&self.0.app)?;
         Ok(
-            json!({"open":app.is_some(),"principal":principal.id,"actions":grant.actions,"roots":grant.roots,"max_files":grant.max_files,"epoch":self.0.epoch,"recovery_required":lock(&self.0.state)?.recovery_required,"capabilities":Self::tool_catalog().iter().map(|t| &t.name).collect::<Vec<_>>()}),
+            json!({"open":app.is_some(),"principal":principal.id,"actions":grant.actions,"roots":grant.roots,"max_files":grant.max_files,"epoch":self.0.epoch,"recovery_required":lock(&self.0.state)?.recovery_required,"capabilities":self.client_tool_catalog(principal).iter().map(|t| &t.name).collect::<Vec<_>>()}),
         )
     }
     fn snapshot(&self, principal: &Principal) -> ServiceResult<Value> {
@@ -1053,7 +1151,8 @@ impl Service {
             retired_cache = lock(&self.0.state)?.snapshot_cache.replace(saved.clone());
             saved
         };
-        let full_scope = permitted(&grant, app.library_root(), false).is_ok();
+        let full_scope =
+            principal.folder.is_none() && permitted(&grant, app.library_root(), false).is_ok();
         let generation = app.query_snapshot_id().ok_or_else(|| {
             ServiceError::new(
                 "stale_snapshot",
@@ -1511,6 +1610,26 @@ fn lock<T>(mutex: &Mutex<T>) -> ServiceResult<MutexGuard<'_, T>> {
         )
     })
 }
+fn open_folder_connector_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "workspace.open_folders"
+            | "schema.catalog"
+            | "session.status"
+            | "settings.get"
+            | "presets.list"
+            | "providers.search"
+            | "providers.release"
+            | "providers.release_tracks"
+            | "providers.status"
+            | "artwork.fetch"
+            | "artwork.read"
+            | "artwork.resize"
+            | "artwork.inspect"
+            | "handles.release"
+    )
+}
+
 fn required<'a>(args: &'a Value, key: &str) -> ServiceResult<&'a str> {
     args.get(key)
         .and_then(Value::as_str)

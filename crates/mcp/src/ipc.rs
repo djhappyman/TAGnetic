@@ -57,6 +57,8 @@ pub(crate) enum Request {
         connected: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         controllable: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        tool_refresh: bool,
     },
     Call {
         tool: String,

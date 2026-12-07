@@ -26,3 +26,14 @@ export function mcpPairingGrant(root, remote = false) {
     fields: [], providers: [], max_files: 100000, expires_at: null,
   };
 }
+
+export function openFolderPairingGrant() {
+  return {roots:[], actions:['read', 'open_folders', 'providers'],
+    fields:[], providers:[], max_files:100000, expires_at:null};
+}
+
+export function mcpGenericConfig(paired) {
+  return JSON.stringify({command:paired.executable,
+    args:['--mcp-stdio','--mcp-profile',paired.profile,'--mcp-credential',paired.credential_file],
+  }, null, 2);
+}

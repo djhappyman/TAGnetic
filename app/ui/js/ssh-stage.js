@@ -73,9 +73,11 @@ function openRootStage(source, root, publish) {
     publishing++;
     return enqueue(async () => {
       try {
+        const origins = Object.fromEntries(edits.filter(edit => edit.folderOrigin).map(edit => [edit.path, edit.folderOrigin]));
         const next = await call('desktop.edit', {
           revision:snapshot.revision,
           edits:edits.map(({path, field, value}) => ({path, field, value})),
+          ...(Object.keys(origins).length ? {folder_origins:origins} : {}),
         });
         receive(next);
       } catch (error) {
@@ -181,10 +183,14 @@ function openRootStage(source, root, publish) {
     await refresh();
     return result;
   }
-  async function refresh() {
+  async function refreshStage() {
     const stage = await call('desktop.stage');
+    if (ready && stage.revision <= snapshot.revision) return;
     ready = true;
     receive(stage);
+  }
+  async function refresh() {
+    await refreshStage();
     await refreshHistory();
   }
   function showError(error) {
@@ -192,7 +198,7 @@ function openRootStage(source, root, publish) {
   }
 
   return {
-    root, contains, call, refresh, edit, flush, clear, apply, quick, historyAction, prepare, readTracks,
+    root, contains, call, refresh, refreshStage, edit, flush, clear, apply, quick, historyAction, prepare, readTracks,
     cancel() {
       cancelRequested = true;
       return operation ? call('operations.cancel', {operation}) : Promise.resolve();
@@ -329,6 +335,21 @@ export function openRemoteStage(source, publish, folder, rememberedRoots = [], i
     if (!scope) return Promise.resolve();
     if (!scope.loading) scope.loading = scope.stage.refresh().finally(() => { scope.loading = null; });
     return scope.loading;
+  }
+  function refreshAgentStage(root) {
+    const scope = scopes.get(root) ?? add(chooseRoot(root, true));
+    if (!scope) return Promise.resolve();
+    scope.agentStageDirty = true;
+    if (!scope.agentRefresh) {
+      scope.agentRefresh = (async () => {
+        while (scope.agentStageDirty) {
+          await delay(48);
+          scope.agentStageDirty = false;
+          await scope.stage.refreshStage();
+        }
+      })().finally(() => { scope.agentRefresh = null; });
+    }
+    return scope.agentRefresh;
   }
   function focusFolder(path) {
     focused = path;
@@ -481,6 +502,7 @@ export function openRemoteStage(source, publish, folder, rememberedRoots = [], i
     hasReadyRoot: () => [...scopes.values()].some(scope => scope.stage.ready()),
     focusFolder,
     ensureFolder: path => load(add(chooseRoot(path,true))),
+    refreshAgentStage,
     scoped(path) { return (path ? entryForPath(path) : active())?.stage; },
     async refresh(root) {
       if (root) return load(scopes.get(root));

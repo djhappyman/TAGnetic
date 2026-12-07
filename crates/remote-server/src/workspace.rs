@@ -25,6 +25,8 @@ use tagrex_service::{
 struct Intents {
     revision: u64,
     edits: Vec<StageIntent>,
+    #[serde(default)]
+    folder_origins: std::collections::BTreeMap<String, String>,
 }
 
 pub(super) struct Workspace {
@@ -347,20 +349,34 @@ impl Workspace {
             return Ok(json!({"tools": tools}));
         }
         match tool {
+            "workspace.folder_tools" => return Ok(tagrex_service::open_folder_tool_catalog()),
             "workspace.agent" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct AgentCall {
                     principal: String,
+                    #[serde(default)]
+                    origin: Option<tagrex_service::FolderEditOrigin>,
+                    root: Option<std::path::PathBuf>,
                     tool: String,
                     args: Value,
                 }
                 let request: AgentCall = serde_json::from_value(args)
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
-                return self
-                    .service
-                    .call_ssh_agent(&request.principal, &request.tool, request.args)
-                    .map_err(service_error);
+                return match request.origin {
+                    Some(origin) => self.service.call_ssh_open_folder(
+                        &request.principal,
+                        origin,
+                        request.root.as_deref(),
+                        &request.tool,
+                        request.args,
+                    ),
+                    None => {
+                        self.service
+                            .call_ssh_agent(&request.principal, &request.tool, request.args)
+                    }
+                }
+                .map_err(service_error);
             }
             "artwork.upload" => {
                 return self
@@ -387,12 +403,44 @@ impl Workspace {
                     .match_ssh_release(&self.principal, &args, tool == "desktop.import_order")
                     .map_err(service_error);
             }
+            "desktop.folder_stage_authors" => {
+                return self
+                    .service
+                    .open_folder_stage_authors()
+                    .map_err(service_error)
+            }
+            "desktop.close_folder_stage" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct CloseFolder {
+                    folders: Vec<String>,
+                    paths: Vec<std::path::PathBuf>,
+                    retained: Vec<std::path::PathBuf>,
+                    revision: Option<u64>,
+                }
+                let request: CloseFolder = serde_json::from_value(args)
+                    .map_err(|error| RpcError::invalid(error.to_string()))?;
+                return self
+                    .service
+                    .closing_folder_stage(
+                        &request.folders,
+                        &request.paths,
+                        &request.retained,
+                        request.revision,
+                    )
+                    .map_err(service_error);
+            }
             "desktop.stage" => return self.stage_snapshot(),
             "desktop.edit" => {
                 let request: Intents = serde_json::from_value(args)
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
                 self.service
-                    .stage_ssh_intents(&self.principal, request.edits, request.revision)
+                    .stage_ssh_intents_in_folders(
+                        &self.principal,
+                        request.edits,
+                        request.revision,
+                        request.folder_origins,
+                    )
                     .map_err(service_error)?;
                 self.service.checkpoint_ssh_stage().map_err(service_error)?;
                 return self.stage_snapshot();

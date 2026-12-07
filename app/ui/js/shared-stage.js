@@ -119,14 +119,14 @@ export function createSharedStageSync({ read, publish, clear, context, adopt, in
         let work;
         if (clearRequested) { work={clear:true};clearRequested=false; }
         else if (hasPlan(pending) && pending.intents && (pending.intents.length || pending.options?.recompute)) {
-          work={plan:pending.plan,touched:pending.touched};
+          work={plan:pending.plan,touched:pending.touched,folderOrigins:pending.folderOrigins};
           pending={intents:pending.intents,options:pending.options};
         } else { work=pending;pending=null; }
         const before = capture();
         try {
           publishing = true;
           const value = work.clear ? await clear(snapshot.revision)
-            : work.intents ? await intents(work.intents, snapshot.revision, work.options) : await publish(work.plan, snapshot.revision, [...new Map([...touches.values(), ...(work.touched || [])].map(entry => [key(entry.path, entry.field), entry])).values()]);
+            : work.intents ? await intents(work.intents, snapshot.revision, work.options) : await publish(work.plan, snapshot.revision, [...new Map([...touches.values(), ...(work.touched || [])].map(entry => [key(entry.path, entry.field), entry])).values()], work.folderOrigins);
           if (value?.accepted === false) throw new Error('stage_conflict: Staging changed before publication');
           publishing = false;
           accept(value, before);
@@ -173,7 +173,7 @@ export function createSharedStageSync({ read, publish, clear, context, adopt, in
       if (plan !== undefined && plan !== null) pending = { plan };
       return schedule();
     },
-    changed(plan, touched = []) {
+    changed(plan, touched = [], folderOrigins) {
       // An automatic preview can settle to no local edits after selection or
       // Inspector hydration. It has no patch to publish; feeding it back into
       // the native stage only creates another hydration/preview cycle.
@@ -183,7 +183,7 @@ export function createSharedStageSync({ read, publish, clear, context, adopt, in
       const replaced=new Set([...stagedFields(plan),...touched,...touches.values()].map(entry=>key(entry.path,entry.field)));
       const remaining=pending?.intents?.filter(entry=>!replaced.has(key(entry.path,entry.field)));
       const withdrawals=[...new Map([...(pending?.touched || []),...touched].map(entry=>[key(entry.path,entry.field),entry])).values()];
-      pending = { plan, touched:withdrawals, ...(remaining?.length ? {intents:remaining,options:pending.options} : {}) }; return schedule();
+      pending = { plan, touched:withdrawals, folderOrigins, ...(remaining?.length ? {intents:remaining,options:pending.options} : {}) }; return schedule();
     },
     intents(entries, options = {}) {
       if (!entries.length && !options.recompute) return running || Promise.resolve();

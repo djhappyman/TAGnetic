@@ -20,6 +20,7 @@ struct Agent {
     model: Option<String>,
     state: SessionState,
     controllable: bool,
+    tool_refresh: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,12 +38,14 @@ pub enum SessionControl {
     Resume,
     Disconnect,
     Reconnect,
+    RefreshTools,
 }
 
 struct Session {
     agent: Agent,
     last_seen: Instant,
     expired: bool,
+    refresh_pending: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -51,6 +54,7 @@ struct Work {
     session: Option<String>,
     kind: &'static str,
     tool: String,
+    folder: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -82,6 +86,8 @@ fn short_label(value: &str) -> String {
 }
 
 impl Activity {
+    // Keep the presence fields aligned with the authenticated IPC request.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn heartbeat(
         &self,
         principal: &str,
@@ -90,14 +96,15 @@ impl Activity {
         model: Option<&str>,
         connected: bool,
         controllable: bool,
-    ) -> Option<bool> {
+        tool_refresh: bool,
+    ) -> Option<(bool, bool)> {
         let mut state = self.0.lock().ok()?;
         let previous = state.sessions.get(&session);
         if previous.is_some_and(|entry| entry.agent.principal != principal) {
             return None;
         }
         if !connected {
-            return Some(state.sessions.remove(&session).is_some());
+            return Some((state.sessions.remove(&session).is_some(), false));
         }
         let agent = Agent {
             id: session.to_string(),
@@ -106,8 +113,10 @@ impl Activity {
             model: model.map(short_label).filter(|value| !value.is_empty()),
             state: previous.map_or(SessionState::Active, |entry| entry.agent.state),
             controllable,
+            tool_refresh,
         };
         let changed = previous.is_none_or(|entry| entry.expired || entry.agent != agent);
+        let refresh = previous.is_some_and(|entry| entry.refresh_pending);
         if previous.is_none() && state.sessions.len() >= MAX_SESSIONS {
             let oldest = state
                 .sessions
@@ -123,9 +132,10 @@ impl Activity {
                 agent,
                 last_seen: Instant::now(),
                 expired: false,
+                refresh_pending: false,
             },
         );
-        Some(changed)
+        Some((changed, refresh))
     }
 
     pub(crate) fn control(&self, id: Uuid, action: SessionControl) -> bool {
@@ -137,6 +147,13 @@ impl Activity {
         };
         if !entry.agent.controllable || entry.expired {
             return false;
+        }
+        if matches!(action, SessionControl::RefreshTools) {
+            if !entry.agent.tool_refresh || entry.agent.state == SessionState::Disconnected {
+                return false;
+            }
+            entry.refresh_pending = true;
+            return true;
         }
         entry.agent.state = match (entry.agent.state, action) {
             (SessionState::Active, SessionControl::Pause) => SessionState::Paused,
@@ -177,6 +194,12 @@ impl Activity {
             )),
             _ => None,
         }
+    }
+
+    pub(crate) fn session_name(&self, id: Uuid, principal: &str) -> Option<String> {
+        let state = self.0.lock().ok()?;
+        let entry = state.sessions.get(&id)?;
+        (entry.agent.principal == principal && !entry.expired).then(|| entry.agent.name.clone())
     }
 
     pub(crate) fn annotate_writes(&self, writes: &mut [Value]) {
@@ -240,14 +263,19 @@ impl Activity {
         principal: &str,
         session: Option<Uuid>,
         tool: &str,
+        folder: Option<&str>,
     ) -> Option<ActiveCall> {
         let kind = match tool {
             "plan.commit" | "files.write" => "saving",
             "draft.get" | "draft.discard" => return None,
             _ if tool.starts_with("draft.") => "staging",
-            "files.query" | "files.snapshot" | "providers.search" | "providers.release" => {
-                "searching"
-            }
+            "artwork.resize" => "preparing_artwork",
+            "files.query"
+            | "files.snapshot"
+            | "providers.search"
+            | "providers.release"
+            | "analysis.duplicates"
+            | "analysis.bpm" => "searching",
             _ => return None,
         };
         let id = Uuid::new_v4();
@@ -258,6 +286,7 @@ impl Activity {
                 session: session.map(|value| value.to_string()),
                 kind,
                 tool: tool.into(),
+                folder: folder.map(short_label),
             },
         ));
         service.notify_agent_activity();
@@ -336,10 +365,12 @@ fn read_only_while_paused(tool: &str) -> bool {
             | "files.page"
             | "files.query"
             | "files.select"
+            | "files.selection_page"
             | "files.read"
             | "files.field"
             | "files.locks"
             | "draft.get"
+            | "draft.list"
             | "staging.get"
             | "operations.status"
             | "operations.cancel"
@@ -351,6 +382,7 @@ fn read_only_while_paused(tool: &str) -> bool {
             | "providers.search"
             | "providers.release"
             | "artwork.inspect"
+            | "artwork.load"
             | "artwork.read"
             | "artwork.embedded"
             | "masks.render"
@@ -369,8 +401,8 @@ mod tests {
         let second = Uuid::new_v4();
         for session in [first, second] {
             assert_eq!(
-                activity.heartbeat("paired", session, "Codex", None, true, true),
-                Some(true)
+                activity.heartbeat("paired", session, "Codex", None, true, true, true),
+                Some((true, false))
             );
         }
 

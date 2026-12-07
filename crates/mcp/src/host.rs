@@ -243,29 +243,26 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
     };
     ipc::write_frame(
         &mut stream,
-        &Reply::ok(json!({"protocol":crate::IPC_VERSION,"session_controls":true})),
+        &Reply::ok(
+            json!({"protocol":crate::IPC_VERSION,"session_controls":true,"tool_refresh":true}),
+        ),
     )
     .await?;
     let request: Request = tokio::time::timeout(AUTH_TIMEOUT, ipc::read_frame(&mut stream))
         .await
         .map_err(|_| TransportError::Protocol)??;
     let reply = match request {
-        Request::ListTools => {
-            // The authenticated principal is checked again, even for catalogues.
-            // Calling a harmless service method is unnecessary: authentication
-            // cannot grant capabilities, and the static schema holds no data.
-            let _ = principal;
-            match serde_json::to_value(Service::tool_catalog()) {
-                Ok(catalog) => Reply::ok(catalog),
-                Err(_) => Reply::err("internal", "Tool catalogue could not be encoded."),
-            }
-        }
+        Request::ListTools => match serde_json::to_value(service.client_tool_catalog(&principal)) {
+            Ok(catalog) => Reply::ok(catalog),
+            Err(_) => Reply::err("internal", "Tool catalogue could not be encoded."),
+        },
         Request::Presence {
             session,
             name,
             model,
             connected,
             controllable,
+            tool_refresh,
         } => {
             let changed = uuid::Uuid::parse_str(&session).ok().and_then(|id| {
                 activity.heartbeat(
@@ -275,14 +272,15 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     model.as_deref(),
                     connected,
                     controllable,
+                    tool_refresh,
                 )
             });
             match changed {
-                Some(changed) => {
+                Some((changed, refresh_tools)) => {
                     if changed {
                         service.notify_agent_activity();
                     }
-                    Reply::ok(json!({}))
+                    Reply::ok(json!({"refresh_tools":refresh_tools,"instance":instance}))
                 }
                 None => Reply::err(
                     "presence_unavailable",
@@ -304,8 +302,17 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 ),
                 _ => unreachable!(),
             };
+            let label = session.and_then(|id| activity.session_name(id, principal.id()));
+            let activity_tool = if tool == "workspace.open_folders" {
+                arguments["action"]
+                    .as_str()
+                    .and_then(tagrex_service::open_folder_tool)
+                    .unwrap_or("files.page")
+            } else {
+                &tool
+            };
             if let Some((code, message)) =
-                session.and_then(|id| activity.denied(id, principal.id(), &tool))
+                session.and_then(|id| activity.denied(id, principal.id(), activity_tool))
             {
                 ipc::write_frame(&mut stream, &Reply::err(code, message)).await?;
                 return Ok(());
@@ -326,7 +333,13 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     }
                 }
             };
-            let mut active = activity.start(&service, principal.id(), session, &tool);
+            let folder = (tool == "workspace.open_folders")
+                .then(|| arguments["folder"].as_str())
+                .flatten();
+            let mut active =
+                activity.start(&service, principal.id(), session, activity_tool, folder);
+            let mut principal = principal;
+            principal.name_session(label);
             let result =
                 tokio::task::spawn_blocking(move || service.call(&principal, &tool, arguments))
                     .await;
