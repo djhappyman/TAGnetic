@@ -220,6 +220,15 @@ impl From<io::Error> for RpcError {
     }
 }
 
+pub(super) fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
+    line.clear();
+    input.take((FRAME_LIMIT + 1) as u64).read_until(b'\n', line)
+}
+
+pub(super) fn complete_frame(line: &[u8]) -> bool {
+    line.len() <= FRAME_LIMIT && line.last() == Some(&b'\n')
+}
+
 pub fn serve(
     mut library: Library,
     mut input: impl BufRead,
@@ -229,14 +238,10 @@ pub fn serve(
     let mut ready = false;
     let (mut inbound, mut outbound) = (None::<Transfer>, None::<Transfer>);
     loop {
-        line.clear();
-        let length = (&mut input)
-            .take((FRAME_LIMIT + 1) as u64)
-            .read_until(b'\n', &mut line)?;
-        if length == 0 {
+        if read_frame(&mut input, &mut line)? == 0 {
             return Ok(());
         }
-        if length > FRAME_LIMIT || line.last() != Some(&b'\n') {
+        if !complete_frame(&line) {
             write_reply(
                 &mut output,
                 Value::Null,

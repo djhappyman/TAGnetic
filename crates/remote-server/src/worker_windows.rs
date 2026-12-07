@@ -279,14 +279,26 @@ pub(super) fn relay(directory: &Path) -> io::Result<()> {
     relay_stream(connect(&active_pipe(directory)?)?)
 }
 
-fn relay_stream(mut pipe: File) -> io::Result<()> {
-    let mut output = pipe.try_clone()?;
-    thread::Builder::new()
-        .name("tagnetic-remote-stdin".into())
-        .spawn(move || {
-            let _ = io::copy(&mut io::stdin().lock(), &mut output);
-            let _ = output
-                .write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"connection.close\"}\n");
-        })?;
-    io::copy(&mut pipe, &mut io::stdout().lock()).map(|_| ())
+fn relay_stream(pipe: File) -> io::Result<()> {
+    let mut pipe = BufReader::new(pipe);
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut frame = Vec::new();
+    // The protocol replies once per request. A pending synchronous read on
+    // the pipe could otherwise block the write of the next request.
+    while protocol::read_frame(&mut input, &mut frame)? != 0 {
+        if !protocol::complete_frame(&frame) {
+            return Err(invalid("Incomplete or oversized request frame"));
+        }
+        pipe.get_mut().write_all(&frame)?;
+        if protocol::read_frame(&mut pipe, &mut frame)? == 0 {
+            break;
+        }
+        if !protocol::complete_frame(&frame) {
+            return Err(invalid("Incomplete or oversized worker reply"));
+        }
+        output.write_all(&frame)?;
+        output.flush()?;
+    }
+    Ok(())
 }
