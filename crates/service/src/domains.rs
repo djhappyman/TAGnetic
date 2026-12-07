@@ -1,6 +1,6 @@
 use super::*;
 use base64::Engine;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 impl Service {
     pub(super) fn domain_call(
@@ -66,7 +66,8 @@ impl Service {
                 Ok(json!({"released":id}))
             }
             "settings.get" => {
-                self.grant(principal, "settings")?;
+                self.grant(principal, "settings")
+                    .or_else(|_| self.grant(principal, "open_folders"))?;
                 let settings = self.settings()?.read()?;
                 Ok(
                     json!({"revision":settings_revision(&settings),"settings":safe_settings(&settings)}),
@@ -267,7 +268,10 @@ impl Service {
                 if fs::metadata(&canonical)?.len() > MAX_IMAGE_BYTES as u64 {
                     return Err(ServiceError::new("quota", "Artwork exceeds 16 MiB"));
                 }
-                let bytes = fs::read(canonical)?;
+                let mut bytes = Vec::new();
+                fs::File::open(canonical)?
+                    .take(MAX_IMAGE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
                 let cover = CoverArtDto {
                     data_base64: base64::engine::general_purpose::STANDARD
                         .encode(bytes)
@@ -284,6 +288,7 @@ impl Service {
                 self.store_asset(principal, cover)
             }
             "artwork.upload" => self.upload_artwork(principal, args),
+            "artwork.resize" => self.resize_artwork_asset(principal, args),
             "artwork.inspect" => {
                 let state = lock(&self.0.state)?;
                 let asset = state
@@ -407,6 +412,16 @@ impl Service {
             }
             "exports.create" | "artwork.export" | "analysis.duplicates" | "analysis.bpm" => {
                 self.output_call(principal, tool, args)
+            }
+            "workspace.open_folders" => {
+                self.check_grant(principal, "open_folders")?;
+                let backend = lock(&self.0.desktop)?.clone().ok_or_else(|| {
+                    ServiceError::new("unavailable", "Open TAGnetic to share a folder.")
+                })?;
+                backend.call(
+                    "open_folders",
+                    json!({"principal_id":principal.id(), "author":principal.session_name, "arguments":args}),
+                )
             }
             "ssh.workspace" => {
                 let action = required(args, "action")?;
@@ -670,6 +685,107 @@ impl Service {
         check_paths(&grant, paths, true)
     }
 
+    fn resize_artwork_asset(&self, principal: &Principal, args: &Value) -> ServiceResult<Value> {
+        use tagrex_core::cover::pipeline::{
+            Limits, Metadata, Options, Output, Processor, Step, Upscale,
+        };
+        let dimension = |key| {
+            args[key]
+                .as_u64()
+                .filter(|value| (1..=4096).contains(value))
+                .map(|value| value as u32)
+                .ok_or_else(|| {
+                    ServiceError::invalid("Artwork width and height must be 1–4096 pixels.")
+                })
+        };
+        let (width, height) = (dimension("width")?, dimension("height")?);
+        let step = match args["mode"].as_str().unwrap_or("fit") {
+            "fit" => Step::Fit { width, height },
+            "exact" => Step::Resize { width, height },
+            _ => {
+                return Err(ServiceError::invalid(
+                    "Artwork resize mode must be fit or exact.",
+                ))
+            }
+        };
+        let output = match args["format"].as_str().unwrap_or("jpeg") {
+            "jpeg" => Output::Jpeg,
+            "png" => Output::Png,
+            _ => return Err(ServiceError::invalid("Artwork output must be jpeg or png.")),
+        };
+        let quality = args
+            .get("quality")
+            .map_or(Some(85), Value::as_u64)
+            .filter(|value| (1..=100).contains(value))
+            .ok_or_else(|| ServiceError::invalid("JPEG quality must be 1–100."))?
+            as u8;
+        let cover = {
+            let state = lock(&self.0.state)?;
+            state
+                .assets
+                .get(required(args, "asset")?)
+                .filter(|asset| {
+                    asset.owner == principal.id
+                        || principal
+                            .folder
+                            .as_ref()
+                            .and_then(|scope| scope.client.as_ref())
+                            .is_some_and(|client| asset.owner == client.id)
+                })
+                .ok_or_else(missing_handle)?
+                .cover
+                .clone()
+        };
+        let input = tagrex_core::model::CoverArt {
+            mime: cover.mime.clone(),
+            data: base64::engine::general_purpose::STANDARD
+                .decode(&*cover.data_base64)
+                .map_err(|_| ServiceError::invalid("Invalid artwork data."))?
+                .into(),
+            kind: tagrex_core::model::CoverKind::Front,
+            description: cover.description.clone(),
+        };
+        let options = Options {
+            steps: vec![Step::NormalizeOrientation, step],
+            output,
+            jpeg_quality: quality,
+            upscale: if flag(args, "allow_upscale") {
+                Upscale::Allow
+            } else {
+                Upscale::Deny
+            },
+            metadata: if flag(args, "discard_metadata") {
+                Metadata::Discard
+            } else {
+                Metadata::RejectLoss
+            },
+            ..Options::default()
+        };
+        let artwork_error = |error: tagrex_core::cover::pipeline::Error| {
+            ServiceError::new("artwork_resize", error.to_string())
+        };
+        let processor = Processor::new(
+            tagrex_core::resources::Budget::process(),
+            Limits {
+                cache_entries: 0,
+                ..Limits::default()
+            },
+        )
+        .map_err(artwork_error)?;
+        let resized = processor.process(&input, &options).map_err(artwork_error)?;
+        self.store_asset(
+            principal,
+            CoverArtDto {
+                data_base64: base64::engine::general_purpose::STANDARD
+                    .encode(resized.image().bytes())
+                    .into(),
+                mime: resized.image().mime().into(),
+                data_ref: None,
+                ..cover
+            },
+        )
+    }
+
     /// Accept already-framed desktop artwork through the existing bounded pool.
     pub fn upload_artwork(&self, principal: &Principal, args: &Value) -> ServiceResult<Value> {
         self.grant(principal, "stage")?;
@@ -695,7 +811,11 @@ impl Service {
         Ok(result)
     }
 
-    fn store_asset(&self, principal: &Principal, mut cover: CoverArtDto) -> ServiceResult<Value> {
+    pub(super) fn store_asset(
+        &self,
+        principal: &Principal,
+        mut cover: CoverArtDto,
+    ) -> ServiceResult<Value> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(cover.data_base64.as_bytes())
             .map_err(|_| ServiceError::invalid("Invalid artwork base64"))?;
@@ -763,7 +883,12 @@ impl Service {
         )
     }
     fn preset_call(&self, principal: &Principal, tool: &str, args: &Value) -> ServiceResult<Value> {
-        self.grant(principal, "settings")?;
+        if tool == "presets.list" {
+            self.grant(principal, "settings")
+                .or_else(|_| self.grant(principal, "open_folders"))?;
+        } else {
+            self.grant(principal, "settings")?;
+        }
         let backend = self.settings()?;
         let mut settings = backend.read()?;
         let revision = settings_revision(&settings);

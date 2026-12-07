@@ -29,6 +29,21 @@ window.__TAURI__ = {
       state.heldCommand = null;
       await new Promise(resolve => { state.releaseCommand = resolve; });
     }
+    if (command === 'mcp_sync_open_folders') {
+      state.openFolders = copy(args.folders);
+      return;
+    }
+    if (command === 'mcp_close_open_folders') {
+      if (args.revisions) {
+        state.closedFolders ??= [];
+        state.closedFolders.push(...args.ids);
+      }
+      return copy(state.closeSummary ?? {files:0, authors:[], working:[], revisions:[]});
+    }
+    if (command === 'mcp_open_folder_authors') return copy(state.stageAuthors ?? {});
+    if (command === 'mcp_restore_local_stage') return false;
+    if (command === 'mcp_keep_local_stage') return;
+    if (command === 'add_library_folder') return args.folder;
     if (command === 'ssh_remote_connect') return { connectionId: 1, hello: { protocol: 1, version: 'test', capabilities: ['browse', 'scan'], roots: ['/remote/music'] } };
     if (command === 'ssh_remote_scan_start') return 1;
     if (['ssh_remote_scan_stop', 'ssh_remote_disconnect'].includes(command)) return true;
@@ -38,7 +53,10 @@ window.__TAURI__ = {
       can_reconnect: state.clients.some(client => !client.revoked),
       recovery_required: state.recovery.recovery_required,
       ...copy(state.activity),
-      connections: state.activity.connections.map(connection => ({ id: connection.principal, state: 'active', controllable: true, ...copy(connection) })),
+      connections: state.activity.connections.map(connection => ({
+        id: connection.principal, state: 'active', controllable: true, ...copy(connection),
+        label: state.clients.find(client => client.id === connection.principal)?.label,
+      })),
     };
     if (command === 'mcp_control_agent') {
       const connection = state.activity.connections.find(connection => (connection.id || connection.principal) === args.sessionId);
@@ -134,6 +152,17 @@ window.__TAURI__ = {
       const id = state.clients.length ? `client_fixture_${state.clients.length + 1}` : 'client_fixture';
       state.clients.push({ id, label: args.label, grant: copy(args.grant), revoked: false });
       return { principal_id: id, executable: '/fixture/Tagnetic', profile: '/fixture/profile', credential_file: `/fixture/profile/mcp/credentials/${id}.token` };
+    }
+    if (command === 'mcp_rename_pairing') {
+      const pairing = state.clients.find(client => client.id === args.principalId);
+      if (!pairing) throw new Error('Agent pairing is unavailable');
+      pairing.label = args.label;
+      emit('service_changed', {});
+      return;
+    }
+    if (command === 'mcp_pairing_configuration') {
+      const id = args.principalId;
+      return {principal_id:id, executable:'/fixture/Tagnetic', profile:'/fixture/profile', credential_file:`/fixture/profile/mcp/credentials/${id}.token`};
     }
     if (command === 'mcp_revoke_client') { state.clients.find(client => client.id === args.principalId).revoked = true; return; }
     if (command === 'mcp_patch_query_presets') return { ...(await mock('load_settings', {})), query_presets: args.upsert };

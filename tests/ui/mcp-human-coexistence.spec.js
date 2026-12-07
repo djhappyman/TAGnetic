@@ -173,27 +173,29 @@ test('a stale recovery proof refreshes the scope before a person retries', async
   await expect.poll(() => page.evaluate(() => window.mcpFixture.state.recovered)).toBe(true);
 });
 
-test('pairing generates an install command; pairing alone never claims installation', async ({ page }) => {
+test('pairing offers one generic setup and waits for a live client', async ({ page }) => {
   await page.locator('#settings-open').click();
   await page.getByRole('tab', { name: 'MCP connection', exact: true }).click();
-  await page.locator('#mcp-pair-codex').click();
-  await expect(page.locator('#mcp-connection-config')).toHaveValue(/^codex mcp add tagnetic -- /);
-  await expect(page.locator('#mcp-connection-config')).toHaveValue(/client_fixture\.token/);
-  await expect(page.getByText('Codex is paired. Run this command in your terminal to install the connection.', { exact: true })).toBeVisible();
+  await page.getByRole('button', {name:'Connect an agent', exact:true}).click();
+  const setup = page.locator('#mcp-setup');
+  await expect(setup.getByRole('heading', {name:'Connect an agent'})).toBeVisible();
+  await expect(setup.getByRole('button', {name:/Pair Codex|Pair OpenCode/})).toHaveCount(0);
+  await expect(setup.getByRole('button', {name:'Cancel'})).toHaveCSS('border-top-width','0px');
+  await setup.getByRole('button', {name:'Connect agent', exact:true}).click();
+  await expect(setup.getByRole('status').filter({hasText:'Waiting for agent to connect'})).toBeVisible();
+  await setup.getByText('View setup', {exact:true}).click();
+  const config = JSON.parse(await setup.getByRole('textbox', {name:'MCP server configuration'}).inputValue());
+  expect(config.command).toBe('/fixture/Tagnetic');
+  expect(config.args).toEqual(expect.arrayContaining(['--mcp-stdio', expect.stringMatching(/client_fixture\.token$/)]));
   const grant = await page.evaluate(() => window.mcpFixture.state.clients[0].grant);
-  expect(grant).toMatchObject({ roots: ['/music'], expires_at: null });
-  expect(grant.actions).toEqual(expect.arrayContaining(['read', 'stage', 'write', 'outputs', 'providers', 'settings', 'history', 'open', 'playback', 'ui']));
-  expect(grant.actions).not.toContain('trash');
-  await expect(page.locator('.agent-connections').getByRole('button', { name: 'Revoke', exact: true })).toHaveCount(0);
-  await page.locator('#mcp-copy-install').click();
-  await expect(page.getByRole('status').filter({ hasText: /Copied|Command selected/ })).toBeVisible();
-  await page.locator('#mcp-pair-opencode').click();
-  await expect(page.locator('#mcp-connection-config')).toHaveValue(/^opencode mcp add tagnetic --global -- /);
-  await expect(page.locator('.agent-connections')).toContainText('opencode mcp list');
+  expect(grant).toMatchObject({ roots: [], actions: ['read', 'open_folders', 'providers'], expires_at: null });
+  await setup.getByRole('button', {name:'Copy MCP configuration'}).click();
+  await expect(page.getByRole('status').filter({hasText:/Copied|Selected. Copy/})).toBeVisible();
+  await setup.getByRole('button', {name:'Done'}).click();
+  await expect(setup).toHaveCount(0);
   await page.locator('#settings-close').click();
   await page.locator('#agent-activity').click();
-  await expect(page.getByRole('dialog', { name: 'Agents' })).toContainText('No agent connected');
-  await expect(page.getByRole('button', { name: 'Revoke', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('dialog', {name:'Agents'})).toContainText('No agent connected');
 });
 
 test('unavailable recovery evidence stays in activity, away from connection setup', async ({ page }) => {
@@ -208,7 +210,7 @@ test('unavailable recovery evidence stays in activity, away from connection setu
   await page.keyboard.press('Escape');
   await page.locator('#settings-open').click();
   await page.getByRole('tab', { name: 'MCP connection', exact: true }).click();
-  await expect(page.locator('#mcp-pair-codex')).toBeEnabled();
+  await expect(page.getByRole('button', {name:'Connect an agent', exact:true})).toBeEnabled();
   await expect(page.locator('.agent-connections')).not.toContainText('Interrupted work');
 });
 
@@ -725,15 +727,24 @@ test('agent row controls hover, pause, stop, reconnect, and restore from Setting
       { id: 'opencode-session', principal: 'shared-pairing', name: 'OpenCode', model: 'Claude Sonnet' },
     ];
     f.state.activity.writes = [{ id: 'save-one', session: 'codex-session', status: 'writing', processed: 2, total: 7 }];
+    f.state.activity.work = [{session:'opencode-session', kind:'searching', folder:'New releases'}];
     f.emit('agent_activity_changed', {});
   });
   await expect(trigger).toHaveAttribute('data-agent-state', 'working');
   await trigger.click();
-  await expect(popup.locator('.agent-status-header').getByRole('button', { name: 'Connect an agent' })).toBeVisible();
+  await expect(popup.locator('.agent-status-header').getByRole('button', { name: 'Connect another agent' })).toBeVisible();
   const codex = popup.locator('.agent-status-row').filter({ has: page.getByText('Codex', { exact: true }) });
   const opencode = popup.locator('.agent-status-row').filter({ has: page.getByText('OpenCode', { exact: true }) });
-  await expect(codex).toContainText('Saving 2 of 7 files');
-  await expect(opencode).not.toContainText('Saving');
+  await expect(codex.locator('.agent-row-status')).toContainText('Saving 2 of 7 files');
+  await expect(codex.locator('[data-agent-mark="codex"] .agent-mark-mask')).toHaveCSS('mask-image', /data:image\/png|\.png/);
+  await expect(opencode.locator('.agent-row-status')).toContainText('Searching… · New releases');
+  await expect(opencode.locator('[data-agent-mark="opencode"]')).toBeVisible();
+  await expect(opencode.locator('[data-agent-mark="claude"]')).toHaveCount(0);
+  await page.evaluate(() => {
+    window.mcpFixture.state.activity.work = [];
+    window.mcpFixture.emit('agent_activity_changed', {});
+  });
+  await expect(opencode.locator('.agent-row-status')).toHaveText('Idle');
   const controls = codex.locator('.agent-row-controls');
   await expect(controls).toHaveCSS('opacity', '0');
   await codex.hover();
@@ -753,9 +764,10 @@ test('agent row controls hover, pause, stop, reconnect, and restore from Setting
   await opencode.getByRole('button', { name: 'Hide OpenCode from Agents' }).click();
   await expect(opencode).toHaveCount(0);
   expect(await page.evaluate(() => window.mcpFixture.state.activity.connections.length)).toBe(2);
-  await popup.locator('.agent-status-header').getByRole('button', { name: 'Connect an agent' }).click();
+  await popup.locator('.agent-status-header').getByRole('button', { name: 'Connect another agent' }).click();
   const settings = page.locator('.agent-connections');
   await expect(settings).toContainText('OpenCode · Claude Sonnet');
+  await expect(settings.locator('.mcp-agent-task')).toHaveText('Saving 2 of 7 files');
   await settings.getByRole('button', { name: 'Show in Agents' }).click();
   await page.locator('#settings-close').click();
   await trigger.click();
@@ -766,4 +778,119 @@ test('agent row controls hover, pause, stop, reconnect, and restore from Setting
     { sessionId: 'opencode-session', action: 'disconnect' },
     { sessionId: 'opencode-session', action: 'reconnect' },
   ]);
+});
+
+
+test('closing a folder checks its working agents and revokes that opening only after confirmation', async ({page}) => {
+  await expect.poll(() => page.evaluate(() => window.mcpFixture.state.openFolders?.length)).toBe(1);
+  const first = await page.evaluate(() => window.mcpFixture.state.openFolders[0]);
+  await page.locator('#folder-tab-add').click();
+  await page.locator('#root-display').click();
+  await page.locator('#root').fill('/other');
+  await page.locator('#root').press('Enter');
+  await expect.poll(() => page.evaluate(() => window.mcpFixture.state.openFolders?.map(folder => folder.path))).toEqual(['/music','/other']);
+  const second = await page.evaluate(() => window.mcpFixture.state.openFolders[1]);
+  await page.evaluate(() => {
+    window.mcpFixture.state.closeSummary = {
+      files:1, authors:['You','Agent A'], working:['Agent B'], revisions:[{connectionId:null,root:'',revision:3}],
+    };
+  });
+  const close = page.getByRole('button', {name:'Close other'});
+  await close.click();
+  await expect(page.locator('#confirm-detail')).toContainText('Agent B is working');
+  await expect(page.locator('#confirm-detail')).toContainText('You, Agent A');
+  await page.getByRole('button',{name:'Keep folder open'}).click();
+  expect(await page.evaluate(() => window.mcpFixture.state.closedFolders)).toBeUndefined();
+  await close.click();
+  await page.getByRole('button',{name:'Discard changes and close'}).click();
+  await expect.poll(() => page.evaluate(() => window.mcpFixture.state.openFolders)).toEqual([first]);
+  expect(await page.evaluate(() => window.mcpFixture.state.closedFolders)).toEqual([second.id]);
+});
+
+test('the live roster stays visible during setup and a returning agent reuses its pairing', async ({page}) => {
+  await page.evaluate(() => {
+    const fixture = window.mcpFixture;
+    fixture.state.clients = [
+      {id:'legacy-pairing', label:'Old Codex', revoked:false, grant:{actions:['read']}},
+      {id:'earlier-pairing', label:'Codex', revoked:false, grant:{actions:['read','open_folders']}},
+    ];
+    localStorage.setItem('tagrex.agentConnections.seen', JSON.stringify({'legacy-pairing':'Old Codex'}));
+    fixture.state.activity.connections = [{principal:'earlier-pairing',id:'codex-session',name:'Codex'}];
+    fixture.emit('agent_activity_changed', {});
+  });
+  await page.locator('#settings-open').click();
+  await page.getByRole('tab', {name:'MCP connection'}).click();
+  const connected = page.getByRole('region', {name:'Connected agents'});
+  await expect(connected.getByText('Codex', {exact:true})).toBeVisible();
+  await expect(page.getByText('Old Codex', {exact:true})).toHaveCount(0);
+  const add = page.getByRole('button', {name:'Add agent', exact:true});
+  await expect(add).toHaveCSS('border-top-width','0px');
+  await add.click();
+  await expect(page.locator('#mcp-setup')).toHaveAccessibleName('Connect another agent');
+  await page.getByLabel('Agent name').fill('Library assistant');
+  await page.getByRole('button', {name:'Connect agent', exact:true}).click();
+  await expect(connected.getByText('Codex', {exact:true})).toBeVisible();
+  const config = page.getByRole('textbox', {name:'MCP server configuration'});
+  await expect(config).toBeHidden();
+  await page.getByText('View setup', {exact:true}).click();
+  await expect(config).toHaveValue(/--mcp-stdio/);
+  const original = JSON.parse(await config.inputValue());
+  await expect(page.getByText('Waiting for agent to connect', {exact:true})).toBeVisible();
+
+  const setLive = (id) => page.evaluate(sessionId => {
+    const fixture = window.mcpFixture;
+    fixture.state.activity.connections = [
+      {principal:'earlier-pairing', id:'codex-session', name:'Codex'},
+      ...(sessionId ? [{principal:'client_fixture_3', id:sessionId, name:'Claude Code', state:'active'}] : []),
+    ];
+    fixture.emit('agent_activity_changed', {});
+  }, id);
+  await setLive('assistant-first-session');
+  await expect(page.locator('#mcp-setup')).toHaveCount(0);
+  await expect(connected.getByRole('listitem')).toHaveCount(2);
+  await connected.getByRole('button', {name:'Edit Library assistant'}).click();
+  await page.getByLabel('Display name').fill('Library desk');
+  await connected.getByRole('button', {name:'Save', exact:true}).click();
+  const named = connected.getByRole('listitem').filter({hasText:'Library desk'});
+  await expect(named.locator('[data-agent-mark="claude"]')).toBeVisible();
+
+  await setLive(null);
+  const previous = page.getByRole('region', {name:'Disconnected agents'});
+  await expect(previous.getByText('Library desk', {exact:true})).toBeVisible();
+  await previous.getByRole('button', {name:'Edit Library desk'}).click();
+  await page.getByLabel('Display name').fill('Archive desk');
+  await previous.getByRole('button', {name:'Save', exact:true}).click();
+  await expect(previous.getByText('Archive desk', {exact:true})).toBeVisible();
+  const returningAgent = previous.getByRole('listitem').filter({hasText:'Archive desk'});
+  const copied = [];
+  await page.exposeFunction('recordAgentSetupCopy', text => copied.push(JSON.parse(text)));
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: text => window.recordAgentSetupCopy(text) },
+    });
+  });
+  await returningAgent.getByRole('button', {name:'Copy setup'}).click();
+  await expect(returningAgent.getByRole('status')).toHaveText('Setup copied for this agent.');
+  await expect(page.locator('#mcp-setup')).toHaveCount(0);
+  expect(copied).toEqual([original]);
+  await setLive('assistant-returning-session');
+  await expect(connected.getByRole('listitem')).toHaveCount(2);
+  await expect(previous).toHaveCount(0);
+  await expect(page.locator('#mcp-setup')).toHaveCount(0);
+  expect(await page.evaluate(() => window.mcpFixture.state.clients.length)).toBe(3);
+  await page.locator('#settings-close').click();
+  await page.locator('#agent-activity').click();
+  const liveRow = page.getByRole('dialog', {name:'Agents'}).locator('.agent-status-row').filter({hasText:'Archive desk'});
+  await expect(liveRow.locator('[data-agent-mark="claude"]')).toBeVisible();
+});
+
+test('Local and background SSH folders stay in the same MCP workspace when switching', async ({page}) => {
+  await selectSource(page, 'Fixture SSH');
+  await expect.poll(() => page.evaluate(() => window.mcpFixture.state.openFolders.map(({path, source}) => [path, source]))).toEqual([
+    ['/remote/music','Fixture SSH'], ['/music','Local'],
+  ]);
+  const original = await page.evaluate(() => window.mcpFixture.state.openFolders);
+  await selectSource(page, 'Local');
+  await expect.poll(() => page.evaluate(() => window.mcpFixture.state.openFolders)).toEqual(original.toReversed());
 });

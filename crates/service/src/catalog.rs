@@ -9,7 +9,7 @@ pub struct ToolDefinition {
 /// Compact, explicit application API. Every method is permissioned at execution;
 /// descriptions and read-only annotations never serve as authorization.
 pub fn tool_catalog() -> Vec<ToolDefinition> {
-    let entries:[(&str,&str,&str);60]=[
+    let entries:[(&str,&str,&str);61]=[
         ("session.status","Inspect the shared session, this client's grants, and recovery state.",""),
         ("session.open","Open approved files/folders in the existing desktop session; refuses pending human work.","paths"),
         ("session.refresh","Refresh the current desktop file table without replacing pending desired edits.",""),
@@ -34,7 +34,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ("draft.from_sidecars","Import UTF-8/UTF-16 lyrics or notes from a relative patterned text file beneath each audio folder. Requires the folder read grant. skip_missing reports missing files; invalid files fail.","selection paths field pattern skip_missing draft"),
         ("draft.number","Preview native ordered track/disc numbering using staged tags. Boundaries are folder or field objects, e.g. {kind:field,field:album}; counters reset on consecutive changes. keep_vinyl defaults true. Automatic totals use the highest generated number per counter group.","selection paths start step total width write_total disc disc_width disc_total write_disc_total next_disc_on reset_disc_on reset_track_on reset_track_on_disc keep_vinyl draft"),
         ("draft.import","Preview release tags with explicit file order and zero-based release-track indices. Known track totals are per disc, not whole-release counts. Require top-level paths or selection. Uses a fetched release receipt or typed import values.","selection paths release track_indices import vinyl_sides_to_disc draft"),
-        ("draft.artwork","Preview owned artwork on top-level paths or selection. mode native preserves existing non-front images; replace_all explicitly replaces every picture; replace_front preserves other roles; append retains the pending set. remove=true removes all. Role metadata is shown in the diff.","selection paths asset remove mode draft"),
+        ("draft.artwork","Preview owned artwork on top-level paths or selection. mode native preserves existing non-front images; replace_all explicitly replaces every picture; replace_front preserves other roles; append retains the pending set. remove=true removes all. Set keep_dimensions=true to keep an explicitly prepared image at its exact dimensions and JPEG quality. Role metadata is shown in the diff.","selection paths asset remove mode keep_dimensions draft"),
         ("draft.clear_tags","Preview removing saved tags; full field grant required when multiple fields are touched.","selection paths draft"),
         ("draft.remove_block","Preview stripping one tag-block kind, retaining native recovery images.","selection paths kind draft"),
         ("draft.convert_block","Preview converting between supported tag blocks, with loss details.","selection paths from to revision draft"),
@@ -59,6 +59,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ("artwork.upload","Validate/pool a small base64 PNG/JPEG/WebP; large assets should use artwork.load.","data_base64 kind"),
         ("artwork.inspect","Read artwork digest, MIME and byte size without duplicating image bytes.","asset"),
         ("artwork.read","Explicitly read a bounded base64 chunk from an owned artwork handle.","asset offset limit"),
+        ("artwork.resize","Prepare a resized copy in the native artwork pipeline and return an owned image handle. Supply width and height (1–4096); fit preserves proportions, exact sets both dimensions. Output is jpeg or png. Set allow_upscale=true explicitly to enlarge. Set discard_metadata=true if re-encoding may omit image metadata. Use stage_artwork with keep_dimensions=true to propose embedding the result without reprocessing it. The source image stays unchanged.","asset width height mode format quality allow_upscale discard_metadata"),
+
         ("artwork.embedded","Read one selected file's embedded cover into an artwork handle.","selection paths"),
         ("artwork.export","Save an owned artwork asset (asset+filename) or selected embedded covers under an authorized root using confined native outputs.","selection paths asset root filename basename overwrite preview offset limit"),
         ("exports.create","Export selected tracks as playlist, cue, csv, html, xml or mask-based report under an approved output root.","selection paths root filename format mask overwrite split pattern preview offset limit"),
@@ -88,6 +90,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition{name:"files.field".into(),description:"Explicit bounded Unicode chunks of one saved tag (for large lyrics/comments).".into(),input_schema:schema("selection paths field offset limit")},
         ToolDefinition{name:"ui.present".into(),description:"Present an existing application tab or owned draft; typed desktop actions only.".into(),input_schema:schema("module path draft principal_id")},
         ToolDefinition{name:"ui.preferences".into(),description:"Read/set supported desktop view preferences without arbitrary JS or shell execution.".into(),input_schema:schema("theme palette value_font table_font_px")},
+        ToolDefinition{name:"workspace.open_folders".into(),description:"Use action list to see every open TAGnetic folder. Use action tools with a folder handle for its operations and request schemas. Each operation takes the folder handle and its native arguments under request. For JPEG artwork, use load_artwork (folder image), embedded_artwork (track cover) or artwork.fetch, then resize_artwork and stage_artwork on the selected tracks. All edits require review and Apply in TAGnetic.".into(),input_schema:schema("action folder request")},
         ToolDefinition{name:"ssh.workspace".into(),description:"Inspect the SSH library approved when this agent was paired, page/query server tracks, or prepare tag edits for the shared Staged view. Start with action status, then include the returned scope for snapshot, page, query, read, release, staging or stage_tags. Use release with request.handle to free an owned SSH snapshot. This tool never applies changes.".into(),input_schema:schema("action scope request")},
         ToolDefinition{name:"handles.release".into(),description:"Release an owned snapshot, selection, artwork, release or image handle.".into(),input_schema:schema("handle")},
     ]);
@@ -97,8 +100,9 @@ fn schema(keys: &str) -> Value {
     let mut properties = serde_json::Map::new();
     for key in keys.split_whitespace() {
         let value = match key {
-            "offset" | "limit" | "start" | "step" | "total" | "width" | "disc" | "disc_total"
-            | "disc_width" | "redo_revision" | "group" | "table_font_px" => {
+            "offset" | "limit" | "start" | "step" | "total" | "width" | "height" | "quality"
+            | "disc" | "disc_total" | "disc_width" | "redo_revision" | "group"
+            | "table_font_px" => {
                 json!({"type":"integer","minimum":0})
             }
             "seconds" | "volume" => json!({"type":"number","minimum":0}),
@@ -110,6 +114,9 @@ fn schema(keys: &str) -> Value {
             | "keep_vinyl"
             | "skip_missing"
             | "vinyl_sides_to_disc"
+            | "allow_upscale"
+            | "discard_metadata"
+            | "keep_dimensions"
             | "remove"
             | "overwrite" => {
                 json!({"type":"boolean"})
@@ -123,7 +130,7 @@ fn schema(keys: &str) -> Value {
             }
             "rules" | "groups" => json!({"type":"array","items":{"type":"object"}}),
             "query" | "values" | "import" | "preset" | "patch" | "next_disc_on" | "table"
-            | "reset_disc_on" | "reset_track_on" => json!({"type":"object"}),
+            | "reset_disc_on" | "reset_track_on" | "request" => json!({"type":"object"}),
             _ => json!({"type":"string"}),
         };
         properties.insert(key.into(), value);

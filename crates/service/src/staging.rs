@@ -206,6 +206,7 @@ struct Claim {
     /// A transformed value must never become its own fallback input after
     /// bounded basis eviction. This bit belongs to the existing field ledger.
     derived: bool,
+    origin: Option<super::FolderEditOrigin>,
 }
 /// One committed revision boundary, so a delta can be projected without walking
 /// the whole stage. Bounded both by count and by recorded fields.
@@ -496,6 +497,7 @@ fn publish_online_import_locked(
                     fingerprint: fingerprint.clone(),
                     owners: [HUMAN.into()].into(),
                     derived: false,
+                    origin: None,
                 },
             );
         } else {
@@ -1933,6 +1935,7 @@ fn seed_edit(key: &StageKey, value: &Option<String>) -> TagEditDto {
 /// Everything one human publication needs after its preview has run.
 struct HumanPatch {
     plan: PlanDto,
+    folder_origins: BTreeMap<String, String>,
     touched: Vec<StageFieldRef>,
     delta_from: u64,
     /// Raw intent values to remember for a later non-compounding recompute.
@@ -1955,6 +1958,12 @@ pub(super) struct SshCheckpointState {
     pub(super) move_targets: BTreeMap<String, super::ssh_reorganize::SshReviewedMove>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct LocalStageCheckpoint {
+    plan: Option<PlanDto>,
+    origins: Vec<(StageFieldRef, super::FolderEditOrigin)>,
+}
+
 #[derive(Deserialize)]
 struct SshCheckpoint {
     revision: u64,
@@ -1968,6 +1977,8 @@ struct SshCheckpoint {
     online_import: Vec<StageFieldRef>,
     #[serde(default)]
     online_import_resets: Vec<StageFieldRef>,
+    #[serde(default)]
+    origins: Vec<(StageFieldRef, super::FolderEditOrigin)>,
 }
 
 #[derive(Serialize)]
@@ -1983,6 +1994,8 @@ struct SshCheckpointView<'a> {
     online_import: Vec<StageFieldRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     online_import_resets: Vec<StageFieldRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    origins: Vec<(StageFieldRef, &'a super::FolderEditOrigin)>,
 }
 
 impl Service {
@@ -2044,10 +2057,17 @@ impl Service {
                         fingerprint,
                         owners: [HUMAN.into()].into(),
                         derived: false,
+                        origin: None,
                     },
                 )
             })
             .collect();
+        for (field, origin) in saved.origins {
+            let key = StageKey::from_public(&field);
+            if let Some(claim) = state.stage.claims.get_mut(&key) {
+                claim.origin = Some(origin);
+            }
+        }
         state.stage.human_plan = saved.plan.clone();
         state.manual_plan = saved.plan;
         *reviewed = saved.files;
@@ -2130,6 +2150,14 @@ impl Service {
                 .keys()
                 .filter(|key| state.stage.import_was_explicitly_reset(key))
                 .map(StageKey::public)
+                .collect(),
+            origins: state
+                .stage
+                .claims
+                .iter()
+                .filter_map(|(key, claim)| {
+                    claim.origin.as_ref().map(|origin| (key.public(), origin))
+                })
                 .collect(),
             settled_group: persisted
                 .pending_group
@@ -2242,6 +2270,14 @@ impl Service {
     pub fn publish_human_intents_request(
         &self,
         request: StageIntentRequest,
+    ) -> ServiceResult<StageIntentOutcome> {
+        self.publish_human_intents_in_folders(request, BTreeMap::new())
+    }
+
+    pub fn publish_human_intents_in_folders(
+        &self,
+        request: StageIntentRequest,
+        folder_origins: BTreeMap<String, String>,
     ) -> ServiceResult<StageIntentOutcome> {
         let StageIntentRequest {
             intents,
@@ -2410,6 +2446,7 @@ impl Service {
         self.publish_human_patch(
             HumanPatch {
                 plan,
+                folder_origins,
                 touched,
                 delta_from: expected_revision,
                 raw,
@@ -2430,6 +2467,7 @@ impl Service {
     ) -> ServiceResult<StageIntentOutcome> {
         let HumanPatch {
             plan,
+            folder_origins,
             touched,
             delta_from,
             raw,
@@ -2561,6 +2599,12 @@ impl Service {
                             && plan_tags
                                 .get(key)
                                 .is_some_and(|(old, new)| base.get(key).unwrap_or(old) != new),
+                        origin: folder_origins.get(key.path.as_ref()).map(|folder| {
+                            super::FolderEditOrigin {
+                                folder: folder.clone(),
+                                author: "You".into(),
+                            }
+                        }),
                     },
                 );
             } else {
@@ -2658,7 +2702,7 @@ impl Service {
         plan: Option<PlanDto>,
         expected_revision: u64,
     ) -> ServiceResult<SharedStageSnapshot> {
-        self.publish_human(plan, expected_revision, Vec::new(), true)
+        self.publish_human(plan, expected_revision, Vec::new(), true, BTreeMap::new())
     }
     pub fn publish_manual_plan_with_intents(
         &self,
@@ -2666,7 +2710,16 @@ impl Service {
         expected_revision: u64,
         touched: Vec<StageFieldRef>,
     ) -> ServiceResult<SharedStageSnapshot> {
-        self.publish_human(plan, expected_revision, touched, false)
+        self.publish_manual_plan_in_folders(plan, expected_revision, touched, BTreeMap::new())
+    }
+    pub fn publish_manual_plan_in_folders(
+        &self,
+        plan: Option<PlanDto>,
+        expected_revision: u64,
+        touched: Vec<StageFieldRef>,
+        folder_origins: BTreeMap<String, String>,
+    ) -> ServiceResult<SharedStageSnapshot> {
+        self.publish_human(plan, expected_revision, touched, false, folder_origins)
     }
     fn publish_human(
         &self,
@@ -2674,6 +2727,7 @@ impl Service {
         expected_revision: u64,
         touched: Vec<StageFieldRef>,
         replace_layer: bool,
+        folder_origins: BTreeMap<String, String>,
     ) -> ServiceResult<SharedStageSnapshot> {
         let incoming = plan.as_ref().map(atoms).transpose()?.unwrap_or_default();
         let mut state = lock(&self.0.state)?;
@@ -2726,17 +2780,27 @@ impl Service {
         for key in &changed {
             state.stage.human_protected.insert(key.clone(), revision);
             if let Some(fingerprint) = incoming.get(key) {
-                let derived = state
+                let previous = state
                     .stage
                     .claims
                     .get(key)
-                    .is_some_and(|claim| claim.derived && claim.fingerprint == *fingerprint);
+                    .filter(|claim| claim.fingerprint == *fingerprint);
+                let derived = previous.is_some_and(|claim| claim.derived);
+                let origin = previous.and_then(|claim| claim.origin.clone()).or_else(|| {
+                    folder_origins
+                        .get(key.path.as_ref())
+                        .map(|folder| super::FolderEditOrigin {
+                            folder: folder.clone(),
+                            author: "You".into(),
+                        })
+                });
                 state.stage.claims.insert(
                     key.clone(),
                     Claim {
                         fingerprint: fingerprint.clone(),
                         owners: [HUMAN.into()].into(),
                         derived,
+                        origin,
                     },
                 );
             } else {
@@ -2816,21 +2880,217 @@ impl Service {
         self.emit("shared_stage_changed", value);
         Ok(result)
     }
+    pub fn keep_local_stage_for_next_launch(&self) -> ServiceResult<()> {
+        if self.0.ssh_owner.is_some() || !self.write_workers_idle() {
+            return Err(ServiceError::conflict(
+                "Finish the open write before quitting.",
+            ));
+        }
+        let state = lock(&self.0.state)?;
+        let checkpoint = LocalStageCheckpoint {
+            plan: state.manual_plan.clone(),
+            origins: state
+                .stage
+                .claims
+                .iter()
+                .filter_map(|(key, claim)| {
+                    claim.origin.clone().map(|origin| (key.public(), origin))
+                })
+                .collect(),
+        };
+        private_storage::write_atomic(
+            &self.0.directory.join("kept-local-stage.json"),
+            &serde_json::to_vec(&checkpoint)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn restore_kept_local_stage(&self) -> ServiceResult<bool> {
+        let file = self.0.directory.join("kept-local-stage.json");
+        let bytes = match private_storage::read_bounded(&file, STAGE_BUDGET + 16 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let checkpoint: LocalStageCheckpoint = serde_json::from_slice(&bytes)?;
+        let Some(plan) = checkpoint.plan else {
+            std::fs::remove_file(file)?;
+            return Ok(false);
+        };
+        let paths: Vec<PathBuf> = plan
+            .changes
+            .iter()
+            .map(|change| PathBuf::from(&change.path))
+            .collect();
+        let app = lock(&self.0.app)?;
+        let app = app.as_ref().ok_or_else(no_library)?;
+        app.read_track_rows(&paths)?;
+        let mut state = lock(&self.0.state)?;
+        if state.manual_plan.is_some() {
+            return Err(ServiceError::conflict(
+                "Review current staging before restoring the previous session.",
+            ));
+        }
+        let fingerprints = atoms(&plan)?;
+        let mut origins: BTreeMap<_, _> = checkpoint
+            .origins
+            .into_iter()
+            .map(|(field, origin)| (StageKey::from_public(&field), origin))
+            .collect();
+        state.stage.bytes = stage_budget(Some(&plan))?;
+        let keys: BTreeSet<_> = fingerprints.keys().cloned().collect();
+        state.stage.claims = fingerprints
+            .into_iter()
+            .map(|(key, fingerprint)| {
+                let origin = origins.remove(&key);
+                (
+                    key,
+                    Claim {
+                        fingerprint,
+                        owners: [HUMAN.into()].into(),
+                        derived: false,
+                        origin,
+                    },
+                )
+            })
+            .collect();
+        state.stage.human_plan = Some(filtered(&plan, |key| {
+            state
+                .stage
+                .claims
+                .get(key)
+                .and_then(|claim| claim.origin.as_ref())
+                .is_none_or(|origin| origin.author == "You")
+        }));
+        state.manual_plan = Some(plan);
+        state.manual_revision = state.manual_revision.wrapping_add(1);
+        state.stage.human_updated_at = state.manual_revision;
+        state.stage.invalidate_indexes();
+        record_change(&mut state, keys.clone(), true);
+        let payload = event(&state, &keys);
+        drop(state);
+        self.emit("shared_stage_changed", payload);
+        // The read succeeded and the authoritative live stage now owns it.
+        std::fs::remove_file(file)?;
+        Ok(true)
+    }
+
+    /// Summarize the exact atoms owned by closing folder instances. Legacy
+    /// staged edits have no folder identifier and use unambiguous paths.
+    pub fn closing_folder_stage(
+        &self,
+        folders: &[String],
+        path_scope: &[PathBuf],
+        retained: &[PathBuf],
+        expected_revision: Option<u64>,
+    ) -> ServiceResult<Value> {
+        let mut state = lock(&self.0.state)?;
+        let within =
+            |path: &Path, roots: &[PathBuf]| roots.iter().any(|root| path.starts_with(root));
+        let mut authors = BTreeSet::new();
+        let keys: BTreeSet<_> = state
+            .stage
+            .claims
+            .iter()
+            .filter_map(|(key, claim)| {
+                let path = Path::new(key.path.as_ref());
+                let affected = claim.origin.as_ref().map_or_else(
+                    || within(path, path_scope) && !within(path, retained),
+                    |origin| folders.contains(&origin.folder),
+                );
+                affected.then(|| {
+                    authors.insert(
+                        claim
+                            .origin
+                            .as_ref()
+                            .map_or("You", |origin| origin.author.as_str())
+                            .to_owned(),
+                    );
+                    key.clone()
+                })
+            })
+            .collect();
+        let files = keys
+            .iter()
+            .map(|key| &key.path)
+            .collect::<BTreeSet<_>>()
+            .len();
+        if let Some(revision) = expected_revision {
+            if revision != state.manual_revision || !self.write_workers_idle() {
+                return Err(ServiceError::conflict(
+                    "Staged work changed or a write is in progress. Review the folder again.",
+                ));
+            }
+            if !keys.is_empty() {
+                state.stage.claims.retain(|key, _| !keys.contains(key));
+                state
+                    .stage
+                    .human_protected
+                    .retain(|key, _| !keys.contains(key));
+                state
+                    .stage
+                    .online_import_owners
+                    .retain(|key, _| !keys.contains(key));
+                state.stage.online_import_undo.clear();
+                state.stage.online_import_undo_bytes = 0;
+                state.stage.retain_inputs(|key| !keys.contains(key));
+                let retain_plan = |plan: &PlanDto| filtered(plan, |key| !keys.contains(key));
+                state.manual_plan = state
+                    .manual_plan
+                    .as_ref()
+                    .map(retain_plan)
+                    .filter(|plan| !plan.changes.is_empty());
+                state.stage.human_plan = state
+                    .stage
+                    .human_plan
+                    .as_ref()
+                    .map(retain_plan)
+                    .filter(|plan| !plan.changes.is_empty());
+                state.stage.bytes = stage_budget(state.manual_plan.as_ref())?;
+                state.manual_revision = state.manual_revision.wrapping_add(1);
+                state.stage.human_updated_at = state.manual_revision;
+                state.stage.invalidate_indexes();
+                record_change(&mut state, keys.clone(), false);
+                let value = event(&state, &keys);
+                let revision = state.manual_revision;
+                drop(state);
+                self.emit("shared_stage_changed", value);
+                self.checkpoint_ssh_stage()?;
+                return Ok(json!({"revision": revision, "files": files, "authors": authors}));
+            }
+        }
+        Ok(json!({"revision": state.manual_revision, "files": files, "authors": authors}))
+    }
+
+    pub fn open_folder_stage_authors(&self) -> ServiceResult<Value> {
+        let state = lock(&self.0.state)?;
+        let mut paths: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (key, claim) in &state.stage.claims {
+            paths
+                .entry(&key.path)
+                .or_default()
+                .insert(claim.origin.as_ref().map_or("You", |origin| &origin.author));
+        }
+        Ok(json!(paths))
+    }
+
     pub(super) fn stage_agent_locked(
         state: &mut State,
         id: &str,
         parent: Option<&str>,
         plan: &PlanDto,
         scope: &BTreeSet<StageKey>,
-        principal: &str,
+        principal: &Principal,
     ) -> ServiceResult<(Vec<StageFieldRef>, BTreeSet<StageKey>)> {
         let incoming = atoms(plan)?;
+        let open_folder = principal.folder.as_ref();
         let mut excluded = BTreeSet::new();
         let mut replace = BTreeSet::new();
         for key in scope {
             let current = state.stage.claims.get(key);
             let desired = incoming.get(key);
-            if state.stage.human_protected.contains_key(key)
+            if open_folder.is_none()
+                && state.stage.human_protected.contains_key(key)
                 && current.map(|claim| &claim.fingerprint) != desired
             {
                 excluded.insert(key.clone());
@@ -2840,7 +3100,7 @@ impl Service {
                 replace.insert(key.clone());
             }
         }
-        for key in &replace {
+        for key in replace.iter().filter(|_| open_folder.is_none()) {
             if let Some(claim) = state.stage.claims.get(key) {
                 if incoming.get(key) != Some(&claim.fingerprint)
                     && claim.owners.iter().any(|existing| {
@@ -2849,7 +3109,7 @@ impl Service {
                             && existing
                                 .strip_prefix("draft:")
                                 .and_then(|id| state.plans.get(id))
-                                .is_none_or(|plan| plan.owner != principal)
+                                .is_none_or(|plan| plan.owner != principal.id())
                     })
                 {
                     return Err(ServiceError::new("stage_field_conflict",format!("A different agent has staged {} on {}; inspect the current staging field before replacing it",key.field,key.path)));
@@ -2866,6 +3126,24 @@ impl Service {
             }
         }
         for key in &replace {
+            if let Some(folder) = open_folder {
+                state.stage.human_protected.remove(key);
+                state.stage.online_import_owners.remove(key);
+                if let Some(fingerprint) = incoming.get(key) {
+                    state.stage.claims.insert(
+                        key.clone(),
+                        Claim {
+                            fingerprint: fingerprint.clone(),
+                            owners: [contribution.clone()].into(),
+                            derived: false,
+                            origin: Some(folder.origin.clone()),
+                        },
+                    );
+                } else {
+                    state.stage.claims.remove(key);
+                }
+                continue;
+            }
             if let Some(fingerprint) = incoming.get(key) {
                 if let Some(claim) = state
                     .stage
@@ -2883,6 +3161,7 @@ impl Service {
                             fingerprint: fingerprint.clone(),
                             owners: [contribution.clone()].into(),
                             derived: false,
+                            origin: None,
                         },
                     );
                 }
@@ -2905,6 +3184,14 @@ impl Service {
         state
             .stage
             .retain_inputs(|key| !replaced_unprotected.contains(key));
+        if open_folder.is_some() {
+            state.stage.human_plan = state
+                .stage
+                .human_plan
+                .as_ref()
+                .map(|plan| filtered(plan, |key| !replace.contains(key)))
+                .filter(|plan| !plan.changes.is_empty());
+        }
         state.manual_plan = combined;
         state.manual_revision = state.manual_revision.wrapping_add(1);
         state.stage.invalidate_indexes();
@@ -3271,6 +3558,7 @@ mod stage_projection_accounting_tests {
                 fingerprint: "fp".into(),
                 owners: [HUMAN.into()].into(),
                 derived: true,
+                origin: None,
             },
         );
         let stage = StageState {
@@ -3311,6 +3599,7 @@ mod stage_projection_accounting_tests {
                 fingerprint: "art".into(),
                 owners: [HUMAN.into()].into(),
                 derived: true,
+                origin: None,
             },
         );
         state.stage.claims.insert(
@@ -3319,6 +3608,7 @@ mod stage_projection_accounting_tests {
                 fingerprint: "plain".into(),
                 owners: [HUMAN.into()].into(),
                 derived: false,
+                origin: None,
             },
         );
         let derived = derived_fields(&state);

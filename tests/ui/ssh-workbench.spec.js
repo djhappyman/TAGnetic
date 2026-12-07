@@ -77,7 +77,14 @@ async function remoteFixture(page, root = '/remote/Music', capabilities = [], se
         if (command === 'ssh_remote_workspace_call') {
           let stage = stages.get(args.root);
           switch(args.tool) {
-            case 'desktop.stage': return stage;
+            case 'desktop.stage':
+              if (window.remoteFixture.delayNextStage) {
+                window.remoteFixture.delayNextStage = false;
+                return new Promise(resolve => {
+                  window.remoteFixture.releaseStage = () => resolve(stage);
+                });
+              }
+              return stage;
             case 'desktop.preview_reorganize_to':
             case 'desktop.reorganize_to': {
               const {paths, destination, destination_root, copy} = args.args;
@@ -716,6 +723,51 @@ test('existing editor, Apply, Undo and double-click address the remote backend',
   await expect(page.locator('#undo')).toBeEnabled();
   await page.keyboard.press('ControlOrMeta+Z');
   await expect.poll(() => calls('history.undo')).toHaveLength(1);
+});
+
+test('incoming SSH artwork appears in Staged without rereading history or moving editor focus', async ({page}) => {
+  const root = '/remote/Music';
+  await remoteFixture(page, root, ['workspace.call']);
+  await page.getByRole('button', {name:sourceButton}).click();
+  await page.getByRole('button', {name:'Test server', exact:true}).click();
+  await page.getByRole('tablist', {name:'Tools', exact:true}).getByRole('tab', {name:'Tags', exact:true}).click();
+  await expect.poll(() => commands(page, 'ssh_remote_scan_start')).toHaveLength(1);
+  await page.evaluate(() => window.remoteFixture.scans.get(1).finish());
+  await emitPage(page, 1, {offset:0,count:3,sequence:1,done:true});
+  await trackRows(page).first().locator('.file').click();
+  const title = titleEditor(page);
+  await expect(title).toBeEditable();
+  await title.focus();
+
+  const stage = count => page.evaluate(async ({root, count}) => {
+    const paths = Array.from({length:count}, (_, index) => root + '/track-' + (index + 1) + '.flac');
+    await window.__TAURI__.core.invoke('ssh_remote_workspace_call', {
+      root, tool:'draft.artwork', args:{asset:'cover:' + root, paths},
+    });
+    window.emitNative('tagrex://remote-agent-stage-changed', {connectionId:10, root});
+  }, {root, count});
+  const readCalls = () => page.evaluate(() => window.remoteFixture.requests
+    .filter(([name, args]) => name === 'ssh_remote_workspace_call' &&
+      ['desktop.stage','history.list','operations.status'].includes(args.tool))
+    .map(([, args]) => args.tool));
+  await expect.poll(readCalls).toEqual(expect.arrayContaining(['history.list','operations.status']));
+  const before = (await readCalls()).length;
+  await page.evaluate(() => { window.remoteFixture.delayNextStage = true; });
+  await stage(1);
+  await expect.poll(() => page.evaluate(() => typeof window.remoteFixture.releaseStage)).toBe('function');
+  await stage(2);
+  await page.evaluate(() => {
+    for (let i = 0; i < 5; i++) {
+      window.emitNative('tagrex://remote-agent-stage-changed', {connectionId:10, root:'/remote/Music'});
+    }
+    window.remoteFixture.releaseStage();
+  });
+  await expect(page.locator('#staged-tab-count')).toHaveText('2');
+  await expect(title).toBeFocused();
+  await expect(title).toHaveValue('Song 0');
+  expect((await readCalls()).slice(before)).toEqual(['desktop.stage','desktop.stage']);
+  await page.locator('#staged-tab').click();
+  await expect(trackRows(page)).toHaveCount(2);
 });
 
 test('one Staged Apply and Undo cover both approved SSH folder tabs', async ({page}) => {

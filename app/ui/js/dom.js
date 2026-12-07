@@ -148,7 +148,7 @@ export { placeFloating, placeContextMenu } from "./popup-position.js";
 // `detail` is an optional muted line saying what the act touches. A `danger`
 // act (one that destroys something) gets the danger button and leaves focus on
 // Cancel, so Return never confirms a deletion by default (#560).
-export function confirmDialog(message, okLabel = "OK", { detail = "", danger = false } = {}) {
+export function confirmDialog(message, okLabel = "OK", { detail = "", danger = false, cancelLabel } = {}) {
   return new Promise((resolve) => {
     const modal = el("confirm-modal");
     el("confirm-message").textContent = message;
@@ -156,11 +156,14 @@ export function confirmDialog(message, okLabel = "OK", { detail = "", danger = f
     el("confirm-detail").hidden = !detail;
     const okBtn = el("confirm-ok");
     const cancelBtn = el("confirm-cancel");
+    const previousCancel = cancelBtn.textContent;
+    if (cancelLabel) cancelBtn.textContent = cancelLabel;
     okBtn.textContent = okLabel;
     okBtn.classList.toggle("danger", danger);
     modal.hidden = false;
     const done = (result) => {
       modal.hidden = true;
+      if (cancelLabel) cancelBtn.textContent = previousCancel;
       okBtn.removeEventListener("click", onOk);
       cancelBtn.removeEventListener("click", onCancel);
       modal.removeEventListener("click", onBackdrop);

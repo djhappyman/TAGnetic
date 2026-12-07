@@ -1,15 +1,14 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { Check, Pause, Play, Plug, Plus, Square, Unplug, X } from '@lucide/svelte';
+  import AgentMark from './AgentMark.svelte';
   import { Button } from '$lib/components/ui/button/index.js';
   import * as Popover from '$lib/components/ui/popover/index.js';
 
-  import { agentClientName, hiddenAgentSessions, publishAgentConnections, setAgentVisible, type AgentConnection } from '$lib/agent-visibility';
+  import { agentClientName, agentDisplayName, agentJobText, hiddenAgentSessions, publishAgentConnections, setAgentVisible, type AgentConnection, type AgentWork, type AgentWrite } from '$lib/agent-visibility';
   type SessionAction = 'pause' | 'resume' | 'disconnect' | 'reconnect';
-  type Work = { session?: string; tool?: string; kind: 'staging' | 'saving' | 'searching' };
-  type Write = { id: string; session?: string; status: string; processed: number; total: number };
   type Receipt = { id: string; files: number; session?: string };
-  type Status = { enabled: boolean; can_reconnect?: boolean; connections: AgentConnection[]; work: Work[]; writes: Write[]; recovery_required?: boolean; staged?: Receipt };
+  type Status = { enabled: boolean; can_reconnect?: boolean; connections: AgentConnection[]; work: AgentWork[]; writes: AgentWrite[]; recovery_required?: boolean; staged?: Receipt };
   type AgentEvent = { kind: string; data?: { completed?: boolean; status?: string; processed?: number; operation?: string } };
 
   const native = (window as Window & { __TAURI__?: { core?: unknown; event?: { listen: (name: string, callback: (event: {payload: AgentEvent}) => void) => Promise<() => void> } } }).__TAURI__;
@@ -24,26 +23,11 @@
   let busy = $state(false);
   let error = $state('');
 
-  function jobText(write?: Write, work?: Work) {
-    if (write?.status === 'rolling_back') return 'Restoring files…';
-    if (write?.status === 'queued' || write?.status === 'preflight') return 'Preparing to save…';
-    if (write) return write.total > 0 ? `Saving ${write.processed} of ${write.total} files` : 'Saving files…';
-    if (work?.kind === 'staging') {
-      if (work.tool === 'draft.rename') return 'Staging file renames…';
-      if (work.tool === 'draft.artwork') return 'Staging artwork…';
-      if (work.tool === 'draft.transform') return 'Staging transformations…';
-      return 'Staging changes…';
-    }
-    if (work?.kind === 'saving') return 'Preparing to save…';
-    if (work?.kind === 'searching') return 'Searching…';
-    return '';
-  }
-
   const visibleAgents = $derived(status.connections.filter(connection => !$hiddenAgentSessions.has(connection.id)));
   const visibleIds = $derived(new Set(visibleAgents.map(connection => connection.id)));
   const rows = $derived(visibleAgents.map(connection => ({
     connection,
-    name: agentClientName(connection),
+    name: agentDisplayName(connection),
     write: status.writes.find(write => write.session === connection.id),
     work: status.work.find(work => work.session === connection.id),
   })));
@@ -55,17 +39,28 @@
   const connectedAgents = $derived(status.connections.filter(connection => connection.state !== 'disconnected'));
   const connected = $derived(connectedAgents.length > 0);
   const latestResult = $derived(finished ? `${finished.files} ${finished.files === 1 ? 'file' : 'files'} ${finished.kind}` : '');
-  const detachedProgress = $derived(jobText(detachedWrite, detachedWork));
-  const progressText = $derived(detachedProgress || rows.map(row => jobText(row.write, row.work)).find(Boolean) || latestResult);
+  const detachedProgress = $derived(agentJobText(detachedWrite, detachedWork));
+  const progressText = $derived(detachedProgress || rows.map(row => agentJobText(row.write, row.work)).find(Boolean) || latestResult);
   const connectionLabel = $derived(
     connectedAgents.length === 1 && visibleIds.has(connectedAgents[0].id)
-      ? `${agentClientName(connectedAgents[0])} connected${connectedAgents[0].model ? ` · ${connectedAgents[0].model}` : ''}`
+      ? `${agentDisplayName(connectedAgents[0])} connected${connectedAgents[0].model ? ` · ${connectedAgents[0].model}` : ''}`
       : connected ? `${connectedAgents.length} ${connectedAgents.length === 1 ? 'agent' : 'agents'} connected` : 'No agent connected',
   );
   const label = $derived(progressText ? `${connectionLabel} · ${progressText}` : connectionLabel);
 
   function control(connection: AgentConnection, action: SessionAction) {
     return run('mcp_control_agent', { sessionId: connection.id, action });
+  }
+
+  async function pauseAll() {
+    if (busy) return;
+    busy = true;
+    error = '';
+    try {
+      await Promise.all(connectedAgents.filter(agent => agent.controllable && agent.state === 'active')
+        .map(agent => invoke('mcp_control_agent', {sessionId:agent.id, action:'pause'})));
+    } catch (failure) { error = String(failure); }
+    finally { busy = false; }
   }
 
   async function hide(connection: AgentConnection) {
@@ -129,7 +124,7 @@
         const next = await invoke('mcp_agent_status', {}) as Status;
         if (disposed) return;
         status = next;
-        publishAgentConnections(next.connections);
+        publishAgentConnections(next.connections, next.work, next.writes);
         if (next.staged && next.staged.id !== lastStage) {
           lastStage = next.staged.id;
           if ((!next.staged.session || !$hiddenAgentSessions.has(next.staged.session)) && (!finished || finished.kind !== 'saved')) showResult('staged', next.staged.files);
@@ -182,8 +177,11 @@
       onCloseAutoFocus={(event) => { if (focusHandoff) event.preventDefault(); focusHandoff = false; }}>
       <div class="agent-status-header">
         <h3>Agents</h3>
+        {#if connectedAgents.filter(agent => agent.controllable && agent.state === 'active').length > 1}
+          <Button size="sm" variant="ghost" disabled={busy} onclick={pauseAll}>Pause all edits</Button>
+        {/if}
         {#if status.connections.length}
-          <Button id="agent-add" size="icon-xs" variant="ghost" class="agent-floating-action" title="Connect an agent" aria-label="Connect an agent" onclick={openSetup}><Plus aria-hidden="true" /></Button>
+          <Button id="agent-add" size="icon-xs" variant="ghost" class="agent-floating-action" title="Connect another agent" aria-label="Connect another agent" onclick={openSetup}><Plus aria-hidden="true" /></Button>
         {/if}
       </div>
       <div class="agent-status-rows">
@@ -192,6 +190,7 @@
             <div class="agent-status-row-head">
               <div class="agent-status-client">
                 <span class="agent-status-client-dot" data-agent-state={connection.state} aria-hidden="true"></span>
+                <AgentMark name={agentClientName(connection)} />
                 <strong>{name}</strong>
                 {#if connection.model}<span class="agent-status-model">{connection.model}</span>{/if}
               </div>
@@ -220,16 +219,16 @@
                   title="Hide from Agents" aria-label={`Hide ${name} from Agents`} onclick={() => hide(connection)}><X aria-hidden="true" /></Button>
               </div>
             </div>
-            {#if write || work || connection.state !== 'active'}
-              <div class="agent-row-status">
-                <span>{jobText(write, work) || (connection.state === 'paused' ? 'Edits paused' : 'Disconnected')}</span>
-                {#if write?.status === 'writing' && write.total > 0}
-                  <progress max={write.total} value={Math.min(write.processed, write.total)} aria-label="Save progress"></progress>
-                {/if}
-              </div>
-            {:else if !connection.controllable}
-              <div class="agent-row-status">Start a new agent session to use edit controls.</div>
-            {/if}
+            <div class="agent-row-status">
+              <span>{agentJobText(write, work) || (connection.state === 'paused' ? 'Edits paused'
+                : connection.state === 'disconnected' ? 'Disconnected' : 'Idle')}</span>
+              {#if write?.status === 'writing' && write.total > 0}
+                <progress max={write.total} value={Math.min(write.processed, write.total)} aria-label="Save progress"></progress>
+              {/if}
+              {#if !connection.controllable && connection.state === 'active' && !write && !work}
+                <span>Start a new agent session to use edit controls.</span>
+              {/if}
+            </div>
           </div>
         {:else}
           <p class="agent-status-empty">{status.connections.length ? 'No agents shown' : 'No agent connected'}</p>

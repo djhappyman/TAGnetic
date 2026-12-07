@@ -1047,14 +1047,43 @@ mod linux {
                 return Err(Error::Invalid("original is a protected recovery object"));
             }
             let mut parent = self.parent.try_clone()?;
+            let mut lookup_only = false;
             // Follow physical .. from held directories, never a caller's
             // textual prefix. Markers survive aliases, bind mounts, closed
             // Store handles and other processes; the file marker covers hardlinks.
             for _ in 0..4096 {
-                if protected(&parent)? {
+                let marked = if lookup_only {
+                    // An execute-only directory exposes xattr names, but not
+                    // values. Any recovery marker is sufficient to refuse it.
+                    // Query the held object, and propagate failures to list it.
+                    let mut names = vec![0; 64 * 1024]; // Linux XATTR_LIST_MAX
+                    let count = rustix::fs::listxattr(fd_path(&parent), &mut names[..])
+                        .map_err(protection_error)?;
+                    names[..count]
+                        .split(|byte| *byte == 0)
+                        .any(|name| name == PROTECTION.as_bytes())
+                } else {
+                    protected(&parent)?
+                };
+                if marked {
                     return Err(Error::Invalid("original is inside recovery storage"));
                 }
-                let next = child_dir(&parent, OsStr::new(".."))?;
+                let next = match child_dir(&parent, OsStr::new("..")) {
+                    Ok(next) => {
+                        lookup_only = false;
+                        next
+                    }
+                    Err(Error::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        lookup_only = true;
+                        File::from(openat(
+                            &parent,
+                            "..",
+                            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )?)
+                    }
+                    Err(error) => return Err(error),
+                };
                 if same(&parent, &next)? {
                     return Ok(());
                 }

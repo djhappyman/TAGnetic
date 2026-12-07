@@ -7,35 +7,30 @@ second library or journal.
 
 ## Connect a local client
 
-1. Open a music folder, then go to **Settings → MCP connection** and choose
-   **Pair Codex** or **Pair OpenCode**. Tagnetic enables the connection and saves
-   the private credential file automatically. Each pairing grants the complete
-   workflow within that folder: reading, shared staging, writing, exports,
-   providers, presets, history, playback and UI access. Trash is not granted.
-2. Click **Copy install command**, paste it into your terminal and run it.
-   This registers the connector with the chosen client. Pairing alone does not
-   install it, and no hand-edited JSON or TOML is needed. The generated command
-   includes only the credential file's path, never its secret contents.
-3. Run `codex mcp list` or `opencode mcp list` and check that `tagnetic` is listed.
-   Start a new agent session and ask it to show the music folder open in Tagnetic.
-4. Keep the desktop open. The connector reports unavailable when no desktop
-   owns that profile; it does not silently launch another session.
+1. Open your music folders, then choose **Connect agent** in Agent Connections
+   settings or use the plus in the header’s **Agents** popover.
+2. Copy the generated MCP configuration into your client’s MCP settings. The
+   configuration contains the installed executable, its arguments and the
+   pairing file’s path. It does not contain the credential itself.
+3. Start or reload your MCP client and keep TAGnetic open. Ask your agent to
+   list the open folders. The pairing row shows Connected after the client
+   initializes its MCP connection.
 
-Pair Codex and OpenCode separately. The header's **Agents** popover shows live
-client names, current work and brief stage or save results. When supplied by the
-client, the model appears beside its name. A client can report it in MCP request
-metadata under `io.tagnetic/model` or set `TAGNETIC_MCP_MODEL` in its connector
-environment.
+Each client can have its own pairing and display name. The **Agents** popover
+shows live sessions and their current work. When the client provides it, the
+model appears beside the name. A client can report it in MCP request metadata
+under `io.tagnetic/model` or set `TAGNETIC_MCP_MODEL` in its connector environment.
+Pausing an agent prevents further edits and leaves reads available. Disconnecting
+an agent leaves its earlier edits visible in Staged.
 
-Use the row controls to pause or resume edits, stop an active save, or
-disconnect and reconnect that session. Paused sessions can still read the
-library. Hiding a row keeps its session active. Use **Show in Agents** in
-Agent Connections settings to restore it.
+Use **Refresh tools** on a connected agent’s row to reload its tool catalogue.
+Restart an already paired open-folder connector once in the MCP client to pick
+up this control. **Copy setup** copies the saved configuration and shows its
+confirmation under that agent.
 
-Use **Connect an agent** in the empty popover or the plus beside **Agents** to
-open setup. If the listener is disabled and a pairing is still valid, choose
-**Reconnect agents** in the popover. Draft review, Undo and
-interrupted-operation recovery are available through the desktop.
+When upgrading from a version that paired to a single folder, use **Connect
+agent** to create an open-folder pairing and replace the client’s old MCP
+configuration with the new one.
 
 Example Codex configuration (substitute the absolute installed paths):
 
@@ -75,58 +70,64 @@ Instead of the two path flags, the connector also accepts
 `TAGNETIC_MCP_PROFILE` and `TAGNETIC_MCP_CREDENTIAL_FILE`. These variables hold
 paths, never credential values. Explicit flags take precedence.
 
-Start with `session.status` and inspect the server's tool catalogue. Do not
-infer permission from a tool being listed: the service enforces each client's
-grant on every call. Provider credentials remain inside TAGnetic. Granting a
-provider operation does not disclose its account token.
+## Open folders and shared staging
 
-## Workflows and recovery
+Call `workspace.open_folders` with `{"action":"list"}` to discover the user’s
+open Local and SSH folders across tabs, including appended folders. Ask for
+the selected folder’s actions and argument schemas with
+`{"action":"tools","folder":"FOLDER_ID"}`. SSH folders report the capabilities
+of their installed helper. A closed folder ID expires.
 
-Read projected saved-file pages, then stage desired edits. They appear immediately
-in the same Files, Staged and Inspector views used by the person. `staging.get`
-reads the current shared differences within your grant; `files.read` reads saved
-disk values. Artwork is metadata-only in staging replies.
+Pass the folder ID and native tool arguments together. For example, this
+projects a saved title into the same Staged view you use in the desktop.
 
-A draft handle names an explicit live set of file/field keys. Its `scope_digest`
-(`digest` is a compatibility alias) authorizes that scope, not an old copy of its
-values. At Apply admission, the native service seals the CURRENT shared values
-in that scope and records their separate `accepted_digest`. A human’s newer title
-therefore replaces the agent’s older title; removing that field means there is
-nothing to write for it. Unrelated fields and files are outside the handle.
-A new idempotency key applies the current values; retrying an old key returns
-its original receipt even if the staging area has changed again.
+```json
+{
+  "action": "stage_tags",
+  "folder": "FOLDER_ID",
+  "request": {
+    "paths": ["/music/album/track.flac"],
+    "values": {"title": "Corrected title"}
+  }
+}
+```
 
-Human field edits stay protected while staged. Agents can continue changing
-other fields on the same file. A conflicting agent request reports protected
-fields; competing agents cannot silently replace one another’s differing intent.
-Discarding a handle removes only its still-owned contribution. Disconnecting or
-revoking an agent leaves accepted staged edits visible for the person to manage.
-Human Apply writes the current selected shared stage, and successful writes remove
-only matching applied values, preserving newer edits and excluded rows.
+Read saved values with `read` and staged differences with `staging`.
+Agents prepare changes to tags, cover art, filenames and tag blocks. The
+person reviews and applies them in TAGnetic. Later edits to the same field
+replace earlier staged values. Closing that folder warns about pending edits
+and active agent work, then discards changes that originated there if confirmed.
+A temporary SSH interruption preserves the workspace and its stage.
 
-Direct Write uses the same native validation and journal protections without
-adding edits to the shared stage.
+### Upscale an embedded JPEG
 
-When a reply is lost, inspect operation status before retrying and reuse the
-original idempotency key for the same intent. The connector never automatically
-replays a write. Closing an agent connection does not imply its accepted job
-has stopped. Use the cancellation tool or the desktop's Stop control; rollback
-and recovery states are reported by the native operation owner.
+1. In the folder, call `embedded_artwork` with
+   `{"paths":["/music/album/track.flac"]}` to get the cover’s asset handle.
+2. Call `resize_artwork` for that folder with the returned `asset`,
+   `"width":1200, "height":1200, "format":"jpeg", "allow_upscale":true`.
+   The default fit mode preserves the proportions. Re-encoding images with
+   ancillary metadata requires explicit permission via `"discard_metadata":true`.
+3. Pass the resulting asset to `stage_artwork` with the target `paths`,
+   `"mode":"replace_front", "keep_dimensions":true`. This proposes the new
+   embedded JPEG at the size prepared in step 2. The tracks and any loose
+   cover files remain untouched until the person applies the embedded edit.
 
-MCP request cancellation and operation cancellation are distinct. A cancelled
-request may stop waiting for a result while accepted native work continues.
-Do not interpret a timeout, EOF or disconnected client as a successful rollback.
+Use `load_artwork` for an image file in the same open folder or `upload_artwork`
+for supplied image data. For a cover obtained through the global
+`artwork.fetch` tool, use global `artwork.resize` to prepare it. The desktop
+can transfer that prepared asset to the SSH folder when staging the embed.
 
-Metadata queries are read-only and use separate per-client cancellation lanes.
-The connector forwards request cancellation to that query's exact generation;
-it cannot cancel another client's query or the desktop's search. Clients can
-also use `queries.cancel` for a chosen lane. Cancellation is advisory: a query
-that already completed may have returned a result. Write operations require the
-operation-cancellation tool and a checked terminal state.
+### Current capability boundaries
 
-Reusable masks, transformation groups and filter presets have native tools;
-use their revision checks when saving. A late agent save must not replace a
-person's newer settings document.
+Use the folder catalogue as the list of supported actions. Scoped previews
+cover tag editing and transformations, renames and moves within folder
+authority, import, tag encoding and blocks, duplicate and BPM analysis, and
+artwork. Look up an online release with the provider tools. For SSH release
+import, supply the typed `import` data in the folder request.
+
+Audio rendering from Split, Join, Convert and restoration, plus playlist and
+CSV export and loose-image output, have separate publication workflows in the
+desktop. They currently have no publication step in shared MCP staging.
 
 ## Typed intents and composition
 
@@ -151,14 +152,6 @@ value equals the saved value and therefore needs no disk change. A preview's
 `files` count means files with proposed changes; a zero-change preview does not
 mean that no files were evaluated. Staging never changes saved metadata.
 
-For `presets.put`, read the current revision with `presets.list`, then use a
-kind-specific `preset`: filters wrap the versioned model as `{ "query": ... }`;
-masks use `{ "mask": "%artist% - %title%" }`; transforms use
-`{ "scope": "tags", "rules": [...] }`. The name is supplied separately.
-The revision covers the shared settings document, across all preset kinds.
-After a conflict, reread and reapply the intended change; do not replace that
-document with a cached copy.
-
 A featuring-credit replacement can use:
 
 ```json
@@ -174,7 +167,7 @@ A featuring-credit replacement can use:
 
 The native whole-word option uses word boundaries; punctuation such as the
 period in `Feat.` makes that option inappropriate for this literal cleanup.
-Preview the rule before committing, and preserve meaningful line breaks when
+Review the staged rule results before applying, and preserve meaningful line breaks when
 tidying whitespace.
 
 Artwork previews include old/new roles and counts. The default `native` mode
@@ -190,14 +183,13 @@ diff; image bytes are fetched separately rather than embedded in every preview.
 - **Unavailable:** open the intended desktop profile and enable external agents.
   Check that client and desktop use the same profile path.
 - **Authentication refused:** pair that client, select the matching credential
-  file, and check expiry/revocation. Reconnecting never expands a grant.
+  file, and check whether it expired or was revoked.
 - **Not private:** the credential or connection files are readable by another
   local identity, are symlinks, or have an unexpected owner. Re-export the
   credential to a private location. Unix files require owner-only permissions;
   Windows uses a protected owner/LocalSystem DACL.
 - **Busy:** bounded native work slots are occupied. Poll the operation you
-  already started; avoid repeatedly submitting the same write. Control requests
-  retain capacity separate from ordinary work.
+  already started before submitting more work.
 - **Response too large:** ask for a smaller projected page or binary chunk.
 
 The connector writes only MCP JSON-RPC messages to stdout. Diagnostics go to
@@ -215,8 +207,7 @@ Client configuration references: [Codex MCP](https://developers.openai.com/codex
 
 `draft.transform` accepts the backend `format`, `remove_fields` and `keep_fields`
 rule kinds in addition to ordinary text transformations. These read the current
-shared working values, retain protected human edits and produce the existing
-shared stage. The same groups can be saved through `presets.put`.
+shared working values and stage their results for review.
 
 See [Native field recipes](../guide/field-recipes.md) for the JSON contract,
 artwork policy, custom-field names and limits. These operations edit text tags;

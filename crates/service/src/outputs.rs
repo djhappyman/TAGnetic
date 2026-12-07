@@ -593,7 +593,7 @@ impl Service {
         )?)?)
     }
 
-    fn ssh_release_image_bytes(
+    pub(super) fn ssh_release_image_bytes(
         &self,
         track: &Path,
         raw: &Value,

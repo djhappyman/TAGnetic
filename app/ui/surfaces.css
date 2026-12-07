@@ -309,9 +309,9 @@ body .topbar-actions > #agent-activity:hover { color: var(--accent-ink); }
   .agent-status-row:hover .agent-row-controls,
   .agent-status-row:focus-within .agent-row-controls { opacity: 1; pointer-events: auto; }
 }
-body .agent-status-popover button.agent-floating-action { border: 0; background: transparent; }
-body .agent-status-popover button.agent-floating-action:hover:not(:disabled) { color: var(--accent-ink); }
-.agent-row-status { padding: 0 0 var(--sp-1) 10px; color: var(--muted); }
+body :is(.agent-status-popover, .agent-connections) button.agent-floating-action { border: 0; background: transparent; }
+body :is(.agent-status-popover, .agent-connections) button.agent-floating-action:hover:not(:disabled) { color: var(--accent-ink); }
+.agent-row-status { padding: 0 0 var(--sp-1) 28px; color: var(--muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .agent-status-work { border-radius: var(--r-menu-item); background: var(--panel); }
 .agent-status-work progress, .agent-row-status progress { width: 100%; height: 5px; accent-color: var(--accent); }
 .agent-status-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--sp-1); padding: var(--sp-1); }

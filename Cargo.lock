@@ -5554,7 +5554,7 @@ dependencies = [
 
 [[package]]
 name = "tagnetic-remote"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "base64 0.22.1",
  "cap-fs-ext",
@@ -5577,7 +5577,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -5625,7 +5625,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-audio-workbench"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "ebur128",
  "encoding_rs",
@@ -5640,7 +5640,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-commands"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.3.4",
@@ -5668,7 +5668,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-core"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "encoding_rs",
  "httpdate",
@@ -5687,7 +5687,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-mcp"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "libc",
  "rmcp",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-player"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "anyhow",
  "beat-this",
@@ -5718,7 +5718,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-providers-bandcamp"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "serde_json",
  "tagrex-core",
@@ -5727,7 +5727,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-providers-beatport"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -5737,7 +5737,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-providers-discogs"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "serde_json",
  "tagrex-core",
@@ -5746,7 +5746,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-providers-musicbrainz"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "serde_json",
  "tagrex-core",
@@ -5755,7 +5755,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-providers-soundeo"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "regex",
  "tagrex-core",
@@ -5764,7 +5764,7 @@ dependencies = [
 
 [[package]]
 name = "tagrex-service"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.3.4",

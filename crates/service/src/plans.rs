@@ -1259,7 +1259,14 @@ impl Service {
                     let receipt = state
                         .releases
                         .get(receipt)
-                        .filter(|r| r.owner == principal.id)
+                        .filter(|r| {
+                            r.owner == principal.id
+                                || principal
+                                    .folder
+                                    .as_ref()
+                                    .and_then(|scope| scope.client.as_ref())
+                                    .is_some_and(|client| r.owner == client.id)
+                        })
                         .ok_or_else(missing_handle)?;
                     let release = &receipt.release;
                     let indices: Vec<usize> = args
@@ -1682,7 +1689,7 @@ impl Service {
                 parent,
                 &sealed.plan,
                 &sealed.scope,
-                &principal.id,
+                principal,
             )?;
             (excluded, Some(super::staging::event(&state, &changed)))
         } else {
@@ -1752,6 +1759,16 @@ impl Service {
         edits: Vec<StageIntent>,
         revision: u64,
     ) -> ServiceResult<()> {
+        self.stage_ssh_intents_in_folders(principal, edits, revision, BTreeMap::new())
+    }
+
+    pub fn stage_ssh_intents_in_folders(
+        &self,
+        principal: &Principal,
+        edits: Vec<StageIntent>,
+        revision: u64,
+        folder_origins: BTreeMap<String, String>,
+    ) -> ServiceResult<()> {
         let owner = self
             .0
             .ssh_owner
@@ -1783,7 +1800,17 @@ impl Service {
                 "A staged track changed on the server",
             ));
         }
-        self.publish_human_intents(edits, revision, &[], &[])?;
+        self.publish_human_intents_in_folders(
+            super::staging::StageIntentRequest {
+                intents: edits,
+                expected_revision: revision,
+                groups: Vec::new(),
+                scope: Vec::new(),
+                recompute: false,
+                session: None,
+            },
+            folder_origins,
+        )?;
         reviewed.extend(before);
         self.retain_ssh_reviewed_sources(&mut reviewed)?;
         Ok(())

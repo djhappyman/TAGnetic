@@ -16,6 +16,7 @@ mod beatport_session_control;
 mod blocking;
 mod library_folder_tabs;
 mod mcp_control;
+mod mcp_folders;
 mod media_session;
 mod navigation;
 mod operation_control;
@@ -3021,10 +3022,17 @@ fn main() {
             audio_studio::audio_split_write_cue,
             audio_studio::audio_split_discogs,
             mcp_control::mcp_status,
+            mcp_folders::mcp_sync_open_folders,
+            mcp_folders::mcp_close_open_folders,
+            mcp_folders::mcp_open_folder_authors,
+            mcp_folders::mcp_keep_local_stage,
+            mcp_folders::mcp_restore_local_stage,
             mcp_control::mcp_agent_status,
             mcp_control::mcp_control_agent,
             mcp_control::mcp_set_enabled,
             mcp_control::mcp_pair_client,
+            mcp_control::mcp_pairing_configuration,
+            mcp_control::mcp_rename_pairing,
             mcp_control::mcp_revoke_client,
             mcp_control::mcp_stop_all,
             mcp_control::mcp_review_draft,

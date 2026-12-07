@@ -80,6 +80,40 @@ fn native_worker_applies_staged_tags_and_restores_them_after_restart() {
     let rows = session.workspace(&remote_root, "files.read", json!({"paths":[remote_track]}));
     assert_eq!(rows["tracks"][0]["path"], remote_track);
     assert_eq!(fs::read(&track).unwrap(), original_bytes);
+    let agent = |session: &mut Session, tool: &str, args: Value| {
+        session.workspace(
+            &remote_root,
+            "workspace.agent",
+            json!({
+                "principal":"native-worker-agent",
+                "origin":{"folder":"open-music-folder","author":"Fixture agent"},
+                "root":remote_root,"tool":tool,"args":args,
+            }),
+        )
+    };
+    let snapshot = agent(&mut session, "files.snapshot", json!({}));
+    let selected = agent(
+        &mut session,
+        "files.select",
+        json!({"snapshot":snapshot["snapshot"],"indices":[0]}),
+    );
+    assert_eq!(selected["count"], 1);
+    let peer_edit = agent(
+        &mut session,
+        "draft.create",
+        json!({"selection":selected["selection"],"values":{"artist":"Agent artist"}}),
+    );
+    assert_eq!(peer_edit["files"], 1);
+    let staged = session.workspace(&remote_root, "desktop.stage", json!({}));
+    let tags = staged["plan"]["changes"][0]["tag_changes"]
+        .as_array()
+        .unwrap();
+    assert!(tags
+        .iter()
+        .any(|tag| tag["field"] == "title" && tag["new"] == "New title"));
+    assert!(tags
+        .iter()
+        .any(|tag| tag["field"] == "artist" && tag["new"] == "Agent artist"));
 
     let selection = json!({"paths":[remote_track]});
     assert_eq!(
@@ -101,7 +135,7 @@ fn native_worker_applies_staged_tags_and_restores_them_after_restart() {
         );
         fs::remove_file(linked_cover).unwrap();
     }
-    fs::write(root.join("Folder.png"), fallback).unwrap();
+    fs::write(root.join("Folder.png"), &fallback).unwrap();
     assert_eq!(
         session.workspace(&remote_root, "desktop.folder_artwork", selection.clone()),
         true
@@ -111,6 +145,26 @@ fn native_worker_applies_staged_tags_and_restores_them_after_restart() {
         staged,
         "checking the folder must leave Stage alone"
     );
+    let upload = session.workspace(
+        &remote_root,
+        "files.release_image_begin",
+        json!({"path":remote_track,"mime":"image/png","bytes":fallback.len()}),
+    );
+    let received = session.workspace(
+        &remote_root,
+        "files.release_image_append",
+        json!({"handle":upload["handle"],"offset":0,"data_base64":STANDARD.encode(&fallback)}),
+    );
+    assert_eq!(received["received"], fallback.len());
+    let cover_edit = agent(
+        &mut session,
+        "draft.artwork",
+        json!({"selection":selected["selection"],"asset":upload["handle"],"keep_dimensions":true}),
+    );
+    assert_eq!(cover_edit["files"], 1);
+    let agent_stage = session.workspace(&remote_root, "desktop.stage", json!({}));
+    assert!(agent_stage["plan"]["changes"][0]["cover_change"].is_object());
+    assert_eq!(fs::read(&track).unwrap(), original_bytes);
     fs::write(root.join("COVER.PnG"), &preferred).unwrap();
     assert_eq!(
         session.workspace(&remote_root, "desktop.stage_folder_artwork", selection),
@@ -143,6 +197,7 @@ fn native_worker_applies_staged_tags_and_restores_them_after_restart() {
 
     let mut expected = original_tags.clone();
     expected.insert(TagField::Title, "New title".into());
+    expected.insert(TagField::Artist, "Agent artist".into());
     assert_eq!(TagEngine::read(&track).unwrap().tags, expected);
     let cover = TagEngine::read_cover(&track).unwrap().unwrap();
     assert_eq!(cover.mime, "image/png");

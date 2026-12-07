@@ -5451,6 +5451,20 @@ impl App {
         self.preview_cover_embed_art(paths, new_art.as_ref(), notes, read_covers)
     }
 
+    /// Preview embedding a validated image prepared with explicit size and encoding.
+    pub fn preview_exact_cover_embed(
+        &self,
+        paths: &[PathBuf],
+        cover: &CoverArtDto,
+    ) -> Result<PlanDto, AppError> {
+        let _policy = self.model_policy.enter();
+        validate_inline_covers(std::slice::from_ref(cover))?;
+        let art = cover_dto_to_art(cover);
+        self.preview_cover_embed_art(paths, art.as_ref(), Vec::new(), |path| {
+            Ok(TagEngine::read_covers(path)?)
+        })
+    }
+
     /// Validate the complete target set before reading or processing an image.
     pub fn cover_embed_options(&self, paths: &[PathBuf]) -> Result<CoverEmbedOptions, AppError> {
         let _policy = self.model_policy.enter();
@@ -5540,21 +5554,36 @@ impl App {
         paths: &[PathBuf],
         covers: &[CoverArtDto],
     ) -> Result<PlanDto, AppError> {
+        self.preview_cover_set_with_policy(paths, covers, false)
+    }
+
+    pub fn preview_exact_cover_set(
+        &self,
+        paths: &[PathBuf],
+        covers: &[CoverArtDto],
+    ) -> Result<PlanDto, AppError> {
+        self.preview_cover_set_with_policy(paths, covers, true)
+    }
+
+    fn preview_cover_set_with_policy(
+        &self,
+        paths: &[PathBuf],
+        covers: &[CoverArtDto],
+        keep_dimensions: bool,
+    ) -> Result<PlanDto, AppError> {
         let _policy = self.model_policy.enter();
         let _encoding_scope = cover_encoding::Scope::new();
         validate_inline_covers(covers)?;
-        // Resize once, up front (#41), so every file gets the same trimmed
-        // images and the preview shows what will really be written.
-        let new: Vec<CoverArt> = cover_dtos_to_art(covers)
-            .iter()
-            .map(|art| {
-                tagrex_core::cover::resize_cover(
+        let mut new = cover_dtos_to_art(covers);
+        if !keep_dimensions {
+            for art in &mut new {
+                *art = tagrex_core::cover::resize_cover(
                     art,
                     self.cover_max_px.get(),
                     self.cover_quality.get(),
-                )
-            })
-            .collect();
+                );
+            }
+        }
         let new_dtos = cover_arts_to_dto(&new);
         let mut changes = Vec::new();
         for path in paths {

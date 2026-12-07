@@ -25,10 +25,18 @@
     } }).__TAURI__;
   }
 
+  let quitFiles = $state(0);
+  let prepareQuit: ((keep: boolean) => Promise<void>) | undefined;
+  let keepStage = true;
+
   function requestQuit() {
     if (quitOpen || quitting || quitAfterStudio) return;
     quitOpener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     quitError = '';
+    const request: { files?: number; prepare?: (keep: boolean) => Promise<void> } = {};
+    document.dispatchEvent(new CustomEvent('tagrex:agent-quit', {detail:request}));
+    quitFiles = request.files ?? 0;
+    prepareQuit = request.prepare;
     quitOpen = true;
   }
 
@@ -42,15 +50,17 @@
     try {
       const core = native()?.core;
       if (!core) throw new Error();
+      await prepareQuit?.(keepStage);
       await core.invoke('confirm_app_quit');
-    } catch {
-      quitError = 'Could not close TAGnetic. Try again.';
+    } catch (error) {
+      quitError = error instanceof Error ? error.message : 'Could not close TAGnetic. Try again.';
       quitOpen = true;
       quitting = false;
     }
   }
 
-  async function confirmQuit() {
+  async function confirmQuit(keep = true) {
+    keepStage = keep;
     if (!studio) { await quitApp(); return; }
     quitAfterStudio = true;
     quitOpen = false;
@@ -127,11 +137,16 @@
     onCloseAutoFocus={event => { event.preventDefault(); if (!quitAfterStudio) quitOpener?.focus({ preventScroll: true }); }}
     onEscapeKeydown={event => { event.preventDefault(); event.stopPropagation(); keepOpen(); }}>
     <Dialog.Title>Close TAGnetic?</Dialog.Title>
-    <Dialog.Description>Your current session will end.</Dialog.Description>
+    <Dialog.Description>{quitFiles ? `${quitFiles} ${quitFiles === 1 ? 'file has' : 'files have'} staged changes across your open folders.` : 'Your current session will end.'}</Dialog.Description>
     {#if quitError}<p class="app-quit-error" role="alert">{quitError}</p>{/if}
     <footer class="app-quit-actions">
       <Button id="app-keep-open" size="sm" onclick={keepOpen} disabled={quitting}>Keep open</Button>
-      <Button variant="ghost" size="sm" onclick={confirmQuit} disabled={quitting}>Close TAGnetic</Button>
+      {#if quitFiles}
+        <Button variant="ghost" size="sm" onclick={() => confirmQuit(false)} disabled={quitting}>Discard and quit</Button>
+        <Button size="sm" onclick={() => confirmQuit(true)} disabled={quitting}>Keep for next launch</Button>
+      {:else}
+        <Button variant="ghost" size="sm" onclick={() => confirmQuit(true)} disabled={quitting}>Close TAGnetic</Button>
+      {/if}
     </footer>
   </Dialog.Content>
 </Dialog.Root>

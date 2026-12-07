@@ -365,11 +365,13 @@
           <Input id="root" type="text" data-i18n-placeholder="topbar.pathPlaceholder" placeholder="/path/to/music/library" spellcheck="false" hidden />
           <span id="remote-source-address" hidden></span>
           <div class="field-tools">
+            <Button variant="ghost" size="icon-sm" id="open-folders-button" class="icon" type="button" title="Manage open folders" aria-label="Manage open folders" aria-expanded="false" aria-controls="open-folders-menu" hidden><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg></Button>
             <Button variant="ghost" size="icon-sm" id="root-recent" class="icon" type="button" data-i18n-title="topbar.recent" title="Recently opened folders" data-i18n-aria-label="topbar.recent" aria-label="Recently opened folders" aria-expanded="false" hidden><svg class="ico"><use href="#i-caret-down"/></svg></Button>
 
             <Button variant="ghost" size="icon-sm" id="lib-refresh" class="icon" data-i18n-title="topbar.reread" title="Re-read the open folder" data-i18n-aria-label="topbar.reread" aria-label="Re-read the open folder" disabled><svg class="ico"><use href="#i-refresh"/></svg></Button>
           </div>
           <div id="root-recent-menu" class="col-menu" hidden></div>
+          <div id="open-folders-menu" class="col-menu" hidden></div>
         </div>
 
       </div>
@@ -788,7 +790,7 @@
 
     <section id="staged-edits" class="staged-edits" tabindex="-1" aria-label="Staged edits and save activity" data-i18n-aria-label="apply.surface" hidden>
       <div id="staged-draft">
-      <div class="staged-head"><div><h3 id="staged-heading" data-i18n="staging.heading">Staged edits</h3><span id="staged-count" class="staged-count"></span></div><Button id="diff-discard" variant="ghost" size="icon-sm" class="icon staged-remove" data-i18n-aria-label="staging.clear" aria-label="Clear staged edits" data-i18n-title="staging.clear" title="Clear staged edits"><svg class="ico"><use href="#i-close"/></svg></Button></div>
+      <div class="staged-head"><div><h3 id="staged-heading" data-i18n="staging.heading">Staged edits</h3><span id="staged-count" class="staged-count"></span><select id="staging-author" aria-label="Filter staged files by author" hidden></select></div><Button id="diff-discard" variant="ghost" size="icon-sm" class="icon staged-remove" data-i18n-aria-label="staging.clear" aria-label="Clear staged edits" data-i18n-title="staging.clear" title="Clear staged edits"><svg class="ico"><use href="#i-close"/></svg></Button></div>
       <div class="staged-details">
         <span id="staged-transformations" hidden></span>
         <span id="staged-tags" hidden></span>

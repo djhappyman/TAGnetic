@@ -17,6 +17,195 @@ use std::time::{Duration, Instant};
 // on a CI runner. Check the terminal state within a shared I/O deadline.
 const WORKER_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
+const MINIMAL_FLAC: [u8; 76] = [
+    0x66, 0x4c, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0a, 0xc4, 0x42, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00, 0x10, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    // One audio frame (#416): 4096 samples of stereo silence, two CONSTANT
+    // subframes, with their CRCs. A file is tags followed by audio, and a
+    // tag write is only ever tested against that shape.
+    0xff, 0xf8, 0xc9, 0x18, 0x00, 0xc2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0xee,
+];
+
+#[test]
+fn desktop_applies_and_undoes_tags_below_a_traverse_only_ancestor() {
+    for extension in ["wav", "flac"] {
+        check_apply_below_traverse_only_ancestor(extension);
+    }
+}
+
+fn check_apply_below_traverse_only_ancestor(extension: &str) {
+    use tagrex_core::model::{AudioFormat, TagEngine, TagField, TrackFile};
+
+    let fixture = WorkerFixture::new();
+    let ancestor = fixture.root.join("traverse-only");
+    let music = ancestor.join("approved");
+    let workspace = fixture.root.with_file_name("state");
+    fs::create_dir_all(&music).unwrap();
+    fs::write(
+        fixture.config_home.join("tagnetic/remote.json"),
+        json!({
+            "roots":[music],
+            "workerDirectory":fixture.directory,
+            "workspaceDirectory":workspace,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let selected = music.join(format!("selected.{extension}"));
+    let read_only = music.join(format!("read-only.{extension}"));
+    let flac = extension == "flac";
+    for (track, title) in [
+        (&selected, "Original title"),
+        (&read_only, "Read-only title"),
+    ] {
+        if flac {
+            fs::write(track, MINIMAL_FLAC).unwrap();
+            TagEngine::write(&TrackFile {
+                path: track.clone(),
+                format: AudioFormat::Flac,
+                tags: [(TagField::Title, title.to_owned())].into(),
+            })
+            .unwrap();
+        } else {
+            write_wave_pcm(track, title, &[17; 320]);
+        }
+    }
+    let verify_audio = || {
+        if flac {
+            assert!(fs::read(&selected).unwrap().ends_with(&MINIMAL_FLAC[62..]));
+        } else {
+            assert_eq!(wave_pcm(&selected), [17; 320]);
+        }
+    };
+    let original = fs::read(&selected).unwrap();
+    let read_only_bytes = fs::read(&read_only).unwrap();
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o400)).unwrap();
+
+    struct RestoreAccess(PathBuf);
+    impl Drop for RestoreAccess {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _access = RestoreAccess(ancestor.clone());
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+    if fs::read_dir(&ancestor).is_ok() {
+        // A privileged test account can bypass Unix mode bits.
+        return;
+    }
+    let _worker = fixture.start();
+    let mut client = fixture.relay();
+    assert!(client.call("hello", json!({"protocol":1}))["error"].is_null());
+    let call = |client: &mut Session, tool, args| {
+        let response = client.call(
+            "workspace.call",
+            json!({"root":music,"tool":tool,"args":args}),
+        );
+        assert!(response["error"].is_null(), "{tool}: {response}");
+        response["result"].clone()
+    };
+    let revision = call(&mut client, "desktop.stage", json!({}))["revision"].clone();
+    let staged = call(
+        &mut client,
+        "desktop.edit",
+        json!({"revision":revision,"edits":[
+            {"path":selected,"field":"title","value":"Edited title"},
+            {"path":read_only,"field":"title","value":"Forbidden edit"},
+        ]}),
+    );
+    assert_eq!(staged["plan"]["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read(&selected).unwrap(), original);
+
+    let apply = |client: &mut Session, revision: &Value, track: &Path, key: &str| {
+        let admission = call(
+            client,
+            "desktop.apply",
+            json!({"revision":revision,"paths":[track],"idempotency_key":key}),
+        );
+        let deadline = Instant::now() + WORKER_IO_TIMEOUT;
+        loop {
+            let status = call(
+                client,
+                "operations.status",
+                json!({"operation":admission["operation"]}),
+            );
+            let record = &status["operations"][0];
+            match record["status"].as_str().unwrap() {
+                "queued" | "preflight" | "writing" | "rolling_back" => {
+                    assert!(Instant::now() < deadline, "{record}");
+                    thread::sleep(Duration::from_millis(25));
+                }
+                _ => break (admission["operation"].clone(), record.clone()),
+            }
+        }
+    };
+    let (operation, applied) = apply(&mut client, &staged["revision"], &selected, "writable");
+    assert_eq!(applied["status"], "succeeded", "{applied}");
+    assert_eq!(
+        TagEngine::read(&selected).unwrap().tags[&TagField::Title],
+        "Edited title"
+    );
+    verify_audio();
+    if flac {
+        assert!(fs::read_dir(&workspace)
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|entry| entry.path().join("journal.sqlite3.native-media").is_dir()));
+    }
+    assert_eq!(fs::read(&read_only).unwrap(), read_only_bytes);
+    let remaining = call(&mut client, "desktop.stage", json!({}));
+    let changes = remaining["plan"]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["path"], json!(read_only));
+
+    let (_, denied) = apply(&mut client, &remaining["revision"], &read_only, "read-only");
+    assert_eq!(denied["status"], "failed", "{denied}");
+    assert_eq!(fs::read(&read_only).unwrap(), read_only_bytes);
+    assert_eq!(call(&mut client, "desktop.stage", json!({})), remaining);
+    call(&mut client, "history.undo", json!({"operation":operation}));
+    assert_eq!(
+        TagEngine::read(&selected).unwrap().tags[&TagField::Title],
+        "Original title"
+    );
+    verify_audio();
+    assert_eq!(call(&mut client, "desktop.stage", json!({})), remaining);
+
+    if flac {
+        // An unreadable ancestor can still bear a reserved recovery marker.
+        // Even an unreadable, malformed marker must never authorize editing.
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+        rustix::fs::setxattr(
+            &ancestor,
+            "user.tagrex.media_recovery_v1",
+            b"reserved test marker",
+            rustix::fs::XattrFlags::CREATE,
+        )
+        .unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+        let restored = fs::read(&selected).unwrap();
+        let staged = call(
+            &mut client,
+            "desktop.edit",
+            json!({"revision":remaining["revision"],"edits":[
+                {"path":selected,"field":"title","value":"Must not save"},
+            ]}),
+        );
+        let (_, blocked) = apply(&mut client, &staged["revision"], &selected, "protected");
+        assert_eq!(blocked["status"], "failed", "{blocked}");
+        assert!(
+            blocked["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("inside recovery storage"),
+            "{blocked}"
+        );
+        assert_eq!(fs::read(&selected).unwrap(), restored);
+        assert_eq!(call(&mut client, "desktop.stage", json!({})), staged);
+    }
+}
+
 #[test]
 fn online_reimport_replaces_only_its_atoms_and_undo_checks_saved_files() {
     use tagrex_core::model::{TagEngine, TagField};
@@ -512,6 +701,7 @@ fn handshake(session: &mut Session, root: &Path) {
             "track.artwork",
             "track.artwork_summary",
             "workspace.supported",
+            "workspace.folder_tools",
             "settings.file_preferences",
             "media.open",
             "media.read",
@@ -814,18 +1004,6 @@ fn serves_embedded_cover_on_demand_without_changing_the_track() {
 #[test]
 fn workspace_applies_on_the_server_and_retains_receipts_after_reconnect() {
     use tagrex_core::model::{AudioFormat, TagEngine, TagField, TrackFile};
-
-    const MINIMAL_FLAC: [u8; 76] = [
-        0x66, 0x4c, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x0a, 0xc4, 0x42, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
-        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00,
-        // One audio frame (#416): 4096 samples of stereo silence, two CONSTANT
-        // subframes, with their CRCs. A file is tags followed by audio, and a
-        // tag write is only ever tested against that shape.
-        0xff, 0xf8, 0xc9, 0x18, 0x00, 0xc2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0xee,
-    ];
 
     let fixture = WorkerFixture::new();
     let base = fixture.root.parent().unwrap();
@@ -4063,6 +4241,7 @@ fn scans_recursive_tag_metadata_and_refuses_escapes_or_unavailable_writes() {
             "track.artwork",
             "track.artwork_summary",
             "workspace.supported",
+            "workspace.folder_tools",
             "settings.file_preferences",
             "media.open",
             "media.read",
