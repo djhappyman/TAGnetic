@@ -156,7 +156,7 @@ fn wire_path(path: &Path) -> String {
 fn normal_name(part: &OsStr) -> bool {
     #[cfg(windows)]
     {
-        return part.to_str().is_some_and(|part| !part.contains(':'));
+        part.to_str().is_some_and(|part| !part.contains(':'))
     }
     #[cfg(not(windows))]
     {

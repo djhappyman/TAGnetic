@@ -59,7 +59,7 @@ impl Generation {
                 .parent()
                 .and_then(|path| dunce::canonicalize(path).ok())
                 .as_deref()
-                != Some(dunce::canonicalize(&install)?.as_path())
+                != Some(dunce::canonicalize(install)?.as_path())
             {
                 return Ok(None);
             }
