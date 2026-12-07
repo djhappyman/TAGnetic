@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-07
+
+- **Agent Connections.** Set up an MCP client from Settings or the Agents
+  popover. Saved agents have their own Copy setup confirmation and Refresh
+  tools control. The popover shows which agent is working and where.
+- **Open folder tools.** Agents can discover the Local and SSH folders open
+  in TAGnetic, including appended folders. Each folder reports its available
+  tools, and closing a folder warns about pending edits and active agent work.
+- **Shared Staged view.** Agent tag, filename and embedded artwork proposals
+  appear alongside desktop edits. Agents can resize embedded covers, including
+  JPEGs, and stage the result for review. Apply writes the reviewed changes.
+- **SSH agent support.** The bundled helper adds open folder tools and shared
+  artwork staging. Incoming artwork updates appear while the current editor
+  keeps focus.
+
 ## [1.5.5] - 2026-12-07
 
 - **SSH music libraries.** Browse remote folders in the normal workbench.
