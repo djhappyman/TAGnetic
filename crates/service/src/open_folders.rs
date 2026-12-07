@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(cover.mime, "image/jpeg");
         use base64::Engine as _;
         let encoded = cover.data_ref.map_or(cover.data_base64.as_ref(), |index| {
-            stage.cover_assets[index as usize].as_ref()
+            stage.cover_assets[index].as_ref()
         });
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded)
